@@ -1,0 +1,17 @@
+trait Metric {
+    fn score(self) -> i64
+}
+
+struct PlainTag {
+    val: i64
+}
+
+fn eval_metric<T: Metric>(item: T) -> i64 {
+    return item.score()
+}
+
+fn main() -> i32 {
+    let t = PlainTag { val: 11 }
+    let s = eval_metric<PlainTag>(t)
+    return s as i32
+}

@@ -1,0 +1,18 @@
+// Bare-Metal Freestanding Kernel Object Test (Zero libc / Zero OS)
+struct VgaCell {
+    ch: u8
+    attr: u8
+}
+
+fn kernel_checksum(base: u64, count: u64) -> u64 {
+    let mut acc: u64 = base
+    for i in 0..count {
+        acc = (acc * 31) ^ (i + 7)
+    }
+    return acc
+}
+
+fn kernel_entry() -> u64 {
+    let c = VgaCell { ch: 'N', attr: 0x0F }
+    return kernel_checksum(c.ch as u64, 64)
+}

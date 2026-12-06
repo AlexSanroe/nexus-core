@@ -1,0 +1,54 @@
+// NEXUS Standard Library: Deterministic Arena Allocator (Zero GC)
+
+extern "C" {
+    fn malloc(size: usize) -> ptr<void>
+    fn free(p: ptr<void>) -> void
+    fn memset(dst: ptr<void>, val: i32, n: usize) -> ptr<void>
+}
+
+struct Arena {
+    base: ptr<u8>
+    cap: usize
+    offset: usize
+}
+
+fn arena_new(cap: usize) -> Arena {
+    let mut raw: ptr<u8> = null
+    unsafe {
+        let p = malloc(cap)
+        if p != null {
+            memset(p, 0, cap)
+            raw = p as ptr<u8>
+        }
+    }
+    return Arena { base: raw, cap: cap, offset: 0 }
+}
+
+fn arena_alloc(a: ptr<Arena>, size: usize, align: usize) -> ptr<void> {
+    unsafe {
+        if a.base == null { return null }
+        let mask: usize = align - 1
+        let aligned: usize = (a.offset + mask) & (0 - align)
+        if aligned + size > a.cap { return null }
+        let addr: usize = (a.base as usize) + aligned
+        a.offset = aligned + size
+        return addr as ptr<void>
+    }
+}
+
+fn arena_reset(a: ptr<Arena>) {
+    unsafe {
+        a.offset = 0
+    }
+}
+
+fn arena_free(a: ptr<Arena>) {
+    unsafe {
+        if a.base != null {
+            free(a.base as ptr<void>)
+            a.base = null
+            a.cap = 0
+            a.offset = 0
+        }
+    }
+}

@@ -1,0 +1,7 @@
+macro mk($name: ident) {
+    ($name)
+}
+
+fn main() -> i32 {
+    return mk!(1 + 2)
+}

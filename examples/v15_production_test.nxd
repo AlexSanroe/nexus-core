@@ -1,0 +1,24 @@
+// NEXUS v15.0.0 -- Native Regex, Binary Bytes Buffer & Multi-Core Parallel MatMul Verification
+assert(regex_match("^[a-zA-Z0-9._-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]+$", "dev@nexus-lang.org"), "Regex email match")
+assert(!regex_match("^[a-zA-Z0-9._-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]+$", "not-an-email"), "Regex email reject")
+assert(regex_find("v\\d+\\.\\d+\\.\\d+", "Release NEXUS v15.0.0 ready") == "v15.0.0", "Regex version extract")
+
+b = bytes_new(8)
+b[0] = 0x78; b[1] = 0x56; b[2] = 0x34; b[3] = 0x12
+assert(bytes_u32_le(b, 0) == 305419896, "bytes_u32_le == 0x12345678")
+assert(bytes_to_str(bytes_from_str("NEXUS-BIN")) == "NEXUS-BIN", "bytes <-> str roundtrip")
+exe_bin = bytes_read_file("build/nexus.exe")
+assert(len(exe_bin) > 10000 and exe_bin[0] == 77 and exe_bin[1] == 90, "Read binary PE 'MZ' header from build/nexus.exe")
+
+cores = cpu_cores()
+a256 = tensor_new(256 * 256, 1.5); b256 = tensor_new(256 * 256, 2.0)
+t0 = time_ms(); c256 = tensor_matmul(a256, b256, 256, 256, 256); t1 = time_ms()
+assert(c256[0] == 768.0 and c256[-1] == 768.0, "Parallel 256x256 MatMul exact")
+
+a512 = tensor_new(512 * 512, 1.5); b512 = tensor_new(512 * 512, 2.0)
+t2 = time_ms(); c512 = tensor_matmul(a512, b512, 512, 512, 512); t3 = time_ms()
+assert(c512[0] == 1536.0 and c512[-1] == 1536.0, "Parallel 512x512 MatMul exact")
+
+print("[PASS] v15 Suite: Regex + Binary PE Bytes (" + len(exe_bin) + " B) + Multi-Core (" + cores + " cores):")
+print("  Parallel 256x256 MatMul (33.5M FLOPs)  in " + (t1 - t0) + " ms")
+print("  Parallel 512x512 MatMul (268.4M FLOPs) in " + (t3 - t2) + " ms")

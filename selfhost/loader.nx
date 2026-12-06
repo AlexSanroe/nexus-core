@@ -1,0 +1,264 @@
+// NEXUS Self-Hosted Compiler -- Multi-Module Recursive Loader
+import "parser.nx"
+import "macro.nx"
+
+struct ModuleLoader {
+    pool: ptr<MemPool>
+    reg: ptr<SrcRegistry>
+    ast: ptr<AstArena>
+    seen_canon: Vec<Str>
+    exe_dir: Str
+}
+
+fn loader_has_seen(ld: ptr<ModuleLoader>, canon: Str) -> bool {
+    unsafe {
+        let n: usize = ld.seen_canon.count()
+        let mut i: usize = 0
+        while i < n {
+            if ld.seen_canon.get(i).eq(canon) { return true }
+            i += 1
+        }
+    }
+    return false
+}
+
+fn loader_try_path(p: ptr<MemPool>, cand: Str, out: ptr<Str>) -> bool {
+    let c = pool_cstr(p, nx_path_norm(p, cand))
+    if fs_exists(c) {
+        unsafe { *out = nx_path_norm(p, cand) }
+        return true
+    }
+    return false
+}
+
+fn loader_resolve(ld: ptr<ModuleLoader>, cur_file: Str, spec: Str, out: ptr<Str>) -> bool {
+    unsafe {
+        let p = ld.pool
+        // 1. Direct path or direct + ".nx"
+        if loader_try_path(p, spec, out) { return true }
+        if loader_try_path(p, pool_cat2(p, spec, Str::from_cstr(".nx")), out) { return true }
+
+        // 2. Relative to importing file's directory
+        let dir = nx_path_dirname(p, cur_file)
+        let rel = pool_cat3(p, dir, Str::from_cstr("\\"), spec)
+        if loader_try_path(p, rel, out) { return true }
+        if loader_try_path(p, pool_cat2(p, rel, Str::from_cstr(".nx")), out) { return true }
+
+        // 3. Standard library: "std/<name>" -> .\std\, <exe_dir>\..\std\, <exe_dir>\std\, <exe_dir>\..\core_std\
+        if spec.starts_with(Str::from_cstr("std/")) || spec.starts_with(Str::from_cstr("std\\")) {
+            let sub = spec.sub(4, spec.len())
+            let c1 = pool_cat2(p, Str::from_cstr("std\\"), sub)
+            if loader_try_path(p, c1, out) { return true }
+            if loader_try_path(p, pool_cat2(p, c1, Str::from_cstr(".nx")), out) { return true }
+
+            let c2 = pool_cat3(p, ld.exe_dir, Str::from_cstr("\\std\\"), sub)
+            if loader_try_path(p, c2, out) { return true }
+            if loader_try_path(p, pool_cat2(p, c2, Str::from_cstr(".nx")), out) { return true }
+
+            let c3 = pool_cat3(p, ld.exe_dir, Str::from_cstr("\\..\\std\\"), sub)
+            if loader_try_path(p, c3, out) { return true }
+            if loader_try_path(p, pool_cat2(p, c3, Str::from_cstr(".nx")), out) { return true }
+
+            let c4 = pool_cat3(p, ld.exe_dir, Str::from_cstr("\\..\\core_std\\"), sub)
+            if loader_try_path(p, c4, out) { return true }
+            if loader_try_path(p, pool_cat2(p, c4, Str::from_cstr(".nx")), out) { return true }
+        }
+    }
+    return false
+}
+
+struct LoadedMod {
+    fid: i32
+    path: Str
+    toks: Vec<Token>
+}
+
+fn loader_collect_rec(ld: ptr<ModuleLoader>, path: Str, mods: ptr<Vec<LoadedMod> >) {
+    unsafe {
+        let canon = nx_path_canon(ld.pool, path)
+        if loader_has_seen(ld, canon) { return }
+        ld.seen_canon.push(canon)
+
+        let path_c = pool_cstr(ld.pool, path)
+        let src = nx_fs_read_heap(ld.pool, path_c)
+        if src.len() == 0 && !fs_exists(path_c) {
+            diag_err(ld.reg, ld.pool, span_zero(), pool_cat2(ld.pool, Str::from_cstr("cannot open source file: "), path))
+            return
+        }
+        let fid = diag_add_file(ld.reg, path, canon, src)
+        let toks = nx_lex_file(ld.pool, ld.reg, fid, src)
+
+        let mut depth: i32 = 0
+        let ntoks: usize = toks.count()
+        let mut i: usize = 0
+        while i < ntoks {
+            let tk = toks.get(i)
+            if tk.kind == TK_LB { depth += 1 }
+            else if tk.kind == TK_RB && depth > 0 { depth -= 1 }
+            else if depth == 0 && tk.kind == TK_IMPORT && i + 1 < ntoks && toks.get(i + 1).kind == TK_STR {
+                let spec = toks.get(i + 1).text
+                let mut resolved = Str::from_cstr("")
+                if !loader_resolve(ld, path, spec, &resolved) {
+                    diag_err(ld.reg, ld.pool, tk.span, pool_cat3(ld.pool, Str::from_cstr("cannot resolve import '"), spec, Str::from_cstr("'")))
+                } else {
+                    loader_collect_rec(ld, resolved, mods)
+                }
+                i += 1
+            }
+            i += 1
+        }
+        mods.push(LoadedMod { fid: fid, path: path, toks: toks })
+    }
+}
+
+fn loader_toks_use_str(toks: ptr<Vec<Token> >) -> bool {
+    unsafe {
+        let n: usize = toks.count()
+        let mut i: usize = 0
+        while i < n {
+            let tk = toks.get(i)
+            if tk.kind == TK_IDENT && (tk.text.eq(Str::from_cstr("str")) || tk.text.eq(Str::from_cstr("__NxStr"))) {
+                return true
+            }
+            i += 1
+        }
+    }
+    return false
+}
+
+fn loader_toks_use_simd(toks: ptr<Vec<Token> >) -> bool {
+    unsafe {
+        let n: usize = toks.count()
+        let mut i: usize = 0
+        while i < n {
+            let tk = toks.get(i)
+            if tk.kind == TK_IDENT {
+                let s = tk.text
+                if s.eq(Str::from_cstr("f32x4")) || s.eq(Str::from_cstr("f32x8")) ||
+                   s.eq(Str::from_cstr("i64x4")) ||
+                   s.eq(Str::from_cstr("cpu_has_sse2")) || s.eq(Str::from_cstr("cpu_has_avx")) ||
+                   s.eq(Str::from_cstr("cpu_has_avx2")) || s.eq(Str::from_cstr("cpu_has_fma")) ||
+                   s.eq(Str::from_cstr("cpu_has_neon")) ||
+                   s.eq(Str::from_cstr("simd_dot_f32")) || s.eq(Str::from_cstr("simd_saxpy_f32")) ||
+                   s.eq(Str::from_cstr("simd_sum_i64")) ||
+                   s.starts_with(Str::from_cstr("f32x4__")) ||
+                   s.starts_with(Str::from_cstr("f32x8__")) ||
+                   s.starts_with(Str::from_cstr("i64x4__")) {
+                    return true
+                }
+            }
+            i += 1
+        }
+    }
+    return false
+}
+
+fn loader_prepend_stdlib(ld: ptr<ModuleLoader>, pool: ptr<MemPool>, reg: ptr<SrcRegistry>, ast: ptr<AstArena>,
+                         mt: ptr<MacroTable>, entry_path: Str, mod_name: ptr<u8>, lam_seq: ptr<i32>) {
+    unsafe {
+        let mut rt_path = Str::from_cstr("")
+        if loader_resolve(ld, entry_path, Str::from_cstr(mod_name), &rt_path) {
+            let mut rt_mods = Vec<LoadedMod>::new(4)
+            loader_collect_rec(ld, rt_path, &rt_mods)
+            let rc: usize = rt_mods.count()
+            let mut ri: usize = 0
+            while ri < rc {
+                let mut st_toks = nx_macro_collect_and_strip(mt, reg, &rt_mods.data[ri].toks)
+                rt_mods.data[ri].toks.free()
+                if reg.error_count == 0 {
+                    let mut ex_toks = nx_macro_expand(mt, reg, &st_toks)
+                    st_toks.free()
+                    if reg.error_count == 0 {
+                        loader_parse_mod_toks(pool, reg, ast, rt_mods.data[ri].fid, ex_toks, lam_seq)
+                    } else {
+                        ex_toks.free()
+                    }
+                } else {
+                    st_toks.free()
+                }
+                ri += 1
+            }
+            rt_mods.free()
+        }
+    }
+}
+
+fn loader_parse_mod_toks(pool: ptr<MemPool>, reg: ptr<SrcRegistry>, ast: ptr<AstArena>, fid: i32, toks: Vec<Token>, lam_seq: ptr<i32>) {
+    unsafe {
+        let mut pr = Parser {
+            pool: pool, reg: reg, ast: ast, file_id: fid,
+            toks: toks, pos: 0, allow_struct_lit: true, pending_gt: false,
+            lam_seq: *lam_seq
+        }
+        pr_skip_nl(&pr)
+        while pr_peek(&pr).kind != TK_EOF {
+            let did = pr_parse_decl(&pr)
+            let d = ast.decls.get(did as usize)
+            if d.kind != DK_IMPORT { ast.top_decls.push(did) }
+            pr_skip_nl(&pr)
+            if reg.error_count > 32 { break }
+        }
+        *lam_seq = pr.lam_seq
+        pr.toks.free()
+    }
+}
+
+fn nx_load_all(pool: ptr<MemPool>, reg: ptr<SrcRegistry>, ast: ptr<AstArena>, entry_path: Str) {
+    unsafe {
+        let mut ld = ModuleLoader {
+            pool: pool, reg: reg, ast: ast,
+            seen_canon: Vec<Str>::new(16),
+            exe_dir: nx_exe_dir(pool)
+        }
+        let mut mods = Vec<LoadedMod>::new(16)
+        loader_collect_rec(&ld, nx_path_norm(pool, entry_path), &mods)
+
+        let mut mt = nx_macro_table_new(pool)
+        let mc: usize = mods.count()
+        let mut i: usize = 0
+        while i < mc {
+            let stripped = nx_macro_collect_and_strip(&mt, reg, &mods.data[i].toks)
+            mods.data[i].toks.free()
+            mods.data[i].toks = stripped
+            i += 1
+        }
+
+        let mut uses_str: bool = false
+        let mut uses_simd: bool = false
+        i = 0
+        while i < mc {
+            if reg.error_count == 0 {
+                let exp_toks = nx_macro_expand(&mt, reg, &mods.data[i].toks)
+                mods.data[i].toks.free()
+                mods.data[i].toks = exp_toks
+                if loader_toks_use_str(&mods.data[i].toks) { uses_str = true }
+                if loader_toks_use_simd(&mods.data[i].toks) { uses_simd = true }
+            } else {
+                mods.data[i].toks.free()
+                mods.data[i].toks = Vec<Token>::new(1)
+            }
+            i += 1
+        }
+
+        let mut lam_seq: i32 = 0
+        if reg.error_count == 0 && uses_str {
+            loader_prepend_stdlib(&ld, pool, reg, ast, &mt, entry_path, "std/str_rt", &lam_seq)
+        }
+        if reg.error_count == 0 && uses_simd {
+            loader_prepend_stdlib(&ld, pool, reg, ast, &mt, entry_path, "std/simd", &lam_seq)
+        }
+        ld.seen_canon.free()
+
+        i = 0
+        while i < mc {
+            if reg.error_count == 0 {
+                loader_parse_mod_toks(pool, reg, ast, mods.data[i].fid, mods.data[i].toks, &lam_seq)
+            } else {
+                mods.data[i].toks.free()
+            }
+            i += 1
+        }
+        mods.free()
+        nx_macro_table_free(&mt)
+    }
+}

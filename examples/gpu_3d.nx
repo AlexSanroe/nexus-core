@@ -1,0 +1,177 @@
+// NEXUS 0.6.0 -- Pure NEXUS Hardware-Accelerated OpenGL 3D GPU Engine (Zero Wrappers)
+import "std/math"
+import "std/time"
+import "std/win32"
+import "std/gl"
+
+extern "C" {
+    fn snprintf(buf: ptr<u8>, n: usize, fmt: ptr<u8>, ...) -> i32
+}
+
+fn draw_floor_grid(half_extent: i32, y: f32) {
+    unsafe {
+        glDisable(GL_LIGHTING)
+        glLineWidth(1.2)
+        glBegin(GL_LINES)
+        let mut i: i32 = -half_extent
+        while i <= half_extent {
+            let fi: f32 = i as f32
+            let lim: f32 = half_extent as f32
+            if i == 0 {
+                glColor4f(0.18, 0.72, 1.0, 0.65)
+            } else {
+                glColor4f(0.12, 0.24, 0.42, 0.40)
+            }
+            glVertex3f(fi, y, -lim); glVertex3f(fi, y, lim)
+            glVertex3f(-lim, y, fi); glVertex3f(lim, y, fi)
+            i += 1
+        }
+        glEnd()
+        glEnable(GL_LIGHTING)
+    }
+}
+
+fn main() -> i32 {
+    let mut win = gl_window_create("NEXUS 0.6.0 Native OpenGL 3D GPU Engine", 960, 600)
+    if !win.ok { return 1 }
+    defer gl_window_destroy(&win)
+
+    unsafe {
+        glEnable(GL_DEPTH_TEST)
+        glEnable(GL_LIGHTING)
+        glEnable(GL_LIGHT0)
+        glEnable(GL_COLOR_MATERIAL)
+        glEnable(GL_NORMALIZE)
+        glEnable(GL_BLEND)
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+        glShadeModel(GL_SMOOTH)
+        glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE)
+
+        let mut ambient: [f32; 4]  = [0.18, 0.20, 0.28, 1.0]
+        let mut diffuse: [f32; 4]  = [0.95, 0.96, 1.00, 1.0]
+        let mut specular: [f32; 4] = [1.00, 1.00, 1.00, 1.0]
+        glLightfv(GL_LIGHT0, GL_AMBIENT,  &ambient[0])
+        glLightfv(GL_LIGHT0, GL_DIFFUSE,  &diffuse[0])
+        glLightfv(GL_LIGHT0, GL_SPECULAR, &specular[0])
+        glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, &specular[0])
+        glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, 72.0)
+    }
+
+    let mut cam_yaw: f32 = 24.0
+    let mut cam_pitch: f32 = 18.0
+    let mut cam_dist: f32 = 7.8
+    let mut angle: f32 = 0.0
+    let mut paused: bool = false
+    let mut prev_space: bool = false
+
+    let mut last_fps_ms: u64 = time_ms()
+    let mut frames: u64 = 0
+    let mut title_buf: [u8; 160] = []
+    let mut rc = WinRect {}
+
+    while true {
+        win32_pump_events()
+        unsafe { if IsWindow(win.hwnd) == 0 { break } }
+        if key_down(VK_ESCAPE) { break }
+
+        if key_down(VK_LEFT)  || key_down(VK_A) { cam_yaw -= 1.8 }
+        if key_down(VK_RIGHT) || key_down(VK_D) { cam_yaw += 1.8 }
+        if key_down(VK_UP)    || key_down(VK_W) { cam_pitch += 1.4 }
+        if key_down(VK_DOWN)  || key_down(VK_S) { cam_pitch -= 1.4 }
+        if key_down(VK_Q) { cam_dist -= 0.12 }
+        if key_down(VK_E) { cam_dist += 0.12 }
+        if cam_dist < 3.5 { cam_dist = 3.5 }
+        if cam_dist > 20.0 { cam_dist = 20.0 }
+        if cam_pitch > 80.0 { cam_pitch = 80.0 }
+        if cam_pitch < -20.0 { cam_pitch = -20.0 }
+
+        let sp = key_down(VK_SPACE)
+        if sp && !prev_space { paused = !paused }
+        prev_space = sp
+
+        if !paused { angle += 0.9 }
+
+        unsafe {
+            GetClientRect(win.hwnd, &rc)
+            let mut w: i32 = rc.right - rc.left
+            let mut h: i32 = rc.bottom - rc.top
+            if w < 1 { w = 1 }
+            if h < 1 { h = 1 }
+            glViewport(0, 0, w, h)
+            gl_set_perspective(55.0, (w as f64) / (h as f64), 0.1, 100.0)
+
+            glClearColor(0.04, 0.06, 0.10, 1.0)
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
+
+            glLoadIdentity()
+            glTranslatef(0.0, -0.4, -cam_dist)
+            glRotatef(cam_pitch, 1.0, 0.0, 0.0)
+            glRotatef(cam_yaw, 0.0, 1.0, 0.0)
+
+            // Dynamic orbiting light
+            let rad: f64 = (angle as f64) * 0.025
+            let mut light_pos: [f32; 4] = [
+                (math_cos(rad) * 6.0) as f32,
+                5.5,
+                (math_sin(rad) * 6.0) as f32,
+                1.0
+            ]
+            glLightfv(GL_LIGHT0, GL_POSITION, &light_pos[0])
+
+            draw_floor_grid(12, -2.0)
+
+            // 1. Central spinning metallic core cube
+            glPushMatrix()
+            glRotatef(angle, 0.0, 1.0, 0.0)
+            glRotatef(angle * 0.65, 1.0, 0.0, 0.5)
+            glColor3f(0.14, 0.68, 0.98)
+            gl_draw_cube(0.95)
+            glPopMatrix()
+
+            // 2. Counter-rotating emerald crystal octahedron shell
+            glPushMatrix()
+            glRotatef(-angle * 1.4, 0.0, 1.0, 0.3)
+            glColor3f(0.10, 0.90, 0.62)
+            gl_draw_octahedron(1.55)
+            glPopMatrix()
+
+            // 3. Three orbiting shaded 3D satellites
+            let mut s: i32 = 0
+            while s < 3 {
+                let orbit_ang: f32 = angle * (1.2 + (s as f32) * 0.45) + (s as f32) * 120.0
+                let tilt: f32 = ((s as f32) - 1.0) * 26.0
+                let radius: f32 = 2.6 + (s as f32) * 0.75
+
+                glPushMatrix()
+                glRotatef(tilt, 1.0, 0.0, 0.4)
+                glRotatef(orbit_ang, 0.0, 1.0, 0.0)
+                glTranslatef(radius, 0.0, 0.0)
+                glRotatef(angle * 2.5, 1.0, 1.0, 0.0)
+                if s == 0 { glColor3f(0.98, 0.42, 0.22) }
+                else if s == 1 { glColor3f(0.96, 0.76, 0.14) }
+                else { glColor3f(0.76, 0.38, 0.98) }
+                gl_draw_octahedron(0.42)
+                glPopMatrix()
+                s += 1
+            }
+
+            SwapBuffers(win.hdc)
+            Sleep(14)
+        }
+
+        frames += 1
+        let now: u64 = time_ms()
+        if now - last_fps_ms >= 500 {
+            let fps: u64 = (frames * 1000) / (now - last_fps_ms)
+            unsafe {
+                snprintf(&title_buf[0], 160,
+                         "NEXUS 0.6.0 Native OpenGL 3D GPU Engine | %llu FPS | WASD/Arrows: Orbit | Q/E: Zoom | Space: Pause | ESC: Exit",
+                         fps)
+                SetWindowTextA(win.hwnd, &title_buf[0])
+            }
+            frames = 0
+            last_fps_ms = now
+        }
+    }
+    return 0
+}

@@ -1,0 +1,82 @@
+// NEXUS v16.0.0 -- String Interpolation, 3-Level Class Inheritance + super, Pattern Matching, Multi-Core spawn/await & Channels
+
+// 1. String Interpolation (expressions, nested maps, numbers)
+user = { name: "NEXUS", ver: 16 }
+msg = "Engine=${user.name} v${user.ver} sum=${19 + 23}"
+assert(msg == "Engine=NEXUS v16 sum=42", "String interpolation verified")
+assert("${100}" == "100", "Leading interpolation produces string")
+
+// 2. 3-Level Class Inheritance (`<` and `extends`) + Multi-Level `super`
+class Entity {
+    fn init(name) { this.name = name }
+    fn tag() { return "Entity(${this.name})" }
+}
+class Animal < Entity {
+    fn init(name, sound) { super.init(name); this.sound = sound }
+    fn tag() { return "${super.tag()}::Animal(${this.sound})" }
+}
+class Dog extends Animal {
+    fn init(name) { super.init(name, "woof") }
+    fn tag() { return "${super.tag()}::Dog" }
+}
+d = Dog("Rex")
+assert(d.tag() == "Entity(Rex)::Animal(woof)::Dog", "3-level inheritance + super chain verified")
+
+// 3. Pattern Matching (`match` as Expression + Multi-Pattern Arms + Wildcard `_`)
+fn classify_http(code) {
+    return match code {
+        200, 201, 204 => "SUCCESS"
+        400, 404 => "CLIENT_ERROR"
+        500 => "SERVER_ERROR"
+        _ => "UNKNOWN"
+    }
+}
+assert(classify_http(201) == "SUCCESS" and classify_http(404) == "CLIENT_ERROR" and classify_http(999) == "UNKNOWN", "match expression verified")
+
+// 4. Thread-Safe Channels (`chan_new` / `chan_send` / `chan_recv`) + Dynamic `spawn`/`await`
+ch = chan_new(8)
+fn producer(out_ch) {
+    chan_send(out_ch, "msg-1")
+    chan_send(out_ch, "msg-2")
+    return 2
+}
+pt = spawn(producer, ch)
+m1 = chan_recv(ch)
+m2 = chan_recv(ch)
+sent_n = await(pt)
+assert(m1 == "msg-1" and m2 == "msg-2" and sent_n == 2, "Dynamic spawn + Channel IPC verified")
+
+// 5. Lock-Free Multi-Core Parallel Native JIT `spawn` / `await` Benchmark
+fn heavy_primes(limit) {
+    cnt = 0
+    n = 2
+    while n <= limit {
+        ok = 1
+        d = 2
+        while d * d <= n {
+            if n % d == 0 { ok = 0; break }
+            d += 1
+        }
+        cnt += ok
+        n += 1
+    }
+    return cnt
+}
+
+// Warm up JIT once, then compare 4x sequential vs 4x parallel multi-core spawn
+assert(heavy_primes(100) == 25, "warmup")
+t0 = time_ms()
+seq_sum = heavy_primes(250000) + heavy_primes(250000) + heavy_primes(250000) + heavy_primes(250000)
+t1 = time_ms()
+j1 = spawn(heavy_primes, 250000)
+j2 = spawn(heavy_primes, 250000)
+j3 = spawn(heavy_primes, 250000)
+j4 = spawn(heavy_primes, 250000)
+par_sum = await(j1) + await(j2) + await(j3) + await(j4)
+t2 = time_ms()
+
+assert(seq_sum == 88176 and par_sum == 88176, "4x parallel JIT primes exact (4 * 22044 == 88176)")
+print("[PASS] v16 Complete Suite: Interpolation + 3-Level Inheritance/super + match + Channels + Multi-Core JIT:")
+print("  4x primes(250k) Sequential: ${t1 - t0} ms | 4-Core Parallel spawn/await: ${t2 - t1} ms (speedup=${(t1 - t0) / (t2 - t1)}x)")
+jit_stats()
+gc_stats()

@@ -1,0 +1,456 @@
+// NEXUS v3.0.0 Standard Library: Built-In Embedded Relational SQL Engine
+// Supports: CREATE TABLE, INSERT INTO, SELECT [* | cols] [WHERE col = val], UPDATE, DELETE, DROP TABLE, Disk Save/Load, JSON export
+import "std/mem"
+import "std/str"
+import "std/vec"
+import "std/fs"
+
+struct SqlPool {
+    buf: ptr<u8>
+    pos: usize
+    cap: usize
+}
+
+impl SqlPool {
+    fn new(cap_bytes: usize) -> SqlPool {
+        let mut c: usize = cap_bytes
+        if c < 131072 { c = 131072 }
+        let mut p: ptr<u8> = null
+        unsafe { p = malloc(c) as ptr<u8> }
+        return SqlPool { buf: p, pos: 0, cap: c }
+    }
+
+    fn intern(mut self, s: Str) -> Str {
+        let n: usize = s.len()
+        if self.pos + n + 1 > self.cap { return Str::from_cstr("") }
+        let start: usize = self.pos
+        self.pos += n + 1
+        unsafe {
+            for i in 0..n { self.buf[start + i] = s.at(i) }
+            self.buf[start + n] = 0
+            return Str::from_slice(self.buf[start..(start + n)])
+        }
+    }
+
+    fn free(mut self) {
+        unsafe {
+            if self.buf != null { free(self.buf as ptr<void>); self.buf = null }
+        }
+        self.pos = 0
+        self.cap = 0
+    }
+}
+
+fn sql_lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { return c + 32 }
+    return c
+}
+
+fn sql_eq_ci(a: Str, b: Str) -> bool {
+    if a.len() != b.len() { return false }
+    let n: usize = a.len()
+    for i in 0..n {
+        if sql_lower_byte(a.at(i)) != sql_lower_byte(b.at(i)) { return false }
+    }
+    return true
+}
+
+fn sql_is_ident(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-'
+}
+
+fn sql_tokenize(sql: Str) -> Vec<Str> {
+    let mut toks = Vec<Str>::new(16)
+    let n: usize = sql.len()
+    let mut i: usize = 0
+    while i < n {
+        let c: u8 = sql.at(i)
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == ';' {
+            i += 1
+        } else if c == 39 || c == 34 {
+            let q: u8 = c
+            i += 1
+            let start: usize = i
+            while i < n && sql.at(i) != q { i += 1 }
+            toks.push(sql.sub(start, i))
+            if i < n { i += 1 }
+        } else if c == '(' || c == ')' || c == ',' || c == '*' || c == '=' {
+            toks.push(sql.sub(i, i + 1))
+            i += 1
+        } else {
+            let start: usize = i
+            while i < n && sql_is_ident(sql.at(i)) { i += 1 }
+            if i > start { toks.push(sql.sub(start, i)) } else { i += 1 }
+        }
+    }
+    return toks
+}
+
+struct SqlTable {
+    name: Str
+    cols: Vec<Str>
+    cells: Vec<Str>
+    alive: Vec<u8>
+}
+
+impl SqlTable {
+    fn col_index(self, cname: Str) -> i64 {
+        let n: usize = self.cols.count()
+        for i in 0..n {
+            if sql_eq_ci(self.cols.get(i), cname) { return i as i64 }
+        }
+        return -1
+    }
+
+    fn free(mut self) {
+        self.cols.free()
+        self.cells.free()
+        self.alive.free()
+    }
+}
+
+struct SqlResult {
+    ok: bool
+    affected: i64
+    cols: Vec<Str>
+    cells: Vec<Str>
+    row_count: usize
+    col_count: usize
+}
+
+fn sql_push_bytes(out: ptr<Vec<u8>>, s: Str) {
+    let n: usize = s.len()
+    unsafe { for i in 0..n { out.push(s.at(i)) } }
+}
+
+impl SqlResult {
+    fn empty(ok: bool, affected: i64) -> SqlResult {
+        return SqlResult {
+            ok: ok, affected: affected,
+            cols: Vec<Str>::new(4), cells: Vec<Str>::new(4),
+            row_count: 0, col_count: 0
+        }
+    }
+
+    fn get(self, row: usize, col: usize) -> Str {
+        if row >= self.row_count || col >= self.col_count { return Str::from_cstr("") }
+        return self.cells.get(row * self.col_count + col)
+    }
+
+    fn to_json(self, pool: ptr<SqlPool>) -> Str {
+        let mut out = Vec<u8>::new(128)
+        defer out.free()
+        out.push('[')
+        for r in 0..self.row_count {
+            if r > 0 { out.push(',') }
+            out.push('{')
+            for c in 0..self.col_count {
+                if c > 0 { out.push(',') }
+                out.push(34)
+                sql_push_bytes(&out, self.cols.get(c))
+                out.push(34)
+                out.push(':')
+                out.push(34)
+                let val = self.get(r, c)
+                for k in 0..val.len() {
+                    let ch: u8 = val.at(k)
+                    if ch == 34 { out.push(92); out.push(34) }
+                    else if ch == 92 { out.push(92); out.push(92) }
+                    else { out.push(ch) }
+                }
+                out.push(34)
+            }
+            out.push('}')
+        }
+        out.push(']')
+        let n: usize = out.count()
+        unsafe {
+            let mem = malloc(n + 1) as ptr<u8>
+            defer free(mem as ptr<void>)
+            for i in 0..n { mem[i] = out.get(i) }
+            mem[n] = 0
+            return pool.intern(Str::from_slice(mem[0..n]))
+        }
+    }
+
+    fn free(mut self) {
+        self.cols.free()
+        self.cells.free()
+    }
+}
+
+struct SqlDb {
+    pool: SqlPool
+    tables: Vec<SqlTable>
+}
+
+impl SqlDb {
+    fn open() -> SqlDb {
+        return SqlDb { pool: SqlPool::new(262144), tables: Vec<SqlTable>::new(8) }
+    }
+
+    fn find_table(self, name: Str) -> i64 {
+        let n: usize = self.tables.count()
+        for i in 0..n {
+            let t = self.tables.get(i)
+            if sql_eq_ci(t.name, name) { return i as i64 }
+        }
+        return -1
+    }
+
+    fn exec(mut self, sql: Str) -> SqlResult {
+        let mut toks = sql_tokenize(sql)
+        defer toks.free()
+        let tn: usize = toks.count()
+        if tn == 0 { return SqlResult::empty(false, 0) }
+        let kw = toks.get(0)
+
+        // CREATE TABLE <name> (col1, col2, ...)
+        if sql_eq_ci(kw, Str::from_cstr("CREATE")) && tn >= 5 && sql_eq_ci(toks.get(1), Str::from_cstr("TABLE")) {
+            let tname = self.pool.intern(toks.get(2))
+            if self.find_table(tname) >= 0 { return SqlResult::empty(false, 0) }
+            let mut cols = Vec<Str>::new(8)
+            let mut i: usize = 3
+            while i < tn {
+                let tk = toks.get(i)
+                if !tk.eq(Str::from_cstr("(")) && !tk.eq(Str::from_cstr(")")) && !tk.eq(Str::from_cstr(",")) {
+                    cols.push(self.pool.intern(tk))
+                }
+                i += 1
+            }
+            let tbl = SqlTable { name: tname, cols: cols, cells: Vec<Str>::new(16), alive: Vec<u8>::new(8) }
+            self.tables.push(tbl)
+            return SqlResult::empty(true, 0)
+        }
+
+        // DROP TABLE <name>
+        if sql_eq_ci(kw, Str::from_cstr("DROP")) && tn >= 3 && sql_eq_ci(toks.get(1), Str::from_cstr("TABLE")) {
+            let ti = self.find_table(toks.get(2))
+            if ti < 0 { return SqlResult::empty(false, 0) }
+            let mut tbl = self.tables.get(ti as usize)
+            tbl.name = Str::from_cstr("")
+            self.tables.set(ti as usize, tbl)
+            return SqlResult::empty(true, 1)
+        }
+
+        // INSERT INTO <name> VALUES (v1, v2, ...)
+        if sql_eq_ci(kw, Str::from_cstr("INSERT")) && tn >= 6 && sql_eq_ci(toks.get(1), Str::from_cstr("INTO")) {
+            let ti = self.find_table(toks.get(2))
+            if ti < 0 { return SqlResult::empty(false, 0) }
+            let mut tbl = self.tables.get(ti as usize)
+            let mut i: usize = 3
+            while i < tn && !sql_eq_ci(toks.get(i), Str::from_cstr("VALUES")) { i += 1 }
+            if i >= tn { return SqlResult::empty(false, 0) }
+            i += 1
+            let mut added: usize = 0
+            while i < tn {
+                let tk = toks.get(i)
+                if !tk.eq(Str::from_cstr("(")) && !tk.eq(Str::from_cstr(")")) && !tk.eq(Str::from_cstr(",")) {
+                    tbl.cells.push(self.pool.intern(tk))
+                    added += 1
+                }
+                i += 1
+            }
+            let ncol: usize = tbl.cols.count()
+            while added < ncol { tbl.cells.push(Str::from_cstr("")); added += 1 }
+            tbl.alive.push(1)
+            self.tables.set(ti as usize, tbl)
+            return SqlResult::empty(true, 1)
+        }
+
+        // SELECT <* | c1, c2> FROM <name> [WHERE col = val]
+        if sql_eq_ci(kw, Str::from_cstr("SELECT")) {
+            let mut fi: usize = 1
+            while fi < tn && !sql_eq_ci(toks.get(fi), Str::from_cstr("FROM")) { fi += 1 }
+            if fi + 1 >= tn { return SqlResult::empty(false, 0) }
+            let ti = self.find_table(toks.get(fi + 1))
+            if ti < 0 { return SqlResult::empty(false, 0) }
+            let tbl = self.tables.get(ti as usize)
+            let ncol: usize = tbl.cols.count()
+
+            let mut sel_idx = Vec<usize>::new(8)
+            defer sel_idx.free()
+            let mut res = SqlResult::empty(true, 0)
+
+            if toks.get(1).eq(Str::from_cstr("*")) {
+                for c in 0..ncol { sel_idx.push(c); res.cols.push(tbl.cols.get(c)) }
+            } else {
+                let mut k: usize = 1
+                while k < fi {
+                    let tk = toks.get(k)
+                    if !tk.eq(Str::from_cstr(",")) {
+                        let ci = tbl.col_index(tk)
+                        if ci >= 0 { sel_idx.push(ci as usize); res.cols.push(tbl.cols.get(ci as usize)) }
+                    }
+                    k += 1
+                }
+            }
+
+            let mut has_where: bool = false
+            let mut wcol: i64 = -1
+            let mut wval = Str::from_cstr("")
+            if fi + 5 < tn && sql_eq_ci(toks.get(fi + 2), Str::from_cstr("WHERE")) {
+                has_where = true
+                wcol = tbl.col_index(toks.get(fi + 3))
+                wval = toks.get(fi + 5)
+            }
+
+            let nrows: usize = tbl.alive.count()
+            res.col_count = sel_idx.count()
+            for r in 0..nrows {
+                if tbl.alive.get(r) == 0 { continue }
+                if has_where {
+                    if wcol < 0 { continue }
+                    let cv = tbl.cells.get(r * ncol + (wcol as usize))
+                    if !cv.eq(wval) { continue }
+                }
+                for s in 0..res.col_count {
+                    res.cells.push(tbl.cells.get(r * ncol + sel_idx.get(s)))
+                }
+                res.row_count += 1
+            }
+            return res
+        }
+
+        // UPDATE <name> SET col = val [WHERE wcol = wval]
+        if sql_eq_ci(kw, Str::from_cstr("UPDATE")) && tn >= 6 && sql_eq_ci(toks.get(2), Str::from_cstr("SET")) {
+            let ti = self.find_table(toks.get(1))
+            if ti < 0 { return SqlResult::empty(false, 0) }
+            let mut tbl = self.tables.get(ti as usize)
+            let ncol: usize = tbl.cols.count()
+            let scol = tbl.col_index(toks.get(3))
+            if scol < 0 { return SqlResult::empty(false, 0) }
+            let sval = self.pool.intern(toks.get(5))
+
+            let mut has_where: bool = false
+            let mut wcol: i64 = -1
+            let mut wval = Str::from_cstr("")
+            if tn >= 10 && sql_eq_ci(toks.get(6), Str::from_cstr("WHERE")) {
+                has_where = true
+                wcol = tbl.col_index(toks.get(7))
+                wval = toks.get(9)
+            }
+
+            let mut cnt: i64 = 0
+            let nrows: usize = tbl.alive.count()
+            for r in 0..nrows {
+                if tbl.alive.get(r) == 0 { continue }
+                if has_where {
+                    if wcol < 0 || !tbl.cells.get(r * ncol + (wcol as usize)).eq(wval) { continue }
+                }
+                tbl.cells.set(r * ncol + (scol as usize), sval)
+                cnt += 1
+            }
+            self.tables.set(ti as usize, tbl)
+            return SqlResult::empty(true, cnt)
+        }
+
+        // DELETE FROM <name> [WHERE wcol = wval]
+        if sql_eq_ci(kw, Str::from_cstr("DELETE")) && tn >= 3 && sql_eq_ci(toks.get(1), Str::from_cstr("FROM")) {
+            let ti = self.find_table(toks.get(2))
+            if ti < 0 { return SqlResult::empty(false, 0) }
+            let mut tbl = self.tables.get(ti as usize)
+            let ncol: usize = tbl.cols.count()
+
+            let mut has_where: bool = false
+            let mut wcol: i64 = -1
+            let mut wval = Str::from_cstr("")
+            if tn >= 7 && sql_eq_ci(toks.get(3), Str::from_cstr("WHERE")) {
+                has_where = true
+                wcol = tbl.col_index(toks.get(4))
+                wval = toks.get(6)
+            }
+
+            let mut cnt: i64 = 0
+            let nrows: usize = tbl.alive.count()
+            for r in 0..nrows {
+                if tbl.alive.get(r) == 0 { continue }
+                if has_where {
+                    if wcol < 0 || !tbl.cells.get(r * ncol + (wcol as usize)).eq(wval) { continue }
+                }
+                tbl.alive.set(r, 0)
+                cnt += 1
+            }
+            self.tables.set(ti as usize, tbl)
+            return SqlResult::empty(true, cnt)
+        }
+
+        return SqlResult::empty(false, 0)
+    }
+
+    fn save(self, path: ptr<u8>) -> bool {
+        let mut out = Vec<u8>::new(512)
+        defer out.free()
+        let nt: usize = self.tables.count()
+        for t in 0..nt {
+            let tbl = self.tables.get(t)
+            if tbl.name.len() == 0 { continue }
+            sql_push_bytes(&out, Str::from_cstr("CREATE TABLE "))
+            sql_push_bytes(&out, tbl.name)
+            sql_push_bytes(&out, Str::from_cstr(" ("))
+            let nc: usize = tbl.cols.count()
+            for c in 0..nc {
+                if c > 0 { sql_push_bytes(&out, Str::from_cstr(", ")) }
+                sql_push_bytes(&out, tbl.cols.get(c))
+            }
+            sql_push_bytes(&out, Str::from_cstr(")\n"))
+            let nr: usize = tbl.alive.count()
+            for r in 0..nr {
+                if tbl.alive.get(r) == 0 { continue }
+                sql_push_bytes(&out, Str::from_cstr("INSERT INTO "))
+                sql_push_bytes(&out, tbl.name)
+                sql_push_bytes(&out, Str::from_cstr(" VALUES ("))
+                for c in 0..nc {
+                    if c > 0 { sql_push_bytes(&out, Str::from_cstr(", ")) }
+                    out.push(39)
+                    sql_push_bytes(&out, tbl.cells.get(r * nc + c))
+                    out.push(39)
+                }
+                sql_push_bytes(&out, Str::from_cstr(")\n"))
+            }
+        }
+        let n: usize = out.count()
+        unsafe {
+            let mem = malloc(n + 1) as ptr<u8>
+            defer free(mem as ptr<void>)
+            for i in 0..n { mem[i] = out.get(i) }
+            mem[n] = 0
+            return fs_write_file(path, Str::from_slice(mem[0..n]))
+        }
+    }
+
+    fn load(mut self, path: ptr<u8>) -> bool {
+        if !fs_exists(path) { return false }
+        let mut arena = arena_new(262144)
+        defer arena_free(&arena)
+        let dump = fs_read_file(&arena, path)
+        let n: usize = dump.len()
+        let mut start: usize = 0
+        let mut i: usize = 0
+        while i <= n {
+            if i == n || dump.at(i) == 10 {
+                if i > start {
+                    let line = dump.sub(start, i).trim()
+                    if line.len() > 0 {
+                        let mut r = self.exec(line)
+                        r.free()
+                    }
+                }
+                start = i + 1
+            }
+            i += 1
+        }
+        return true
+    }
+
+    fn close(mut self) {
+        let nt: usize = self.tables.count()
+        for t in 0..nt {
+            let mut tbl = self.tables.get(t)
+            tbl.free()
+        }
+        self.tables.free()
+        self.pool.free()
+    }
+}

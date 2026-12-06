@@ -1,0 +1,210 @@
+// NEXUS 0.7.0 -- Multi-Core Parallel Tensor Engine + Real Neural Network Training (Pure NEXUS)
+import "std/mem"
+import "std/time"
+import "std/math"
+import "std/tensor"
+import "std/thread"
+
+extern "C" {
+    fn printf(fmt: ptr<u8>, ...) -> i32
+}
+
+struct MatMulJob {
+    a: Tensor2D
+    b: Tensor2D
+    c: Tensor2D
+    row_start: usize
+    row_end: usize
+}
+
+fn matmul_worker(arg: ptr<void>) -> u32 {
+    unsafe {
+        let job = arg as ptr<MatMulJob>
+        let a = job.a
+        let b = job.b
+        let out = job.c
+        let k_dim: usize = a.cols
+        let n: usize = b.cols
+
+        for i in job.row_start..job.row_end {
+            let row_a: usize = i * k_dim
+            let row_c: usize = i * n
+            for j in 0..n {
+                out.data[row_c + j] = 0.0
+            }
+            for k in 0..k_dim {
+                let a_ik: f32 = a.data[row_a + k]
+                let row_b: usize = k * n
+                for j in 0..n {
+                    out.data[row_c + j] += a_ik * b.data[row_b + j]
+                }
+            }
+        }
+    }
+    return 0
+}
+
+fn sigmoid(x: f64) -> f64 {
+    return 1.0 / (1.0 + math_exp(-x))
+}
+
+fn rand_weight(seed: ptr<u64>) -> f64 {
+    unsafe {
+        let mut s: u64 = *seed
+        s = s ^ (s << 13)
+        s = s ^ (s >> 7)
+        s = s ^ (s << 17)
+        *seed = s
+        let frac: f64 = ((s & 0xFFFF) as f64) / 65535.0
+        return frac * 2.0 - 1.0
+    }
+}
+
+fn run_multicore_matmul() {
+    let mut arena = arena_new(8 * 1024 * 1024)
+    defer arena_free(&arena)
+
+    let n: usize = 512
+    let a = tensor_alloc(&arena, n, n)
+    let b = tensor_alloc(&arena, n, n)
+    let c = tensor_alloc(&arena, n, n)
+    tensor_fill_pattern(a, 0.125, -0.5)
+    tensor_fill_pattern(b, 0.0625, -0.25)
+
+    // Single-core baseline
+    let t_s0: u64 = time_ms()
+    tensor_matmul(a, b, c)
+    let t_s1: u64 = time_ms()
+    let ms_1c: u64 = t_s1 - t_s0
+    let chk_1c: f64 = tensor_checksum(c)
+
+    // Multi-core parallel execution across OS threads
+    let mut num_threads: usize = thread_cpu_count()
+    if num_threads > 8 { num_threads = 8 }
+    let mut jobs: [MatMulJob; 8] = []
+    let mut handles: [ptr<void>; 8] = []
+    let chunk: usize = n / num_threads
+
+    let t_m0: u64 = time_ms()
+    for t in 0..num_threads {
+        let rs: usize = t * chunk
+        let mut re: usize = rs + chunk
+        if t + 1 == num_threads { re = n }
+        jobs[t] = MatMulJob { a: a, b: b, c: c, row_start: rs, row_end: re }
+        unsafe {
+            handles[t] = thread_spawn(matmul_worker, (&jobs[t]) as ptr<void>)
+        }
+    }
+    for t in 0..num_threads {
+        thread_join(handles[t])
+    }
+    let t_m1: u64 = time_ms()
+    let ms_mc: u64 = t_m1 - t_m0
+    let chk_mc: f64 = tensor_checksum(c)
+
+    let flops: f64 = 2.0 * (n as f64) * (n as f64) * (n as f64)
+    let mut gf_1c: f64 = 0.0
+    let mut gf_mc: f64 = 0.0
+    if ms_1c > 0 { gf_1c = flops / ((ms_1c as f64) * 1000000.0) }
+    if ms_mc > 0 { gf_mc = flops / ((ms_mc as f64) * 1000000.0) }
+
+    unsafe {
+        printf("=== [1/2] Multi-Core 512x512 f32 MatMul (268.4M FLOPs) ===\n")
+        printf("  1 Core  : %llu ms | %.2f GFLOPS | checksum=%.2f\n", ms_1c, gf_1c, chk_1c)
+        printf("  %llu Cores : %llu ms | %.2f GFLOPS | checksum=%.2f\n\n", num_threads as u64, ms_mc, gf_mc, chk_mc)
+    }
+}
+
+fn run_neural_network_training() {
+    // Train a real 2 -> 8 -> 1 MLP with backpropagation on non-linear XOR
+    let x0: [f64; 4] = [0.0, 0.0, 1.0, 1.0]
+    let x1: [f64; 4] = [0.0, 1.0, 0.0, 1.0]
+    let yt: [f64; 4] = [0.0, 1.0, 1.0, 0.0]
+
+    let mut w1: [f64; 16] = []  // 2 x 8
+    let mut b1: [f64; 8]  = []
+    let mut w2: [f64; 8]  = []  // 8 x 1
+    let mut b2: f64 = 0.0
+
+    let mut seed: u64 = 133742069
+    for i in 0..16 { w1[i] = rand_weight(&seed) }
+    for i in 0..8  { b1[i] = rand_weight(&seed) * 0.2 }
+    for i in 0..8  { w2[i] = rand_weight(&seed) }
+    b2 = 0.0
+
+    let lr: f64 = 0.8
+    let epochs: i64 = 20000
+    let mut h: [f64; 8] = []
+    let mut first_loss: f64 = 0.0
+    let mut final_loss: f64 = 0.0
+
+    let t0: u64 = time_ms()
+    for ep in 0..epochs {
+        let mut dw1: [f64; 16] = []
+        let mut db1: [f64; 8]  = []
+        let mut dw2: [f64; 8]  = []
+        let mut db2: f64 = 0.0
+        let mut loss: f64 = 0.0
+
+        for s in 0..4 {
+            let a0: f64 = x0[s]
+            let a1: f64 = x1[s]
+            // Forward: input -> hidden
+            for j in 0..8 {
+                let z: f64 = a0 * w1[j] + a1 * w1[8 + j] + b1[j]
+                h[j] = sigmoid(z)
+            }
+            // Forward: hidden -> output
+            let mut zo: f64 = b2
+            for j in 0..8 { zo += h[j] * w2[j] }
+            let out: f64 = sigmoid(zo)
+
+            let err: f64 = out - yt[s]
+            loss += err * err
+
+            // Backprop: output -> hidden -> input
+            let d_out: f64 = err * out * (1.0 - out)
+            db2 += d_out
+            for j in 0..8 {
+                dw2[j] += d_out * h[j]
+                let d_h: f64 = d_out * w2[j] * h[j] * (1.0 - h[j])
+                db1[j] += d_h
+                dw1[j] += d_h * a0
+                dw1[8 + j] += d_h * a1
+            }
+        }
+
+        // Gradient descent update
+        let step: f64 = lr / 4.0
+        for i in 0..16 { w1[i] -= step * dw1[i] }
+        for j in 0..8 {
+            b1[j] -= step * db1[j]
+            w2[j] -= step * dw2[j]
+        }
+        b2 -= step * db2
+
+        if ep == 0 { first_loss = loss / 4.0 }
+        final_loss = loss / 4.0
+    }
+    let t1: u64 = time_ms()
+
+    unsafe {
+        printf("=== [2/2] Pure NEXUS Neural Network Backprop (2->8->1 MLP, %lld epochs) ===\n", epochs)
+        printf("  Training time : %llu ms | Loss: %.6f -> %.6f\n", t1 - t0, first_loss, final_loss)
+        for s in 0..4 {
+            for j in 0..8 {
+                h[j] = sigmoid(x0[s] * w1[j] + x1[s] * w1[8 + j] + b1[j])
+            }
+            let mut zo: f64 = b2
+            for j in 0..8 { zo += h[j] * w2[j] }
+            let pred: f64 = sigmoid(zo)
+            printf("  XOR(%.0f, %.0f) -> pred=%.4f (target=%.0f)\n", x0[s], x1[s], pred, yt[s])
+        }
+    }
+}
+
+fn main() -> i32 {
+    run_multicore_matmul()
+    run_neural_network_training()
+    return 0
+}

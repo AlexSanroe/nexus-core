@@ -1,0 +1,67 @@
+// NEXUS v19.0.0 -- ChaCha20+HMAC AEAD, CSPRNG/UUIDv4, SQL JOIN+Aggregates+LIKE, ??/?., for k,v, Time, CSV & {n,m} Regex
+
+// 1. Optional Chaining (`?.`) & Null Coalescing (`??`)
+cfg = { server: { host: "0.0.0.0" } }
+host = cfg?.server?.host ?? "127.0.0.1"
+port = cfg?.server?.port ?? 8443
+missing = nil?.deep?.field ?? "safe-default"
+assert(host == "0.0.0.0" and port == 8443 and missing == "safe-default", "`?.` and `??` verified")
+
+// 2. 2-Variable `for k, v in map` and `for i, x in list`
+fn sum_map_and_list(m, arr) {
+    m_sum = 0
+    for k, v in m {
+        if len(k) > 0 { m_sum += v }
+    }
+    l_sum = 0
+    for i, x in arr {
+        l_sum += i * 10 + x
+    }
+    return m_sum + l_sum
+}
+assert(sum_map_and_list({ a: 10, b: 20, c: 30 }, [1, 2, 3]) == 96, "for k,v in map & for i,x in list verified")
+
+// 3. RFC-8439 ChaCha20 + HMAC-SHA256 Authenticated Encryption, CSPRNG & UUID v4
+u1 = uuid_v4(); u2 = uuid_v4()
+assert(len(u1) == 36 and u1 != u2 and regex_match("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", u1), "UUID v4 format & uniqueness verified")
+rnd = crypto_random_hex(32)
+assert(len(rnd) == 64, "CSPRNG 32-byte hex verified")
+
+secret = "master-vault-key-2026"
+ct = crypto_encrypt(secret, "NEXUS v19 Top-Secret Payload!")
+pt = crypto_decrypt(secret, ct)
+wrong = crypto_decrypt("bad-key", ct)
+bad_pfx = str_starts_with(ct, "ff") ? "00" : "ff"
+tampered = crypto_decrypt(secret, bad_pfx + str_sub(ct, 2, len(ct)))
+assert(pt == "NEXUS v19 Top-Secret Payload!" and wrong == nil and tampered == nil, "ChaCha20+HMAC AEAD encrypt/decrypt/tamper rejection verified")
+
+// 4. Relational SQL INNER JOIN + Aggregates (COUNT/SUM/AVG/MAX) + LIKE Wildcard
+db = sql_open("build/v19_shop.nxsql")
+sql_exec(db, "CREATE TABLE customers (id, name)")
+sql_exec(db, "CREATE TABLE orders (oid, cid, amount, tag)")
+sql_exec(db, "DELETE FROM customers")
+sql_exec(db, "DELETE FROM orders")
+sql_exec(db, "INSERT INTO customers (id, name) VALUES (1, 'Ada Lovelace')")
+sql_exec(db, "INSERT INTO customers (id, name) VALUES (2, 'Alan Turing')")
+sql_exec(db, "INSERT INTO orders (oid, cid, amount, tag) VALUES (101, 1, 250, 'pro-license')")
+sql_exec(db, "INSERT INTO orders (oid, cid, amount, tag) VALUES (102, 1, 150, 'pro-addon')")
+sql_exec(db, "INSERT INTO orders (oid, cid, amount, tag) VALUES (103, 2, 500, 'enterprise')")
+
+joined = sql_exec(db, "SELECT customers.name AS buyer, orders.amount AS amt FROM customers INNER JOIN orders ON customers.id = orders.cid WHERE orders.tag LIKE 'pro%' ORDER BY orders.amount DESC")
+assert(len(joined) == 2 and joined[0].buyer == "Ada Lovelace" and joined[0].amt == 250 and joined[1].amt == 150, "SQL INNER JOIN + LIKE + AS + ORDER BY verified")
+
+stats = sql_exec(db, "SELECT COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS avg_amt, MAX(amount) AS top FROM orders")
+assert(stats[0].cnt == 3 and stats[0].total == 900 and stats[0].avg_amt == 300 and stats[0].top == 500, "SQL COUNT/SUM/AVG/MAX verified")
+
+// 5. Wall-Clock UTC Time & Native CSV Round-Trip
+ts = time_unix(); iso = time_iso()
+assert(ts > 1700000000 and regex_match("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$", iso), "Wall-clock UTC time verified")
+csv_txt = csv_stringify([["name", "note"], ["NEXUS", "fast, clean"]])
+parsed = csv_parse(csv_txt)
+assert(len(parsed) == 2 and parsed[1][0] == "NEXUS" and parsed[1][1] == "fast, clean", "CSV stringify + quoted parse verified")
+
+// 6. Verify JIT Profiler catches a hot JIT function cleanly
+fn fast_tri(n) { s = 0; i = 1; while i <= n { s += i; i += 1 }; return s }
+assert(fast_tri(10000) == 50005000, "fast_tri exact")
+
+print("[PASS] v19 Complete Suite: ChaCha20+HMAC AEAD + UUIDv4 + SQL JOIN/Agg/LIKE + ??/?. + for k,v + Time/CSV (${iso})")

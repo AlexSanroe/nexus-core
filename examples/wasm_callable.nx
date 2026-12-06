@@ -1,0 +1,6 @@
+struct MulAdd { m: i64, b: i64 }
+impl MulAdd { fn op_call(self, x: i64) -> i64 { return self.m * x + self.b } }
+fn wasm_call_test() -> i64 {
+    let f = MulAdd { m: 6, b: 7 }
+    return f(8) // 55
+}

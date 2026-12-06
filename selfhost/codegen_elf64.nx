@@ -1,0 +1,1145 @@
+// NEXUS Self-Hosted Compiler -- Direct Linux/Darwin x86_64 SysV Executable Backend
+// System V AMD64 ABI + Raw Syscalls + ELF64 .symtab / DWARF-4 (Zero gcc, Zero ld)
+import "dbg_emit.nx"
+
+const ER_RAX: i32 = 0
+const ER_RCX: i32 = 1
+const ER_RDX: i32 = 2
+const ER_RBX: i32 = 3
+const ER_RSP: i32 = 4
+const ER_RBP: i32 = 5
+const ER_RSI: i32 = 6
+const ER_RDI: i32 = 7
+const ER_R8:  i32 = 8
+const ER_R9:  i32 = 9
+const ER_R10: i32 = 10
+const ER_R11: i32 = 11
+const ER_R12: i32 = 12
+const ER_R13: i32 = 13
+const ER_R14: i32 = 14
+const ER_R15: i32 = 15
+
+fn elf_callee_reg(k: i32) -> i32 {
+    if k == 0 { return ER_RBX }
+    if k == 1 { return ER_R12 }
+    if k == 2 { return ER_R13 }
+    if k == 3 { return ER_R14 }
+    return ER_R15
+}
+
+const EREL_FN: i32   = 0
+const EREL_STR: i32  = 1
+const EREL_GLOB: i32 = 2
+
+struct ElfReloc {
+    patch_off: usize
+    kind: i32
+    index: usize
+}
+
+struct ElfBbFix {
+    patch_off: usize
+    target_bb: i32
+}
+
+fn elf_is_agg(a: ptr<AstArena>, tid: i32) -> bool {
+    if tid < 0 { return false }
+    unsafe {
+        let k = a.stypes.get(tid as usize).kind
+        return k == TY_STRUCT || k == TY_SLICE || k == TY_ARRAY
+    }
+}
+
+fn elf_syscall_num(name: Str) -> i32 {
+    if name.eq(Str::from_cstr("sys_read"))  { return 0 }
+    if name.eq(Str::from_cstr("sys_write")) { return 1 }
+    if name.eq(Str::from_cstr("sys_open"))  { return 2 }
+    if name.eq(Str::from_cstr("sys_close")) { return 3 }
+    if name.eq(Str::from_cstr("sys_brk"))   { return 12 }
+    if name.eq(Str::from_cstr("sys_exit"))  { return 60 }
+    return -1
+}
+
+fn elf_mov_r64_rbp(b: ptr<ByteBuf>, reg: i32, disp: i32) {
+    let mut rex: u8 = 0x48
+    if reg >= 8 { rex = 0x4C }
+    bb_u8(b, rex); bb_u8(b, 0x8B)
+    bb_u8(b, (0x85 | ((reg & 7) << 3)) as u8)
+    bb_i32(b, disp)
+}
+
+fn elf_mov_rbp_r64(b: ptr<ByteBuf>, disp: i32, reg: i32) {
+    let mut rex: u8 = 0x48
+    if reg >= 8 { rex = 0x4C }
+    bb_u8(b, rex); bb_u8(b, 0x89)
+    bb_u8(b, (0x85 | ((reg & 7) << 3)) as u8)
+    bb_i32(b, disp)
+}
+
+fn elf_mov_rsp_r64(b: ptr<ByteBuf>, disp: i32, reg: i32) {
+    let mut rex: u8 = 0x48
+    if reg >= 8 { rex = 0x4C }
+    bb_u8(b, rex); bb_u8(b, 0x89)
+    bb_u8(b, (0x84 | ((reg & 7) << 3)) as u8)
+    bb_u8(b, 0x24)
+    bb_i32(b, disp)
+}
+
+fn elf_lea_r64_rbp(b: ptr<ByteBuf>, reg: i32, disp: i32) {
+    let mut rex: u8 = 0x48
+    if reg >= 8 { rex = 0x4C }
+    bb_u8(b, rex); bb_u8(b, 0x8D)
+    bb_u8(b, (0x85 | ((reg & 7) << 3)) as u8)
+    bb_i32(b, disp)
+}
+
+fn elf_mov_imm64(b: ptr<ByteBuf>, reg: i32, imm: u64) {
+    if imm == 0 {
+        if reg >= 8 { bb_u8(b, 0x45) }
+        bb_u8(b, 0x31)
+        bb_u8(b, (0xC0 | ((reg & 7) << 3) | (reg & 7)) as u8)
+    } else if imm <= 0xFFFFFFFF {
+        if reg >= 8 { bb_u8(b, 0x41) }
+        bb_u8(b, (0xB8 + (reg & 7)) as u8)
+        bb_u32(b, imm as u32)
+    } else {
+        let mut rex: u8 = 0x48
+        if reg >= 8 { rex = 0x49 }
+        bb_u8(b, rex)
+        bb_u8(b, (0xB8 + (reg & 7)) as u8)
+        bb_u64(b, imm)
+    }
+}
+
+fn elf_mov_r64_r64(b: ptr<ByteBuf>, dst: i32, src: i32) {
+    if dst == src { return }
+    let mut rex: i32 = 0x48
+    if src >= 8 { rex = rex | 4 }
+    if dst >= 8 { rex = rex | 1 }
+    bb_u8(b, rex as u8); bb_u8(b, 0x89)
+    bb_u8(b, (0xC0 | ((src & 7) << 3) | (dst & 7)) as u8)
+}
+fn elf_ld_vreg(b: ptr<ByteBuf>, dst_hw: i32, vreg: i32, ra: ptr<ShRegAlloc>, reg_off: ptr<Vec<i32>>) {
+    unsafe {
+        if vreg >= 0 && ra.phys_reg.get(vreg as usize) >= 0 {
+            elf_mov_r64_r64(b, dst_hw, elf_callee_reg(ra.phys_reg.get(vreg as usize)))
+        } else {
+            elf_mov_r64_rbp(b, dst_hw, reg_off.get(vreg as usize))
+        }
+    }
+}
+fn elf_st_vreg(b: ptr<ByteBuf>, vreg: i32, src_hw: i32, ra: ptr<ShRegAlloc>, reg_off: ptr<Vec<i32>>) {
+    unsafe {
+        if vreg >= 0 && ra.phys_reg.get(vreg as usize) >= 0 {
+            elf_mov_r64_r64(b, elf_callee_reg(ra.phys_reg.get(vreg as usize)), src_hw)
+        } else {
+            elf_mov_rbp_r64(b, reg_off.get(vreg as usize), src_hw)
+        }
+    }
+}
+fn elf_emit_epilogue(b: ptr<ByteBuf>, ra: ptr<ShRegAlloc>, save_off: ptr<Vec<i32>>) {
+    unsafe {
+        let mut k: i32 = ra.used_count - 1
+        while k >= 0 {
+            elf_mov_r64_rbp(b, elf_callee_reg(k), save_off.get(k as usize))
+            k -= 1
+        }
+    }
+    bb_u8(b, 0x48); bb_u8(b, 0x89); bb_u8(b, 0xEC)
+    bb_u8(b, 0x5D); bb_u8(b, 0xC3)
+}
+fn elf_mov_xmm_rbp(b: ptr<ByteBuf>, xmm: i32, disp: i32, f32_mode: bool) {
+    if f32_mode { bb_u8(b, 0xF3) } else { bb_u8(b, 0xF2) }
+    bb_u8(b, 0x0F); bb_u8(b, 0x10)
+    bb_u8(b, (0x85 | ((xmm & 7) << 3)) as u8)
+    bb_i32(b, disp)
+}
+
+fn elf_mov_rbp_xmm(b: ptr<ByteBuf>, disp: i32, xmm: i32, f32_mode: bool) {
+    if f32_mode { bb_u8(b, 0xF3) } else { bb_u8(b, 0xF2) }
+    bb_u8(b, 0x0F); bb_u8(b, 0x11)
+    bb_u8(b, (0x85 | ((xmm & 7) << 3)) as u8)
+    bb_i32(b, disp)
+}
+
+fn elf_movups_xmm_rbp(b: ptr<ByteBuf>, xmm: i32, disp: i32) {
+    bb_u8(b, 0x0F); bb_u8(b, 0x10)
+    bb_u8(b, (0x85 | ((xmm & 7) << 3)) as u8)
+    bb_i32(b, disp)
+}
+
+fn elf_movups_rbp_xmm(b: ptr<ByteBuf>, disp: i32, xmm: i32) {
+    bb_u8(b, 0x0F); bb_u8(b, 0x11)
+    bb_u8(b, (0x85 | ((xmm & 7) << 3)) as u8)
+    bb_i32(b, disp)
+}
+
+fn elf_patch_here(b: ptr<ByteBuf>, at: usize) {
+    let rel: i32 = ((bb_len(b) as i64) - ((at as i64) + 4)) as i32
+    bb_patch_i32(b, at, rel)
+}
+
+fn elf_emit_cpu_feat(b: ptr<ByteBuf>) {
+    bb_u8(b, 0x53)
+    bb_u8(b, 0x41); bb_u8(b, 0x89); bb_u8(b, 0xC2)
+    bb_u8(b, 0x41); bb_u8(b, 0x83); bb_u8(b, 0xFA); bb_u8(b, 0x04)
+    bb_u8(b, 0x0F); bb_u8(b, 0x84); let j_neon = bb_len(b); bb_u32(b, 0)
+    bb_u8(b, 0x31); bb_u8(b, 0xC0); bb_u8(b, 0x31); bb_u8(b, 0xC9); bb_u8(b, 0x0F); bb_u8(b, 0xA2)
+    bb_u8(b, 0x41); bb_u8(b, 0x89); bb_u8(b, 0xC0)
+    bb_u8(b, 0x41); bb_u8(b, 0x83); bb_u8(b, 0xF8); bb_u8(b, 0x01)
+    bb_u8(b, 0x0F); bb_u8(b, 0x82); let j_l1 = bb_len(b); bb_u32(b, 0)
+    bb_u8(b, 0xB8); bb_u32(b, 1); bb_u8(b, 0x31); bb_u8(b, 0xC9); bb_u8(b, 0x0F); bb_u8(b, 0xA2)
+    bb_u8(b, 0x41); bb_u8(b, 0x89); bb_u8(b, 0xC9)
+    bb_u8(b, 0x41); bb_u8(b, 0x89); bb_u8(b, 0xD3)
+    bb_u8(b, 0x41); bb_u8(b, 0x83); bb_u8(b, 0xFA); bb_u8(b, 0x00)
+    bb_u8(b, 0x0F); bb_u8(b, 0x85); let j_n0 = bb_len(b); bb_u32(b, 0)
+    bb_u8(b, 0x41); bb_u8(b, 0xF7); bb_u8(b, 0xC3); bb_u32(b, 1 << 26)
+    bb_u8(b, 0x0F); bb_u8(b, 0x95); bb_u8(b, 0xC0)
+    bb_u8(b, 0x48); bb_u8(b, 0x0F); bb_u8(b, 0xB6); bb_u8(b, 0xC0)
+    bb_u8(b, 0xE9); let j_d0 = bb_len(b); bb_u32(b, 0)
+    elf_patch_here(b, j_n0)
+    bb_u8(b, 0x41); bb_u8(b, 0xF7); bb_u8(b, 0xC1); bb_u32(b, 1 << 27)
+    bb_u8(b, 0x0F); bb_u8(b, 0x84); let j_ox = bb_len(b); bb_u32(b, 0)
+    bb_u8(b, 0x31); bb_u8(b, 0xC9); bb_u8(b, 0x0F); bb_u8(b, 0x01); bb_u8(b, 0xD0)
+    bb_u8(b, 0x24); bb_u8(b, 0x06); bb_u8(b, 0x3C); bb_u8(b, 0x06)
+    bb_u8(b, 0x0F); bb_u8(b, 0x85); let j_xg = bb_len(b); bb_u32(b, 0)
+    bb_u8(b, 0x41); bb_u8(b, 0x83); bb_u8(b, 0xFA); bb_u8(b, 0x01)
+    bb_u8(b, 0x0F); bb_u8(b, 0x85); let j_n1 = bb_len(b); bb_u32(b, 0)
+    bb_u8(b, 0x41); bb_u8(b, 0xF7); bb_u8(b, 0xC1); bb_u32(b, 1 << 28)
+    bb_u8(b, 0x0F); bb_u8(b, 0x95); bb_u8(b, 0xC0)
+    bb_u8(b, 0x48); bb_u8(b, 0x0F); bb_u8(b, 0xB6); bb_u8(b, 0xC0)
+    bb_u8(b, 0xE9); let j_d1 = bb_len(b); bb_u32(b, 0)
+    elf_patch_here(b, j_n1)
+    bb_u8(b, 0x41); bb_u8(b, 0x83); bb_u8(b, 0xFA); bb_u8(b, 0x03)
+    bb_u8(b, 0x0F); bb_u8(b, 0x85); let j_n3 = bb_len(b); bb_u32(b, 0)
+    bb_u8(b, 0x41); bb_u8(b, 0xF7); bb_u8(b, 0xC1); bb_u32(b, 1 << 12)
+    bb_u8(b, 0x0F); bb_u8(b, 0x95); bb_u8(b, 0xC0)
+    bb_u8(b, 0x48); bb_u8(b, 0x0F); bb_u8(b, 0xB6); bb_u8(b, 0xC0)
+    bb_u8(b, 0xE9); let j_d3 = bb_len(b); bb_u32(b, 0)
+    elf_patch_here(b, j_n3)
+    bb_u8(b, 0x41); bb_u8(b, 0x83); bb_u8(b, 0xFA); bb_u8(b, 0x02)
+    bb_u8(b, 0x0F); bb_u8(b, 0x85); let j_n2 = bb_len(b); bb_u32(b, 0)
+    bb_u8(b, 0x41); bb_u8(b, 0x83); bb_u8(b, 0xF8); bb_u8(b, 0x07)
+    bb_u8(b, 0x0F); bb_u8(b, 0x82); let j_l7 = bb_len(b); bb_u32(b, 0)
+    bb_u8(b, 0xB8); bb_u32(b, 7); bb_u8(b, 0x31); bb_u8(b, 0xC9); bb_u8(b, 0x0F); bb_u8(b, 0xA2)
+    bb_u8(b, 0xF7); bb_u8(b, 0xC3); bb_u32(b, 1 << 5)
+    bb_u8(b, 0x0F); bb_u8(b, 0x95); bb_u8(b, 0xC0)
+    bb_u8(b, 0x48); bb_u8(b, 0x0F); bb_u8(b, 0xB6); bb_u8(b, 0xC0)
+    bb_u8(b, 0xE9); let j_d2 = bb_len(b); bb_u32(b, 0)
+    elf_patch_here(b, j_neon); elf_patch_here(b, j_l1); elf_patch_here(b, j_ox)
+    elf_patch_here(b, j_xg); elf_patch_here(b, j_n2); elf_patch_here(b, j_l7)
+    bb_u8(b, 0x31); bb_u8(b, 0xC0)
+    elf_patch_here(b, j_d0); elf_patch_here(b, j_d1); elf_patch_here(b, j_d3); elf_patch_here(b, j_d2)
+    bb_u8(b, 0x5B)
+}
+
+fn elf_emit_simd_neg(b: ptr<ByteBuf>, a: ptr<AstArena>, tid: i32, src_d: i32, dst_d: i32) {
+    unsafe {
+        let st = a.stypes.get(tid as usize)
+        let mut chunks: i32 = 1
+        if st.size == 32 { chunks = 2 }
+        if st.inner >= 0 && sty_is_float(a, st.inner) {
+            bb_u8(b, 0xB8); bb_u32(b, 0x80000000)
+            bb_u8(b, 0x66); bb_u8(b, 0x0F); bb_u8(b, 0x6E); bb_u8(b, 0xC8)
+            bb_u8(b, 0x66); bb_u8(b, 0x0F); bb_u8(b, 0x70); bb_u8(b, 0xC9); bb_u8(b, 0x00)
+            let mut c: i32 = 0
+            while c < chunks {
+                let off: i32 = c * 16
+                elf_movups_xmm_rbp(b, 0, src_d + off)
+                bb_u8(b, 0x0F); bb_u8(b, 0x57); bb_u8(b, 0xC1)
+                elf_movups_rbp_xmm(b, dst_d + off, 0)
+                c += 1
+            }
+        } else {
+            bb_u8(b, 0x66); bb_u8(b, 0x0F); bb_u8(b, 0xEF); bb_u8(b, 0xD2)
+            let mut c: i32 = 0
+            while c < chunks {
+                let off: i32 = c * 16
+                elf_movups_xmm_rbp(b, 0, src_d + off)
+                bb_u8(b, 0x66); bb_u8(b, 0x0F); bb_u8(b, 0x6F); bb_u8(b, 0xCA)
+                bb_u8(b, 0x66); bb_u8(b, 0x0F); bb_u8(b, 0xFB); bb_u8(b, 0xC8)
+                elf_movups_rbp_xmm(b, dst_d + off, 1)
+                c += 1
+            }
+        }
+    }
+}
+
+fn elf_emit_simd_binop(b: ptr<ByteBuf>, a: ptr<AstArena>, op: i32, tid: i32, s1_d: i32, s2_d: i32, dst_d: i32) {
+    unsafe {
+        let st = a.stypes.get(tid as usize)
+        let mut chunks: i32 = 1
+        if st.size == 32 { chunks = 2 }
+        let is_flt = (st.inner >= 0 && sty_is_float(a, st.inner))
+        if op == IR_EQ || op == IR_NEQ {
+            if is_flt {
+                elf_movups_xmm_rbp(b, 0, s1_d)
+                elf_movups_xmm_rbp(b, 1, s2_d)
+                bb_u8(b, 0x0F); bb_u8(b, 0xC2); bb_u8(b, 0xC1); bb_u8(b, 0x00)
+                if chunks == 2 {
+                    elf_movups_xmm_rbp(b, 2, s1_d + 16)
+                    elf_movups_xmm_rbp(b, 3, s2_d + 16)
+                    bb_u8(b, 0x0F); bb_u8(b, 0xC2); bb_u8(b, 0xD3); bb_u8(b, 0x00)
+                    bb_u8(b, 0x0F); bb_u8(b, 0x54); bb_u8(b, 0xC2)
+                }
+                bb_u8(b, 0x0F); bb_u8(b, 0x50); bb_u8(b, 0xC0)
+                bb_u8(b, 0x83); bb_u8(b, 0xF8); bb_u8(b, 0x0F)
+            } else {
+                elf_movups_xmm_rbp(b, 0, s1_d)
+                elf_movups_xmm_rbp(b, 1, s2_d)
+                bb_u8(b, 0x66); bb_u8(b, 0x0F); bb_u8(b, 0x76); bb_u8(b, 0xC1)
+                if chunks == 2 {
+                    elf_movups_xmm_rbp(b, 2, s1_d + 16)
+                    elf_movups_xmm_rbp(b, 3, s2_d + 16)
+                    bb_u8(b, 0x66); bb_u8(b, 0x0F); bb_u8(b, 0x76); bb_u8(b, 0xD3)
+                    bb_u8(b, 0x66); bb_u8(b, 0x0F); bb_u8(b, 0xDB); bb_u8(b, 0xC2)
+                }
+                bb_u8(b, 0x66); bb_u8(b, 0x0F); bb_u8(b, 0xD7); bb_u8(b, 0xC0)
+                bb_u8(b, 0x3D); bb_u32(b, 0xFFFF)
+            }
+            let mut cc: u8 = 0x94
+            if op == IR_NEQ { cc = 0x95 }
+            bb_u8(b, 0x0F); bb_u8(b, cc); bb_u8(b, 0xC0)
+            bb_u8(b, 0x48); bb_u8(b, 0x0F); bb_u8(b, 0xB6); bb_u8(b, 0xC0)
+            elf_mov_rbp_r64(b, dst_d, ER_RAX)
+            return
+        }
+        if !is_flt && (op == IR_MUL || op == IR_SHL || op == IR_SHR) {
+            let mut lane: i32 = 0
+            while lane < st.simd_lanes {
+                let off: i32 = lane * 8
+                elf_mov_r64_rbp(b, ER_RAX, s1_d + off)
+                elf_mov_r64_rbp(b, ER_RCX, s2_d + off)
+                if op == IR_MUL { bb_u8(b, 0x48); bb_u8(b, 0x0F); bb_u8(b, 0xAF); bb_u8(b, 0xC1) }
+                else if op == IR_SHL { bb_u8(b, 0x48); bb_u8(b, 0xD3); bb_u8(b, 0xE0) }
+                else { bb_u8(b, 0x48); bb_u8(b, 0xD3); bb_u8(b, 0xF8) }
+                elf_mov_rbp_r64(b, dst_d + off, ER_RAX)
+                lane += 1
+            }
+            return
+        }
+        let mut opc: u8 = 0x58
+        if is_flt {
+            if op == IR_SUB { opc = 0x5C } else if op == IR_MUL { opc = 0x59 } else if op == IR_DIV { opc = 0x5E }
+        } else {
+            if op == IR_ADD { opc = 0xD4 } else if op == IR_SUB { opc = 0xFB }
+            else if op == IR_BIT_AND { opc = 0xDB } else if op == IR_BIT_OR { opc = 0xEB } else { opc = 0xEF }
+        }
+        let mut c: i32 = 0
+        while c < chunks {
+            let off: i32 = c * 16
+            elf_movups_xmm_rbp(b, 0, s1_d + off)
+            elf_movups_xmm_rbp(b, 1, s2_d + off)
+            if !is_flt { bb_u8(b, 0x66) }
+            bb_u8(b, 0x0F); bb_u8(b, opc); bb_u8(b, 0xC1)
+            elf_movups_rbp_xmm(b, dst_d + off, 0)
+            c += 1
+        }
+    }
+}
+
+fn elf_narrow_rax(b: ptr<ByteBuf>, a: ptr<AstArena>, tid: i32) {
+    if tid < 0 { return }
+    unsafe {
+        let k = a.stypes.get(tid as usize).kind
+        if k == TY_BOOL {
+            bb_u8(b, 0x48); bb_u8(b, 0x85); bb_u8(b, 0xC0)
+            bb_u8(b, 0x0F); bb_u8(b, 0x95); bb_u8(b, 0xC0)
+            bb_u8(b, 0x48); bb_u8(b, 0x0F); bb_u8(b, 0xB6); bb_u8(b, 0xC0)
+        } else if k == TY_I8  { bb_u8(b, 0x48); bb_u8(b, 0x0F); bb_u8(b, 0xBE); bb_u8(b, 0xC0) }
+        else if k == TY_U8   { bb_u8(b, 0x48); bb_u8(b, 0x0F); bb_u8(b, 0xB6); bb_u8(b, 0xC0) }
+        else if k == TY_I16  { bb_u8(b, 0x48); bb_u8(b, 0x0F); bb_u8(b, 0xBF); bb_u8(b, 0xC0) }
+        else if k == TY_U16  { bb_u8(b, 0x48); bb_u8(b, 0x0F); bb_u8(b, 0xB7); bb_u8(b, 0xC0) }
+        else if k == TY_I32  { bb_u8(b, 0x48); bb_u8(b, 0x63); bb_u8(b, 0xC0) }
+        else if k == TY_U32  { bb_u8(b, 0x89); bb_u8(b, 0xC0) }
+    }
+}
+
+fn elf_memcpy_r10_r11(b: ptr<ByteBuf>, n: usize) {
+    if n == 0 { return }
+    elf_mov_imm64(b, ER_RCX, n as u64)
+    bb_u8(b, 0x41); bb_u8(b, 0x8A); bb_u8(b, 0x02)
+    bb_u8(b, 0x41); bb_u8(b, 0x88); bb_u8(b, 0x03)
+    bb_u8(b, 0x49); bb_u8(b, 0xFF); bb_u8(b, 0xC2)
+    bb_u8(b, 0x49); bb_u8(b, 0xFF); bb_u8(b, 0xC3)
+    bb_u8(b, 0x48); bb_u8(b, 0xFF); bb_u8(b, 0xC9)
+    bb_u8(b, 0x75); bb_u8(b, 0xEF)
+}
+
+fn elf_memzero_r11(b: ptr<ByteBuf>, n: usize) {
+    if n == 0 { return }
+    bb_u8(b, 0x31); bb_u8(b, 0xC0)
+    elf_mov_imm64(b, ER_RCX, n as u64)
+    bb_u8(b, 0x41); bb_u8(b, 0x88); bb_u8(b, 0x03)
+    bb_u8(b, 0x49); bb_u8(b, 0xFF); bb_u8(b, 0xC3)
+    bb_u8(b, 0x48); bb_u8(b, 0xFF); bb_u8(b, 0xC9)
+    bb_u8(b, 0x75); bb_u8(b, 0xF5)
+}
+
+fn elf_sload_rax(b: ptr<ByteBuf>, a: ptr<AstArena>, tid: i32) {
+    unsafe {
+        let k = a.stypes.get(tid as usize).kind
+        if k == TY_I8  { bb_u8(b, 0x48); bb_u8(b, 0x0F); bb_u8(b, 0xBE); bb_u8(b, 0x00) }
+        else if k == TY_U8 || k == TY_BOOL { bb_u8(b, 0x48); bb_u8(b, 0x0F); bb_u8(b, 0xB6); bb_u8(b, 0x00) }
+        else if k == TY_I16 { bb_u8(b, 0x48); bb_u8(b, 0x0F); bb_u8(b, 0xBF); bb_u8(b, 0x00) }
+        else if k == TY_U16 { bb_u8(b, 0x48); bb_u8(b, 0x0F); bb_u8(b, 0xB7); bb_u8(b, 0x00) }
+        else if k == TY_I32 { bb_u8(b, 0x48); bb_u8(b, 0x63); bb_u8(b, 0x00) }
+        else if k == TY_U32 || k == TY_F32 { bb_u8(b, 0x8B); bb_u8(b, 0x00) }
+        else { bb_u8(b, 0x48); bb_u8(b, 0x8B); bb_u8(b, 0x00) }
+    }
+}
+
+fn elf_sstore_rcx_rax(b: ptr<ByteBuf>, a: ptr<AstArena>, tid: i32) {
+    let mut sz: usize = 8
+    if tid >= 0 { unsafe { sz = a.stypes.get(tid as usize).size } }
+    if sz == 1      { bb_u8(b, 0x88); bb_u8(b, 0x01) }
+    else if sz == 2 { bb_u8(b, 0x66); bb_u8(b, 0x89); bb_u8(b, 0x01) }
+    else if sz == 4 { bb_u8(b, 0x89); bb_u8(b, 0x01) }
+    else            { bb_u8(b, 0x48); bb_u8(b, 0x89); bb_u8(b, 0x01) }
+}
+
+fn elf_darwin_syscall_num(name: Str) -> i32 {
+    if name.eq(Str::from_cstr("sys_read"))  { return 0x2000003 }
+    if name.eq(Str::from_cstr("sys_write")) { return 0x2000004 }
+    if name.eq(Str::from_cstr("sys_open"))  { return 0x2000005 }
+    if name.eq(Str::from_cstr("sys_close")) { return 0x2000006 }
+    if name.eq(Str::from_cstr("sys_brk"))   { return 0x20000C5 }
+    if name.eq(Str::from_cstr("sys_exit"))  { return 0x2000001 }
+    return -1
+}
+
+fn nx_sh_codegen_x64_sysv(im: ptr<IrModule>, is_darwin: bool, out: ptr<ShMachRawImg>) -> bool {
+    unsafe {
+        let mut def_idxs = Vec<usize>::new(im.funcs.count() + 4)
+        let mut main_idx: i64 = -1
+        let mut main_ret: i32 = TY_VOID
+
+        let mut i: usize = 0
+        while i < im.funcs.count() {
+            let fn_s = im.funcs.get(i)
+            if !fn_s.dead && !fn_s.is_extern {
+                if fn_s.name.eq(Str::from_cstr("main")) {
+                    main_idx = def_idxs.count() as i64
+                    main_ret = fn_s.ret_ty
+                }
+                def_idxs.push(i)
+            }
+            i += 1
+        }
+        if main_idx < 0 {
+            printf("nexus_self: no 'main' function found for native SysV executable\n")
+            def_idxs.free()
+            return false
+        }
+
+        let mut rodata = bb_new(4096)
+        let mut data   = bb_new(1024)
+        let mut code   = bb_new(16384)
+
+        let mut str_offs = Vec<usize>::new(im.strings.count() + 4)
+        i = 0
+        while i < im.strings.count() {
+            str_offs.push(bb_len(&rodata))
+            bb_str0(&rodata, im.strings.get(i))
+            i += 1
+        }
+
+        let mut glob_offs = Vec<usize>::new(im.globals.count() + 4)
+        i = 0
+        while i < im.globals.count() {
+            bb_align(&data, 8)
+            glob_offs.push(bb_len(&data))
+            let g = im.globals.get(i)
+            let mut raw: u64 = 0
+            if g.is_null {
+                raw = 0
+            } else if g.ty == TY_BOOL {
+                if g.bv { raw = 1 } else { raw = 0 }
+            } else if g.ty == TY_F32 {
+                let fv: f32 = g.fv as f32
+                memcpy(&raw as ptr<void>, &fv as ptr<void>, 4)
+            } else if g.ty == TY_F64 {
+                let dv: f64 = g.fv
+                memcpy(&raw as ptr<void>, &dv as ptr<void>, 8)
+            } else {
+                raw = g.iv as u64
+            }
+            bb_u64(&data, raw)
+            i += 1
+        }
+        if bb_len(&data) == 0 { bb_zeros(&data, 16) }
+
+        let mut rels = Vec<ShMachReloc>::new(256)
+        let mut fn_offs = Vec<usize>::new(def_idxs.count() + 4)
+        let mut dbg_funcs = Vec<ShDbgFunc>::new(def_idxs.count() + 4)
+        let mut dbg_lines = Vec<ShDbgLine>::new(512)
+        i = 0; while i < def_idxs.count() { fn_offs.push(0); i += 1 }
+        dbg_funcs.push(ShDbgFunc { name: Str::from_cstr("_start"), code_off: 0, code_size: 0 })
+
+        // _start (System V Linux/Darwin entry)
+        bb_u8(&code, 0x48); bb_u8(&code, 0x83); bb_u8(&code, 0xE4); bb_u8(&code, 0xF0)
+        bb_u8(&code, 0xE8)
+        rels.push(ShMachReloc { patch_off: bb_len(&code), kind: SH_MREL_FN, index: main_idx as usize })
+        bb_u32(&code, 0)
+        if main_ret != TY_VOID {
+            bb_u8(&code, 0x89); bb_u8(&code, 0xC7)
+        } else {
+            bb_u8(&code, 0x31); bb_u8(&code, 0xFF)
+        }
+        let mut exit_sys: u32 = 60
+        if is_darwin { exit_sys = 0x2000001 }
+        bb_u8(&code, 0xB8); bb_u32(&code, exit_sys)
+        bb_u8(&code, 0x0F); bb_u8(&code, 0x05)
+        dbg_funcs.set(0, ShDbgFunc { name: Str::from_cstr("_start"), code_off: 0, code_size: bb_len(&code) as u64 })
+        bb_align(&code, 16)
+
+        let sysv_regs: [i32; 6] = [ER_RDI, ER_RSI, ER_RDX, ER_RCX, ER_R8, ER_R9]
+
+        let mut df: usize = 0
+        while df < def_idxs.count() {
+            let fn_idx = def_idxs.get(df)
+            let fn_d = im.funcs.get(fn_idx)
+            bb_align(&code, 16)
+            let fn_start_off = bb_len(&code)
+            fn_offs.set(df, fn_start_off)
+            dbg_funcs.push(ShDbgFunc { name: fn_d.name, code_off: fn_start_off as u64, code_size: 0 })
+            let has_sret = elf_is_agg(im.ast, fn_d.ret_ty)
+
+            let mut ra = nx_sh_ir_regalloc_linear_scan(im, fn_idx, 5)
+            let mut save_off = Vec<i32>::new(8)
+
+            let mut sc: i32 = 0
+            let mut sret_off: i32 = 0
+            if has_sret { sc += 8; sret_off = -sc }
+
+            let mut reg_off = Vec<i32>::new((fn_d.reg_count as usize) + 8)
+            let mut alloca_off = Vec<i32>::new((fn_d.reg_count as usize) + 8)
+            let mut r: i32 = 0
+            while r < fn_d.reg_count {
+                if ra.phys_reg.get(r as usize) >= 0 {
+                    reg_off.push(0)
+                } else {
+                    let rt = im.reg_types.get((fn_d.reg_start + r) as usize)
+                    let mut sz: usize = 8
+                    if elf_is_agg(im.ast, rt) {
+                        sz = im.ast.stypes.get(rt as usize).size
+                        if sz == 0 { sz = 8 }
+                        sz = nx_align_up(sz, 8)
+                    }
+                    sc += sz as i32
+                    reg_off.push(-sc)
+                }
+                alloca_off.push(0)
+                r += 1
+            }
+            let mut sk: i32 = 0
+            while sk < ra.used_count {
+                sc += 8
+                save_off.push(-sc)
+                sk += 1
+            }
+
+            let mut max_stk_args: usize = 0
+            let mut max_acopy: usize = 0
+            let mut max_bb: i32 = 0
+            let mut bi: i32 = 0
+            while bi < fn_d.bb_count {
+                let blk = im.blocks.get((fn_d.bb_start + bi) as usize)
+                if blk.id > max_bb { max_bb = blk.id }
+                if !blk.dead {
+                    let mut ii = blk.head
+                    while ii >= 0 {
+                        let ins = im.insts.get(ii as usize)
+                        if !ins.dead {
+                            if ins.op == IR_ALLOCA {
+                                let mut asz: usize = 8
+                                if ins.ty >= 0 {
+                                    asz = im.ast.stypes.get(ins.ty as usize).size
+                                    if asz == 0 { asz = 8 }
+                                    asz = nx_align_up(asz, 8)
+                                }
+                                sc += asz as i32
+                                alloca_off.set(ins.dst as usize, -sc)
+                            } else if ins.op == IR_CALL || ins.op == IR_CALL_INDIRECT {
+                                if (ins.arg_count as usize) + 1 > max_stk_args {
+                                    max_stk_args = (ins.arg_count as usize) + 1
+                                }
+                                let mut cb: usize = 0
+                                if elf_is_agg(im.ast, ins.ty) && ins.dst < 0 {
+                                    cb += nx_align_up(im.ast.stypes.get(ins.ty as usize).size, 8)
+                                }
+                                let mut a: i32 = 0
+                                while a < ins.arg_count {
+                                    let ar = im.call_args.get((ins.arg_start + a) as usize)
+                                    let at = im.reg_types.get((fn_d.reg_start + ar) as usize)
+                                    if elf_is_agg(im.ast, at) {
+                                        cb += nx_align_up(im.ast.stypes.get(at as usize).size, 8)
+                                    }
+                                    a += 1
+                                }
+                                if cb > max_acopy { max_acopy = cb }
+                            }
+                        }
+                        ii = ins.next_in_blk
+                    }
+                }
+                bi += 1
+            }
+
+            let mut acopy_base: i32 = 0
+            if max_acopy > 0 {
+                sc += nx_align_up(max_acopy, 8) as i32
+                acopy_base = -sc
+            }
+            let frame_sz: usize = nx_align_up((sc as usize) + max_stk_args * 8 + 16, 16)
+
+            // Prologue
+            bb_u8(&code, 0x55)
+            bb_u8(&code, 0x48); bb_u8(&code, 0x89); bb_u8(&code, 0xE5)
+            bb_u8(&code, 0x48); bb_u8(&code, 0x81); bb_u8(&code, 0xEC); bb_u32(&code, frame_sz as u32)
+            sk = 0
+            while sk < ra.used_count {
+                elf_mov_rbp_r64(&code, save_off.get(sk as usize), elf_callee_reg(sk))
+                sk += 1
+            }
+
+            let mut islot: usize = 0
+            let mut fslot: usize = 0
+            let mut stk_in: i32 = 0
+            if has_sret {
+                elf_mov_rbp_r64(&code, sret_off, sysv_regs[islot])
+                islot += 1
+            }
+            let mut p: i32 = 0
+            while p < fn_d.param_count {
+                let pt = im.param_types.get((fn_d.p_start + p) as usize)
+                let preg = im.param_regs.get((fn_d.p_start + p) as usize)
+                if elf_is_agg(im.ast, pt) {
+                    if islot < 6 {
+                        let sr = sysv_regs[islot]
+                        islot += 1
+                        let mut rex: u8 = 0x49
+                        if sr >= 8 { rex = 0x4D }
+                        bb_u8(&code, rex); bb_u8(&code, 0x89)
+                        bb_u8( &code, (0xC2 | ((sr & 7) << 3)) as u8 )
+                    } else {
+                        elf_mov_r64_rbp(&code, ER_R10, 16 + stk_in * 8)
+                        stk_in += 1
+                    }
+                    elf_lea_r64_rbp(&code, ER_R11, reg_off.get(preg as usize))
+                    elf_memcpy_r10_r11(&code, im.ast.stypes.get(pt as usize).size)
+                } else if sty_is_float(im.ast, pt) {
+                    if fslot < 8 {
+                        elf_mov_rbp_xmm(&code, reg_off.get(preg as usize), fslot as i32, pt == TY_F32)
+                        fslot += 1
+                    } else {
+                        elf_mov_r64_rbp(&code, ER_RAX, 16 + stk_in * 8)
+                        stk_in += 1
+                        elf_mov_rbp_r64(&code, reg_off.get(preg as usize), ER_RAX)
+                    }
+                } else {
+                    if islot < 6 {
+                        elf_st_vreg(&code, preg, sysv_regs[islot], &ra, &reg_off)
+                        islot += 1
+                    } else {
+                        elf_mov_r64_rbp(&code, ER_RAX, 16 + stk_in * 8)
+                        stk_in += 1
+                        elf_st_vreg(&code, preg, ER_RAX, &ra, &reg_off)
+                    }
+                }
+                p += 1
+            }
+
+            let mut bb_offs = Vec<usize>::new((max_bb as usize) + 4)
+            let mut bbi: i32 = 0
+            while bbi <= max_bb { bb_offs.push(0); bbi += 1 }
+            let mut bfix = Vec<ElfBbFix>::new(64)
+
+            bi = 0
+            while bi < fn_d.bb_count {
+                let blk = im.blocks.get((fn_d.bb_start + bi) as usize)
+                if blk.dead { bi += 1; continue }
+                bb_offs.set(blk.id as usize, bb_len(&code))
+
+                let mut ii = blk.head
+                while ii >= 0 {
+                    let ins = im.insts.get(ii as usize)
+                    if !ins.dead {
+                        sh_dbg_push_line(&dbg_lines, bb_len(&code) as u64, ins.line)
+                        let op = ins.op
+                        if op == IR_CONST_INT {
+                            elf_mov_imm64(&code, ER_RAX, ins.ival as u64)
+                            elf_narrow_rax(&code, im.ast, ins.ty)
+                            elf_st_vreg(&code, ins.dst, ER_RAX, &ra, &reg_off)
+                        } else if op == IR_CONST_FLOAT {
+                            let mut bits: u64 = 0
+                            if ins.ty == TY_F32 {
+                                let fv: f32 = ins.fval as f32
+                                memcpy(&bits as ptr<void>, &fv as ptr<void>, 4)
+                            } else {
+                                let dv: f64 = ins.fval
+                                memcpy(&bits as ptr<void>, &dv as ptr<void>, 8)
+                            }
+                            elf_mov_imm64(&code, ER_RAX, bits)
+                            elf_mov_rbp_r64(&code, reg_off.get(ins.dst as usize), ER_RAX)
+                        } else if op == IR_CONST_BOOL {
+                            let mut bv: u64 = 0
+                            if ins.bval { bv = 1 }
+                            if ins.dst >= 0 && ra.phys_reg.get(ins.dst as usize) >= 0 {
+                                elf_mov_imm64(&code, elf_callee_reg(ra.phys_reg.get(ins.dst as usize)), bv)
+                            } else {
+                                elf_mov_imm64(&code, ER_RAX, bv)
+                                elf_mov_rbp_r64(&code, reg_off.get(ins.dst as usize), ER_RAX)
+                            }
+                        } else if op == IR_CONST_NULL {
+                            if ins.dst >= 0 && ra.phys_reg.get(ins.dst as usize) >= 0 {
+                                elf_mov_imm64(&code, elf_callee_reg(ra.phys_reg.get(ins.dst as usize)), 0)
+                            } else {
+                                elf_mov_imm64(&code, ER_RAX, 0)
+                                elf_mov_rbp_r64(&code, reg_off.get(ins.dst as usize), ER_RAX)
+                            }
+                        } else if op == IR_CONST_STR {
+                            bb_u8(&code, 0x48); bb_u8(&code, 0x8D); bb_u8(&code, 0x05)
+                            rels.push(ShMachReloc { patch_off: bb_len(&code), kind: SH_MREL_STR, index: ins.ival as usize })
+                            bb_u32(&code, 0)
+                            elf_st_vreg(&code, ins.dst, ER_RAX, &ra, &reg_off)
+                        } else if op == IR_GLOBAL_ADDR {
+                            let mut gi: usize = 0
+                            let mut gk: usize = 0
+                            while gk < im.globals.count() {
+                                if im.globals.get(gk).name.eq(ins.callee) { gi = gk; break }
+                                gk += 1
+                            }
+                            bb_u8(&code, 0x48); bb_u8(&code, 0x8D); bb_u8(&code, 0x05)
+                            rels.push(ShMachReloc { patch_off: bb_len(&code), kind: SH_MREL_GLOB, index: gi })
+                            bb_u32(&code, 0)
+                            elf_st_vreg(&code, ins.dst, ER_RAX, &ra, &reg_off)
+                        } else if op == IR_FN_ADDR {
+                            let mut d_idx: usize = 0
+                            let mut dk: usize = 0
+                            while dk < def_idxs.count() {
+                                if im.funcs.get(def_idxs.get(dk)).name.eq(ins.callee) { d_idx = dk; break }
+                                dk += 1
+                            }
+                            bb_u8(&code, 0x48); bb_u8(&code, 0x8D); bb_u8(&code, 0x05)
+                            rels.push(ShMachReloc { patch_off: bb_len(&code), kind: SH_MREL_FN, index: d_idx })
+                            bb_u32(&code, 0)
+                            elf_st_vreg(&code, ins.dst, ER_RAX, &ra, &reg_off)
+                        } else if op == IR_ALLOCA {
+                            elf_lea_r64_rbp(&code, ER_RAX, alloca_off.get(ins.dst as usize))
+                            elf_st_vreg(&code, ins.dst, ER_RAX, &ra, &reg_off)
+                        } else if op == IR_COPY {
+                            if ins.dst >= 0 && ins.src1 >= 0 && ins.dst != ins.src1 {
+                                if elf_is_agg(im.ast, ins.ty) {
+                                    elf_lea_r64_rbp(&code, ER_R10, reg_off.get(ins.src1 as usize))
+                                    elf_lea_r64_rbp(&code, ER_R11, reg_off.get(ins.dst as usize))
+                                    elf_memcpy_r10_r11(&code, im.ast.stypes.get(ins.ty as usize).size)
+                                } else {
+                                    let ps = ra.phys_reg.get(ins.src1 as usize)
+                                    let pd = ra.phys_reg.get(ins.dst as usize)
+                                    if ps >= 0 && pd >= 0 {
+                                        elf_mov_r64_r64(&code, elf_callee_reg(pd), elf_callee_reg(ps))
+                                    } else if ps >= 0 {
+                                        elf_mov_rbp_r64(&code, reg_off.get(ins.dst as usize), elf_callee_reg(ps))
+                                    } else if pd >= 0 {
+                                        elf_mov_r64_rbp(&code, elf_callee_reg(pd), reg_off.get(ins.src1 as usize))
+                                    } else {
+                                        elf_mov_r64_rbp(&code, ER_RAX, reg_off.get(ins.src1 as usize))
+                                        elf_mov_rbp_r64(&code, reg_off.get(ins.dst as usize), ER_RAX)
+                                    }
+                                }
+                            }
+                        } else if op == IR_LOAD {
+                            if elf_is_agg(im.ast, ins.ty) {
+                                elf_ld_vreg(&code, ER_R10, ins.src1, &ra, &reg_off)
+                                elf_lea_r64_rbp(&code, ER_R11, reg_off.get(ins.dst as usize))
+                                elf_memcpy_r10_r11(&code, im.ast.stypes.get(ins.ty as usize).size)
+                            } else {
+                                elf_ld_vreg(&code, ER_RAX, ins.src1, &ra, &reg_off)
+                                elf_sload_rax(&code, im.ast, ins.ty)
+                                elf_st_vreg(&code, ins.dst, ER_RAX, &ra, &reg_off)
+                            }
+                        } else if op == IR_STORE {
+                            if elf_is_agg(im.ast, ins.ty) {
+                                elf_lea_r64_rbp(&code, ER_R10, reg_off.get(ins.src2 as usize))
+                                elf_ld_vreg(&code, ER_R11, ins.src1, &ra, &reg_off)
+                                elf_memcpy_r10_r11(&code, im.ast.stypes.get(ins.ty as usize).size)
+                            } else {
+                                elf_ld_vreg(&code, ER_RCX, ins.src1, &ra, &reg_off)
+                                elf_ld_vreg(&code, ER_RAX, ins.src2, &ra, &reg_off)
+                                elf_sstore_rcx_rax(&code, im.ast, ins.ty)
+                            }
+                        } else if op == IR_ZERO {
+                            elf_ld_vreg(&code, ER_R11, ins.src1, &ra, &reg_off)
+                            let mut zsz: usize = 8
+                            if ins.ty >= 0 {
+                                zsz = im.ast.stypes.get(ins.ty as usize).size
+                                if zsz == 0 { zsz = 8 }
+                            }
+                            elf_memzero_r11(&code, zsz)
+                        } else if op == IR_FIELD_PTR {
+                            let ptr_ty = im.reg_types.get((fn_d.reg_start + ins.src1) as usize)
+                            let base_ty = im.ast.stypes.get(ptr_ty as usize).inner
+                            let bt = im.ast.stypes.get(base_ty as usize)
+                            let mut foff: usize = 0
+                            if bt.kind == TY_STRUCT {
+                                foff = im.ast.sfields.get((bt.f_start + (ins.ival as i32)) as usize).offset
+                            } else if ins.ival != 0 {
+                                foff = 8
+                            }
+                            elf_ld_vreg(&code, ER_RAX, ins.src1, &ra, &reg_off)
+                            if foff > 0 {
+                                elf_mov_imm64(&code, ER_RCX, foff as u64)
+                                bb_u8(&code, 0x48); bb_u8(&code, 0x01); bb_u8(&code, 0xC8)
+                            }
+                            elf_st_vreg(&code, ins.dst, ER_RAX, &ra, &reg_off)
+                        } else if op == IR_INDEX_PTR {
+                            let elem_ty = im.ast.stypes.get(ins.ty as usize).inner
+                            let mut esz: usize = im.ast.stypes.get(elem_ty as usize).size
+                            if esz == 0 { esz = 1 }
+                            elf_ld_vreg(&code, ER_RAX, ins.src2, &ra, &reg_off)
+                            if esz == 2      { bb_u8(&code, 0x48); bb_u8(&code, 0xC1); bb_u8(&code, 0xE0); bb_u8(&code, 1) }
+                            else if esz == 4 { bb_u8(&code, 0x48); bb_u8(&code, 0xC1); bb_u8(&code, 0xE0); bb_u8(&code, 2) }
+                            else if esz == 8 { bb_u8(&code, 0x48); bb_u8(&code, 0xC1); bb_u8(&code, 0xE0); bb_u8(&code, 3) }
+                            else if esz == 16{ bb_u8(&code, 0x48); bb_u8(&code, 0xC1); bb_u8(&code, 0xE0); bb_u8(&code, 4) }
+                            else if esz > 1 {
+                                elf_mov_imm64(&code, ER_RCX, esz as u64)
+                                bb_u8(&code, 0x48); bb_u8(&code, 0x0F); bb_u8(&code, 0xAF); bb_u8(&code, 0xC1)
+                            }
+                            elf_ld_vreg(&code, ER_RCX, ins.src1, &ra, &reg_off)
+                            bb_u8(&code, 0x48); bb_u8(&code, 0x01); bb_u8(&code, 0xC8)
+                            elf_st_vreg(&code, ins.dst, ER_RAX, &ra, &reg_off)
+                        } else if op == IR_BOUNDS_CHECK {
+                            elf_ld_vreg(&code, ER_RAX, ins.src1, &ra, &reg_off)
+                            elf_ld_vreg(&code, ER_RCX, ins.src2, &ra, &reg_off)
+                            bb_u8(&code, 0x48); bb_u8(&code, 0x39); bb_u8(&code, 0xC8)
+                            bb_u8(&code, 0x72); bb_u8(&code, 0x0C)
+                            bb_u8(&code, 0xBF); bb_u32(&code, 101)
+                            let mut bsys: u32 = 60
+                            if is_darwin { bsys = 0x2000001 }
+                            bb_u8(&code, 0xB8); bb_u32(&code, bsys)
+                            bb_u8(&code, 0x0F); bb_u8(&code, 0x05)
+                        } else if op == IR_NEG {
+                            if ins.ty >= 0 && im.ast.stypes.get(ins.ty as usize).is_simd {
+                                elf_emit_simd_neg(&code, im.ast, ins.ty, reg_off.get(ins.src1 as usize), reg_off.get(ins.dst as usize))
+                            } else {
+                                elf_ld_vreg(&code, ER_RAX, ins.src1, &ra, &reg_off)
+                                if ins.ty == TY_F64 {
+                                    elf_mov_imm64(&code, ER_RCX, 0x8000000000000000)
+                                    bb_u8(&code, 0x48); bb_u8(&code, 0x31); bb_u8(&code, 0xC8)
+                                } else if ins.ty == TY_F32 {
+                                    elf_mov_imm64(&code, ER_RCX, 0x80000000)
+                                    bb_u8(&code, 0x48); bb_u8(&code, 0x31); bb_u8(&code, 0xC8)
+                                } else {
+                                    bb_u8(&code, 0x48); bb_u8(&code, 0xF7); bb_u8(&code, 0xD8)
+                                    elf_narrow_rax(&code, im.ast, ins.ty)
+                                }
+                                elf_st_vreg(&code, ins.dst, ER_RAX, &ra, &reg_off)
+                            }
+                        } else if op == IR_NOT {
+                            elf_ld_vreg(&code, ER_RAX, ins.src1, &ra, &reg_off)
+                            bb_u8(&code, 0x48); bb_u8(&code, 0x85); bb_u8(&code, 0xC0)
+                            bb_u8(&code, 0x0F); bb_u8(&code, 0x94); bb_u8(&code, 0xC0)
+                            bb_u8(&code, 0x48); bb_u8(&code, 0x0F); bb_u8(&code, 0xB6); bb_u8(&code, 0xC0)
+                            elf_st_vreg(&code, ins.dst, ER_RAX, &ra, &reg_off)
+                        } else if op == IR_BIT_NOT {
+                            elf_ld_vreg(&code, ER_RAX, ins.src1, &ra, &reg_off)
+                            bb_u8(&code, 0x48); bb_u8(&code, 0xF7); bb_u8(&code, 0xD0)
+                            elf_narrow_rax(&code, im.ast, ins.ty)
+                            elf_st_vreg(&code, ins.dst, ER_RAX, &ra, &reg_off)
+                        } else if op == IR_CAST {
+                            let st = im.reg_types.get((fn_d.reg_start + ins.src1) as usize)
+                            let dt = ins.ty
+                            let sf = sty_is_float(im.ast, st)
+                            let df_t = sty_is_float(im.ast, dt)
+                            if sf && df_t {
+                                elf_mov_xmm_rbp(&code, 0, reg_off.get(ins.src1 as usize), st == TY_F32)
+                                if st == TY_F32 && dt == TY_F64 {
+                                    bb_u8(&code, 0xF3); bb_u8(&code, 0x0F); bb_u8(&code, 0x5A); bb_u8(&code, 0xC0)
+                                } else if st == TY_F64 && dt == TY_F32 {
+                                    bb_u8(&code, 0xF2); bb_u8(&code, 0x0F); bb_u8(&code, 0x5A); bb_u8(&code, 0xC0)
+                                }
+                                elf_mov_rbp_xmm(&code, reg_off.get(ins.dst as usize), 0, dt == TY_F32)
+                            } else if !sf && df_t {
+                                elf_ld_vreg(&code, ER_RAX, ins.src1, &ra, &reg_off)
+                                if dt == TY_F32 { bb_u8(&code, 0xF3) } else { bb_u8(&code, 0xF2) }
+                                bb_u8(&code, 0x48); bb_u8(&code, 0x0F); bb_u8(&code, 0x2A); bb_u8(&code, 0xC0)
+                                elf_mov_rbp_xmm(&code, reg_off.get(ins.dst as usize), 0, dt == TY_F32)
+                            } else if sf && !df_t {
+                                elf_mov_xmm_rbp(&code, 0, reg_off.get(ins.src1 as usize), st == TY_F32)
+                                if st == TY_F32 { bb_u8(&code, 0xF3) } else { bb_u8(&code, 0xF2) }
+                                bb_u8(&code, 0x48); bb_u8(&code, 0x0F); bb_u8(&code, 0x2C); bb_u8(&code, 0xC0)
+                                elf_narrow_rax(&code, im.ast, dt)
+                                elf_st_vreg(&code, ins.dst, ER_RAX, &ra, &reg_off)
+                            } else {
+                                elf_ld_vreg(&code, ER_RAX, ins.src1, &ra, &reg_off)
+                                elf_narrow_rax(&code, im.ast, dt)
+                                elf_st_vreg(&code, ins.dst, ER_RAX, &ra, &reg_off)
+                            }
+                        } else if op == IR_CALL && ins.callee.eq(Str::from_cstr("__nx_cpu_feat")) {
+                            if ins.arg_count > 0 {
+                                let ar0 = im.call_args.get(ins.arg_start as usize)
+                                elf_ld_vreg(&code, ER_RAX, ar0, &ra, &reg_off)
+                            } else {
+                                elf_mov_imm64(&code, ER_RAX, 0)
+                            }
+                            elf_emit_cpu_feat(&code)
+                            if ins.dst >= 0 { elf_st_vreg(&code, ins.dst, ER_RAX, &ra, &reg_off) }
+                        } else if op == IR_CALL || op == IR_CALL_INDIRECT {
+                            let csret = elf_is_agg(im.ast, ins.ty)
+                            let mut ac = acopy_base
+                            let mut sret_dst: i32 = 0
+                            if csret {
+                                if ins.dst >= 0 { sret_dst = reg_off.get(ins.dst as usize) }
+                                else { sret_dst = ac; ac += nx_align_up(im.ast.stypes.get(ins.ty as usize).size, 8) as i32 }
+                            }
+                            let mut coffs = Vec<i32>::new((ins.arg_count as usize) + 2)
+                            let mut a: i32 = 0
+                            while a < ins.arg_count {
+                                let ar = im.call_args.get((ins.arg_start + a) as usize)
+                                let at = im.reg_types.get((fn_d.reg_start + ar) as usize)
+                                if elf_is_agg(im.ast, at) {
+                                    coffs.push(ac)
+                                    ac += nx_align_up(im.ast.stypes.get(at as usize).size, 8) as i32
+                                    elf_lea_r64_rbp(&code, ER_R10, reg_off.get(ar as usize))
+                                    elf_lea_r64_rbp(&code, ER_R11, coffs.get(a as usize))
+                                    elf_memcpy_r10_r11(&code, im.ast.stypes.get(at as usize).size)
+                                } else {
+                                    coffs.push(0)
+                                }
+                                a += 1
+                            }
+
+                            let mut ci: usize = 0
+                            let mut cf: usize = 0
+                            let mut cstk: i32 = 0
+                            if csret {
+                                elf_lea_r64_rbp(&code, sysv_regs[ci], sret_dst)
+                                ci += 1
+                            }
+                            a = 0
+                            while a < ins.arg_count {
+                                let ar = im.call_args.get((ins.arg_start + a) as usize)
+                                let at = im.reg_types.get((fn_d.reg_start + ar) as usize)
+                                if elf_is_agg(im.ast, at) {
+                                    if ci < 6 {
+                                        elf_lea_r64_rbp(&code, sysv_regs[ci], coffs.get(a as usize))
+                                        ci += 1
+                                    } else {
+                                        elf_lea_r64_rbp(&code, ER_RAX, coffs.get(a as usize))
+                                        elf_mov_rsp_r64(&code, cstk * 8, ER_RAX)
+                                        cstk += 1
+                                    }
+                                } else if sty_is_float(im.ast, at) {
+                                    if cf < 8 {
+                                        elf_mov_xmm_rbp(&code, cf as i32, reg_off.get(ar as usize), at == TY_F32)
+                                        cf += 1
+                                    } else {
+                                        elf_mov_r64_rbp(&code, ER_RAX, reg_off.get(ar as usize))
+                                        elf_mov_rsp_r64(&code, cstk * 8, ER_RAX)
+                                        cstk += 1
+                                    }
+                                } else {
+                                    if ci < 6 {
+                                        elf_ld_vreg(&code, sysv_regs[ci], ar, &ra, &reg_off)
+                                        ci += 1
+                                    } else {
+                                        elf_ld_vreg(&code, ER_RAX, ar, &ra, &reg_off)
+                                        elf_mov_rsp_r64(&code, cstk * 8, ER_RAX)
+                                        cstk += 1
+                                    }
+                                }
+                                a += 1
+                            }
+                            coffs.free()
+
+                            if op == IR_CALL_INDIRECT {
+                                elf_ld_vreg(&code, ER_RAX, ins.src1, &ra, &reg_off)
+                                bb_u8(&code, 0xFF); bb_u8(&code, 0xD0)
+                            } else {
+                                let mut sysno: i32 = -1
+                                if is_darwin { sysno = elf_darwin_syscall_num(ins.callee) }
+                                else { sysno = elf_syscall_num(ins.callee) }
+                                if sysno >= 0 {
+                                    // Linux/Darwin syscall ABI uses R10 for 4th arg instead of RCX
+                                    bb_u8(&code, 0x49); bb_u8(&code, 0x89); bb_u8(&code, 0xCA)
+                                    bb_u8(&code, 0xB8); bb_u32(&code, sysno as u32)
+                                    bb_u8(&code, 0x0F); bb_u8(&code, 0x05)
+                                } else {
+                                    let mut d_idx: i64 = -1
+                                    let mut dk: usize = 0
+                                    while dk < def_idxs.count() {
+                                        if im.funcs.get(def_idxs.get(dk)).name.eq(ins.callee) { d_idx = dk as i64; break }
+                                        dk += 1
+                                    }
+                                    if d_idx < 0 {
+                                        printf("nexus_self: unresolved extern '%s' (use extern \"syscall\" sys_write/sys_exit/sys_brk)\n",
+                                               pool_cstr(im.pool, ins.callee))
+                                        sh_ra_free(&ra); save_off.free()
+                                        bfix.free(); bb_offs.free(); reg_off.free(); alloca_off.free()
+                                        def_idxs.free(); str_offs.free(); glob_offs.free(); rels.free(); fn_offs.free()
+                                        dbg_funcs.free(); dbg_lines.free()
+                                        bb_free(&rodata); bb_free(&data); bb_free(&code)
+                                        return false
+                                    }
+                                    bb_u8(&code, 0xE8)
+                                    rels.push(ShMachReloc { patch_off: bb_len(&code), kind: SH_MREL_FN, index: d_idx as usize })
+                                    bb_u32(&code, 0)
+                                }
+                            }
+                            if ins.dst >= 0 && !csret {
+                                if sty_is_float(im.ast, ins.ty) {
+                                    elf_mov_rbp_xmm(&code, reg_off.get(ins.dst as usize), 0, ins.ty == TY_F32)
+                                } else {
+                                    if ins.ty >= 0 && im.ast.stypes.get(ins.ty as usize).kind == TY_BOOL {
+                                        bb_u8(&code, 0x84); bb_u8(&code, 0xC0)
+                                        bb_u8(&code, 0x0F); bb_u8(&code, 0x95); bb_u8(&code, 0xC0)
+                                        bb_u8(&code, 0x48); bb_u8(&code, 0x0F); bb_u8(&code, 0xB6); bb_u8(&code, 0xC0)
+                                    } else {
+                                        elf_narrow_rax(&code, im.ast, ins.ty)
+                                    }
+                                    elf_st_vreg(&code, ins.dst, ER_RAX, &ra, &reg_off)
+                                }
+                            }
+                        } else if op == IR_BR {
+                            bb_u8(&code, 0xE9)
+                            bfix.push(ElfBbFix { patch_off: bb_len(&code), target_bb: ins.true_bb })
+                            bb_u32(&code, 0)
+                        } else if op == IR_CONDBR {
+                            elf_ld_vreg(&code, ER_RAX, ins.src1, &ra, &reg_off)
+                            bb_u8(&code, 0x48); bb_u8(&code, 0x85); bb_u8(&code, 0xC0)
+                            bb_u8(&code, 0x0F); bb_u8(&code, 0x85)
+                            bfix.push(ElfBbFix { patch_off: bb_len(&code), target_bb: ins.true_bb })
+                            bb_u32(&code, 0)
+                            bb_u8(&code, 0xE9)
+                            bfix.push(ElfBbFix { patch_off: bb_len(&code), target_bb: ins.false_bb })
+                            bb_u32(&code, 0)
+                        } else if op == IR_RET {
+                            if ins.src1 >= 0 {
+                                if has_sret {
+                                    elf_lea_r64_rbp(&code, ER_R10, reg_off.get(ins.src1 as usize))
+                                    elf_mov_r64_rbp(&code, ER_R11, sret_off)
+                                    elf_memcpy_r10_r11(&code, im.ast.stypes.get(fn_d.ret_ty as usize).size)
+                                    elf_mov_r64_rbp(&code, ER_RAX, sret_off)
+                                } else if sty_is_float(im.ast, fn_d.ret_ty) {
+                                    elf_mov_xmm_rbp(&code, 0, reg_off.get(ins.src1 as usize), fn_d.ret_ty == TY_F32)
+                                } else {
+                                    elf_ld_vreg(&code, ER_RAX, ins.src1, &ra, &reg_off)
+                                }
+                            } else if has_sret {
+                                elf_mov_r64_rbp(&code, ER_R11, sret_off)
+                                elf_memzero_r11(&code, im.ast.stypes.get(fn_d.ret_ty as usize).size)
+                                elf_mov_r64_rbp(&code, ER_RAX, sret_off)
+                            } else if fn_d.ret_ty != TY_VOID {
+                                bb_u8(&code, 0x31); bb_u8(&code, 0xC0)
+                                if sty_is_float(im.ast, fn_d.ret_ty) {
+                                    bb_u8(&code, 0x66); bb_u8(&code, 0x0F); bb_u8(&code, 0xEF); bb_u8(&code, 0xC0)
+                                }
+                            }
+                            elf_emit_epilogue(&code, &ra, &save_off)
+                        } else {
+                            let op_ty = im.reg_types.get((fn_d.reg_start + ins.src1) as usize)
+                            if op_ty >= 0 && im.ast.stypes.get(op_ty as usize).is_simd {
+                                elf_emit_simd_binop(&code, im.ast, op, op_ty, reg_off.get(ins.src1 as usize), reg_off.get(ins.src2 as usize), reg_off.get(ins.dst as usize))
+                            } else if sty_is_float(im.ast, op_ty) {
+                                let f32_m = (op_ty == TY_F32)
+                                elf_mov_xmm_rbp(&code, 0, reg_off.get(ins.src1 as usize), f32_m)
+                                elf_mov_xmm_rbp(&code, 1, reg_off.get(ins.src2 as usize), f32_m)
+                                if op == IR_ADD || op == IR_SUB || op == IR_MUL || op == IR_DIV {
+                                    let mut opc: u8 = 0x58
+                                    if op == IR_SUB { opc = 0x5C } else if op == IR_MUL { opc = 0x59 } else if op == IR_DIV { opc = 0x5E }
+                                    if f32_m { bb_u8(&code, 0xF3) } else { bb_u8(&code, 0xF2) }
+                                    bb_u8(&code, 0x0F); bb_u8(&code, opc); bb_u8(&code, 0xC1)
+                                    elf_mov_rbp_xmm(&code, reg_off.get(ins.dst as usize), 0, f32_m)
+                                } else {
+                                    if !f32_m { bb_u8(&code, 0x66) }
+                                    bb_u8(&code, 0x0F); bb_u8(&code, 0x2E); bb_u8(&code, 0xC1)
+                                    let mut cc: u8 = 0x94
+                                    if op == IR_NEQ      { cc = 0x95 }
+                                    else if op == IR_LT  { cc = 0x92 }
+                                    else if op == IR_LTE { cc = 0x96 }
+                                    else if op == IR_GT  { cc = 0x97 }
+                                    else if op == IR_GTE { cc = 0x93 }
+                                    bb_u8(&code, 0x0F); bb_u8(&code, cc); bb_u8(&code, 0xC0)
+                                    bb_u8(&code, 0x48); bb_u8(&code, 0x0F); bb_u8(&code, 0xB6); bb_u8(&code, 0xC0)
+                                    elf_st_vreg(&code, ins.dst, ER_RAX, &ra, &reg_off)
+                                }
+                            } else {
+                                elf_ld_vreg(&code, ER_RAX, ins.src1, &ra, &reg_off)
+                                elf_ld_vreg(&code, ER_RCX, ins.src2, &ra, &reg_off)
+                                let sg = sty_is_signed(im.ast, op_ty)
+                                if op == IR_ADD      { bb_u8(&code, 0x48); bb_u8(&code, 0x01); bb_u8(&code, 0xC8); elf_narrow_rax(&code, im.ast, ins.ty) }
+                                else if op == IR_SUB { bb_u8(&code, 0x48); bb_u8(&code, 0x29); bb_u8(&code, 0xC8); elf_narrow_rax(&code, im.ast, ins.ty) }
+                                else if op == IR_MUL { bb_u8(&code, 0x48); bb_u8(&code, 0x0F); bb_u8(&code, 0xAF); bb_u8(&code, 0xC1); elf_narrow_rax(&code, im.ast, ins.ty) }
+                                else if op == IR_DIV || op == IR_MOD {
+                                    if sg { bb_u8(&code, 0x48); bb_u8(&code, 0x99); bb_u8(&code, 0x48); bb_u8(&code, 0xF7); bb_u8(&code, 0xF9) }
+                                    else  { bb_u8(&code, 0x31); bb_u8(&code, 0xD2); bb_u8(&code, 0x48); bb_u8(&code, 0xF7); bb_u8(&code, 0xF1) }
+                                    if op == IR_MOD { bb_u8(&code, 0x48); bb_u8(&code, 0x89); bb_u8(&code, 0xD0) }
+                                    elf_narrow_rax(&code, im.ast, ins.ty)
+                                } else if op == IR_BIT_AND { bb_u8(&code, 0x48); bb_u8(&code, 0x21); bb_u8(&code, 0xC8) }
+                                else if op == IR_BIT_OR    { bb_u8(&code, 0x48); bb_u8(&code, 0x09); bb_u8(&code, 0xC8) }
+                                else if op == IR_BIT_XOR   { bb_u8(&code, 0x48); bb_u8(&code, 0x31); bb_u8(&code, 0xC8) }
+                                else if op == IR_SHL       { bb_u8(&code, 0x48); bb_u8(&code, 0xD3); bb_u8(&code, 0xE0); elf_narrow_rax(&code, im.ast, ins.ty) }
+                                else if op == IR_SHR {
+                                    let mut sop: u8 = 0xE8; if sg { sop = 0xF8 }
+                                    bb_u8(&code, 0x48); bb_u8(&code, 0xD3); bb_u8(&code, sop); elf_narrow_rax(&code, im.ast, ins.ty)
+                                } else {
+                                    bb_u8(&code, 0x48); bb_u8(&code, 0x39); bb_u8(&code, 0xC8)
+                                    let mut cc: u8 = 0x94
+                                    if op == IR_NEQ      { cc = 0x95 }
+                                    else if op == IR_LT  { if sg { cc = 0x9C } else { cc = 0x92 } }
+                                    else if op == IR_LTE { if sg { cc = 0x9E } else { cc = 0x96 } }
+                                    else if op == IR_GT  { if sg { cc = 0x9F } else { cc = 0x97 } }
+                                    else if op == IR_GTE { if sg { cc = 0x9D } else { cc = 0x93 } }
+                                    bb_u8(&code, 0x0F); bb_u8(&code, cc); bb_u8(&code, 0xC0)
+                                    bb_u8(&code, 0x48); bb_u8(&code, 0x0F); bb_u8(&code, 0xB6); bb_u8(&code, 0xC0)
+                                }
+                                elf_st_vreg(&code, ins.dst, ER_RAX, &ra, &reg_off)
+                            }
+                        }
+                    }
+                    ii = ins.next_in_blk
+                }
+                bi += 1
+            }
+
+            let mut fk: usize = 0
+            while fk < bfix.count() {
+                let bf = bfix.get(fk)
+                let toff = bb_offs.get(bf.target_bb as usize)
+                let rel: i32 = ((toff as i64) - ((bf.patch_off as i64) + 4)) as i32
+                bb_patch_i32(&code, bf.patch_off, rel)
+                fk += 1
+            }
+            elf_emit_epilogue(&code, &ra, &save_off)
+            let fsz: u64 = (bb_len(&code) as u64) - (fn_offs.get(df) as u64)
+            dbg_funcs.set(df + 1, ShDbgFunc { name: fn_d.name, code_off: fn_offs.get(df) as u64, code_size: fsz })
+            sh_ra_free(&ra); save_off.free()
+            bfix.free(); bb_offs.free(); reg_off.free(); alloca_off.free()
+            df += 1
+        }
+
+        out.code = code; out.rodata = rodata; out.data = data
+        out.fn_offs = fn_offs; out.str_offs = str_offs; out.glob_offs = glob_offs
+        out.rels = rels; out.dbg_funcs = dbg_funcs; out.dbg_lines = dbg_lines
+        def_idxs.free()
+        return true
+    }
+}
+
+fn nx_sh_emit_elf64_ex(im: ptr<IrModule>, src_path: Str, out_path: ptr<u8>, debug_info: bool) -> bool {
+    let mut img = sh_raw_img_new()
+    if !nx_sh_codegen_x64_sysv(im, false, &img) {
+        sh_raw_img_free(&img)
+        return false
+    }
+    unsafe {
+        let ok = sh_write_elf64_file(im.pool, src_path, &img, out_path, debug_info)
+        sh_raw_img_free(&img)
+        return ok
+    }
+}
+
+fn nx_sh_emit_elf64(im: ptr<IrModule>, out_path: ptr<u8>) -> bool {
+    return nx_sh_emit_elf64_ex(im, Str::from_cstr("module.nx"), out_path, false)
+}

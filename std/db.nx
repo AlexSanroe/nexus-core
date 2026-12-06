@@ -1,0 +1,407 @@
+// NEXUS v6.0.0 -- Subsystem 21: Typed Indexed Relational Database (O(1) PK Index + JOIN + ORDER BY + 4KB Binary Pages)
+import "std/mem"
+import "std/str"
+import "std/vec"
+import "std/intmap"
+import "std/fs"
+
+const DB_INT: i32   = 0
+const DB_FLOAT: i32 = 1
+const DB_TEXT: i32  = 2
+
+const DB_EQ: i32  = 0
+const DB_NEQ: i32 = 1
+const DB_LT: i32  = 2
+const DB_GT: i32  = 3
+const DB_LTE: i32 = 4
+const DB_GTE: i32 = 5
+
+struct DbVal {
+    kind: i32
+    ival: i64
+    fval: f64
+    sval: Str
+}
+
+impl DbVal {
+    fn int(v: i64) -> DbVal { return DbVal { kind: DB_INT, ival: v, fval: v as f64, sval: Str::from_cstr("") } }
+    fn flt(v: f64) -> DbVal { return DbVal { kind: DB_FLOAT, ival: v as i64, fval: v, sval: Str::from_cstr("") } }
+    fn txt(s: Str) -> DbVal { return DbVal { kind: DB_TEXT, ival: 0, fval: 0.0, sval: s } }
+}
+
+fn db_cmp_val(a: DbVal, b: DbVal) -> i32 {
+    if a.kind == DB_INT && b.kind == DB_INT {
+        if a.ival < b.ival { return -1 }
+        if a.ival > b.ival { return 1 }
+        return 0
+    }
+    if a.kind == DB_FLOAT || b.kind == DB_FLOAT {
+        if a.fval < b.fval { return -1 }
+        if a.fval > b.fval { return 1 }
+        return 0
+    }
+    let an: usize = a.sval.len()
+    let bn: usize = b.sval.len()
+    let mut mn: usize = an
+    if bn < mn { mn = bn }
+    let mut i: usize = 0
+    while i < mn {
+        let ca: u8 = a.sval.at(i)
+        let cb: u8 = b.sval.at(i)
+        if ca < cb { return -1 }
+        if ca > cb { return 1 }
+        i += 1
+    }
+    if an < bn { return -1 }
+    if an > bn { return 1 }
+    return 0
+}
+
+fn db_eval_pred(a: DbVal, op: i32, b: DbVal) -> bool {
+    let c: i32 = db_cmp_val(a, b)
+    if op == DB_EQ  { return c == 0 }
+    if op == DB_NEQ { return c != 0 }
+    if op == DB_LT  { return c < 0 }
+    if op == DB_GT  { return c > 0 }
+    if op == DB_LTE { return c <= 0 }
+    return c >= 0
+}
+
+fn db_push_u32(out: ptr<Vec<u8>>, v: u32) {
+    unsafe {
+        out.push((v & 0xFF) as u8)
+        out.push(((v >> 8) & 0xFF) as u8)
+        out.push(((v >> 16) & 0xFF) as u8)
+        out.push(((v >> 24) & 0xFF) as u8)
+    }
+}
+
+fn db_push_u64(out: ptr<Vec<u8>>, v: u64) {
+    db_push_u32(out, (v & 0xFFFFFFFF) as u32)
+    db_push_u32(out, ((v >> 32) & 0xFFFFFFFF) as u32)
+}
+
+fn db_read_u32(data: Str, off: usize) -> u32 {
+    let b0: u32 = data.at(off) as u32
+    let b1: u32 = data.at(off + 1) as u32
+    let b2: u32 = data.at(off + 2) as u32
+    let b3: u32 = data.at(off + 3) as u32
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn db_read_u64(data: Str, off: usize) -> u64 {
+    let lo: u64 = db_read_u32(data, off) as u64
+    let hi: u64 = db_read_u32(data, off + 4) as u64
+    return lo | (hi << 32)
+}
+
+struct JoinPair {
+    left_row: usize
+    right_row: usize
+}
+
+struct DbTable {
+    name: Str
+    col_names: Vec<Str>
+    col_types: Vec<i32>
+    cells: Vec<DbVal>
+    alive: Vec<u8>
+    pk_index: IntMap<usize>
+    str_pool: ptr<u8>
+    str_pos: usize
+    str_cap: usize
+}
+
+impl DbTable {
+    fn new(name: Str) -> DbTable {
+        let cap: usize = 131072
+        let mut p: ptr<u8> = null
+        unsafe { p = malloc(cap) as ptr<u8> }
+        return DbTable {
+            name: name,
+            col_names: Vec<Str>::new(8),
+            col_types: Vec<i32>::new(8),
+            cells: Vec<DbVal>::new(32),
+            alive: Vec<u8>::new(16),
+            pk_index: IntMap<usize>::new(16),
+            str_pool: p, str_pos: 0, str_cap: cap
+        }
+    }
+
+    fn intern(mut self, s: Str) -> Str {
+        let n: usize = s.len()
+        if self.str_pos + n + 1 > self.str_cap { return Str::from_cstr("") }
+        let start: usize = self.str_pos
+        self.str_pos += n + 1
+        unsafe {
+            let mut i: usize = 0
+            while i < n { self.str_pool[start + i] = s.at(i); i += 1 }
+            self.str_pool[start + n] = 0
+            return Str::from_slice(self.str_pool[start..(start + n)])
+        }
+    }
+
+    fn add_col(mut self, cname: Str, ctype: i32) {
+        self.col_names.push(self.intern(cname))
+        self.col_types.push(ctype)
+    }
+
+    fn insert_row(mut self, vals: slice<DbVal>) -> usize {
+        let row_id: usize = self.alive.count()
+        let nc: usize = self.col_names.count()
+        let mut c: usize = 0
+        while c < nc {
+            let mut v = DbVal::int(0)
+            if c < vals.len { v = vals[c] }
+            if v.kind == DB_TEXT { v.sval = self.intern(v.sval) }
+            self.cells.push(v)
+            c += 1
+        }
+        self.alive.push(1)
+        if nc > 0 && self.col_types.get(0) == DB_INT {
+            self.pk_index.set(self.cells.get(row_id * nc).ival, row_id)
+        }
+        return row_id
+    }
+
+    fn cell(self, row: usize, col: usize) -> DbVal {
+        let nc: usize = self.col_names.count()
+        return self.cells.get(row * nc + col)
+    }
+
+    fn find_by_pk(self, pk: i64) -> i64 {
+        if !self.pk_index.has(pk) { return -1 }
+        let r: usize = self.pk_index.get(pk, 0)
+        if self.alive.get(r) == 0 { return -1 }
+        return r as i64
+    }
+
+    fn filter(self, col: usize, op: i32, rhs: DbVal) -> Vec<usize> {
+        let mut out = Vec<usize>::new(16)
+        let nr: usize = self.alive.count()
+        let mut r: usize = 0
+        while r < nr {
+            if self.alive.get(r) == 1 && db_eval_pred(self.cell(r, col), op, rhs) {
+                out.push(r)
+            }
+            r += 1
+        }
+        return out
+    }
+
+    fn sort_rows(self, rows: ptr<Vec<usize>>, col: usize, desc: bool) {
+        unsafe {
+            let n: usize = rows.count()
+            let mut i: usize = 1
+            while i < n {
+                let key_r: usize = rows.get(i)
+                let key_v = self.cell(key_r, col)
+                let mut j: usize = i
+                while j > 0 {
+                    let prev_r: usize = rows.get(j - 1)
+                    let c: i32 = db_cmp_val(self.cell(prev_r, col), key_v)
+                    let swap: bool = (desc && c < 0) || (!desc && c > 0)
+                    if !swap { break }
+                    rows.set(j, prev_r)
+                    j -= 1
+                }
+                rows.set(j, key_r)
+                i += 1
+            }
+        }
+    }
+
+    fn agg_sum(self, rows: ptr<Vec<usize>>, col: usize) -> f64 {
+        let mut s: f64 = 0.0
+        unsafe {
+            let n: usize = rows.count()
+            let mut i: usize = 0
+            while i < n {
+                let v = self.cell(rows.get(i), col)
+                if v.kind == DB_INT { s += v.ival as f64 }
+                else if v.kind == DB_FLOAT { s += v.fval }
+                i += 1
+            }
+        }
+        return s
+    }
+
+    // Write 4KB page-aligned binary database file with FNV-1a integrity checksum
+    fn save_pages(self, path: ptr<u8>) -> bool {
+        let mut out = Vec<u8>::new(4096)
+        defer out.free()
+
+        // Page Header: Magic "NXDB" (4B) + Version (4B) + nCols (4B) + nLiveRows (4B) + Checksum placeholder (8B)
+        out.push('N'); out.push('X'); out.push('D'); out.push('B')
+        db_push_u32(&out, 1)
+        let nc: usize = self.col_names.count()
+        db_push_u32(&out, nc as u32)
+
+        let nr: usize = self.alive.count()
+        let mut live_cnt: u32 = 0
+        let mut r: usize = 0
+        while r < nr {
+            if self.alive.get(r) == 1 { live_cnt += 1 }
+            r += 1
+        }
+        db_push_u32(&out, live_cnt)
+        db_push_u64(&out, 0) // Checksum slot at offset 16
+
+        // Column schemas
+        let mut c: usize = 0
+        while c < nc {
+            let cn = self.col_names.get(c)
+            db_push_u32(&out, self.col_types.get(c) as u32)
+            db_push_u32(&out, cn.len() as u32)
+            let mut k: usize = 0
+            while k < cn.len() { out.push(cn.at(k)); k += 1 }
+            c += 1
+        }
+
+        // Row records
+        r = 0
+        while r < nr {
+            if self.alive.get(r) == 1 {
+                c = 0
+                while c < nc {
+                    let v = self.cell(r, c)
+                    out.push(v.kind as u8)
+                    if v.kind == DB_INT {
+                        db_push_u64(&out, v.ival as u64)
+                    } else if v.kind == DB_FLOAT {
+                        let bits_i: i64 = (v.fval * 1000000.0) as i64
+                        db_push_u64(&out, bits_i as u64)
+                    } else {
+                        db_push_u32(&out, v.sval.len() as u32)
+                        let mut k: usize = 0
+                        while k < v.sval.len() { out.push(v.sval.at(k)); k += 1 }
+                    }
+                    c += 1
+                }
+            }
+            r += 1
+        }
+
+        // Pad to 4096-byte page boundary
+        while (out.count() % 4096) != 0 { out.push(0) }
+
+        // Compute FNV-1a 64-bit checksum over bytes [24..end)
+        let total: usize = out.count()
+        let mut h: u64 = 1469598103934665603
+        let mut idx: usize = 24
+        while idx < total {
+            h = (h ^ (out.get(idx) as u64)) * 1099511628211
+            idx += 1
+        }
+        // Patch checksum at bytes 16..23
+        let mut b: usize = 0
+        while b < 8 {
+            out.set(16 + b, ((h >> ((b * 8) as u64)) & 0xFF) as u8)
+            b += 1
+        }
+
+        unsafe {
+            let mem = malloc(total) as ptr<u8>
+            defer free(mem as ptr<void>)
+            let mut i: usize = 0
+            while i < total { mem[i] = out.get(i); i += 1 }
+            return fs_write_file(path, Str::from_slice(mem[0..total]))
+        }
+    }
+
+    fn load_pages(mut self, path: ptr<u8>) -> bool {
+        if !fs_exists(path) { return false }
+        let mut arena = arena_new(262144)
+        defer arena_free(&arena)
+        let raw = fs_read_file(&arena, path)
+        if raw.len() < 4096 { return false }
+        if raw.at(0) != 'N' || raw.at(1) != 'X' || raw.at(2) != 'D' || raw.at(3) != 'B' { return false }
+
+        // Verify checksum
+        let expected_h: u64 = db_read_u64(raw, 16)
+        let mut h: u64 = 1469598103934665603
+        let mut idx: usize = 24
+        while idx < raw.len() {
+            h = (h ^ (raw.at(idx) as u64)) * 1099511628211
+            idx += 1
+        }
+        if h != expected_h { return false }
+
+        let nc: usize = db_read_u32(raw, 8) as usize
+        let nr: usize = db_read_u32(raw, 12) as usize
+        let mut pos: usize = 24
+
+        let mut c: usize = 0
+        while c < nc {
+            let ct: i32 = db_read_u32(raw, pos) as i32
+            pos += 4
+            let clen: usize = db_read_u32(raw, pos) as usize
+            pos += 4
+            self.add_col(raw.sub(pos, pos + clen), ct)
+            pos += clen
+            c += 1
+        }
+
+        let mut r: usize = 0
+        while r < nr {
+            let mut row_vals: [DbVal; 16] = []
+            c = 0
+            while c < nc {
+                let k: i32 = raw.at(pos) as i32
+                pos += 1
+                if k == DB_INT {
+                    let iv: i64 = db_read_u64(raw, pos) as i64
+                    pos += 8
+                    row_vals[c] = DbVal::int(iv)
+                } else if k == DB_FLOAT {
+                    let fv: f64 = ((db_read_u64(raw, pos) as i64) as f64) / 1000000.0
+                    pos += 8
+                    row_vals[c] = DbVal::flt(fv)
+                } else {
+                    let slen: usize = db_read_u32(raw, pos) as usize
+                    pos += 4
+                    row_vals[c] = DbVal::txt(raw.sub(pos, pos + slen))
+                    pos += slen
+                }
+                c += 1
+            }
+            self.insert_row(row_vals[0..nc])
+            r += 1
+        }
+        return true
+    }
+
+    fn free(mut self) {
+        self.col_names.free()
+        self.col_types.free()
+        self.cells.free()
+        self.alive.free()
+        self.pk_index.free()
+        unsafe {
+            if self.str_pool != null { free(self.str_pool as ptr<void>); self.str_pool = null }
+        }
+    }
+}
+
+fn db_inner_join(left: ptr<DbTable>, lcol: usize, right: ptr<DbTable>, rcol: usize) -> Vec<JoinPair> {
+    let mut pairs = Vec<JoinPair>::new(16)
+    unsafe {
+        let nl: usize = left.alive.count()
+        let nr: usize = right.alive.count()
+        let mut i: usize = 0
+        while i < nl {
+            if left.alive.get(i) == 1 {
+                let lv = left.cell(i, lcol)
+                let mut j: usize = 0
+                while j < nr {
+                    if right.alive.get(j) == 1 && db_cmp_val(lv, right.cell(j, rcol)) == 0 {
+                        pairs.push(JoinPair { left_row: i, right_row: j })
+                    }
+                    j += 1
+                }
+            }
+            i += 1
+        }
+    }
+    return pairs
+}

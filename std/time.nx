@@ -1,0 +1,37 @@
+// NEXUS Standard Library: High-Resolution Monotonic Clock (Win32 QPC + Tick64)
+
+extern "kernel32" {
+    fn GetTickCount64() -> u64
+    fn QueryPerformanceCounter(out: ptr<i64>) -> i32
+    fn QueryPerformanceFrequency(out: ptr<i64>) -> i32
+}
+
+fn time_ms() -> u64 {
+    let mut t: u64 = 0
+    unsafe { t = GetTickCount64() }
+    return t
+}
+
+fn time_us() -> u64 {
+    let mut cnt: i64 = 0
+    let mut freq: i64 = 1
+    unsafe {
+        QueryPerformanceCounter(&cnt)
+        QueryPerformanceFrequency(&freq)
+    }
+    if freq <= 0 { return 0 }
+    let c: u64 = cnt as u64
+    let f: u64 = freq as u64
+    return (c / f) * 1000000 + ((c % f) * 1000000) / f
+}
+
+fn time_sec() -> f64 {
+    let mut cnt: i64 = 0
+    let mut freq: i64 = 1
+    unsafe {
+        QueryPerformanceCounter(&cnt)
+        QueryPerformanceFrequency(&freq)
+    }
+    if freq <= 0 { return 0.0 }
+    return (cnt as f64) / (freq as f64)
+}

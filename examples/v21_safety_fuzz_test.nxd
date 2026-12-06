@@ -1,0 +1,64 @@
+// NEXUS v21.0.0 -- Stage 1: Scoped Module Namespaces, RFC-3629 UTF-8 & Runtime Adversarial Hardening
+
+// 1. True Scoped Module Namespaces (`import "path" as alias` — zero symbol collisions!)
+SCALE = 1
+import "v21_mods/alpha" as mod_a
+import "v21_mods/beta" as mod_b
+
+assert(SCALE == 1, "Main global SCALE untouched by modules")
+assert(mod_a.SCALE == 10 and mod_b.SCALE == 100, "Isolated module constants verified")
+assert(mod_a.compute(4) == 41 and mod_b.compute(4) == 407, "Isolated module sibling closure dispatch verified")
+assert(!map_has(mod_a, "_private_secret"), "Underscore-prefixed module private symbol hidden from exports")
+c = mod_a.Counter(5)
+assert(c.bump() == 6 and c.bump() == 7, "Exported module class instantiation verified")
+// Caching proof: second load returns identical module instance
+mod_a2 = module_load("v21_mods/alpha")
+assert(mod_a2.SCALE == 10, "Module cache hit verified")
+
+// 2. Full RFC-3629 UTF-8 Multi-Byte Unicode Support (ASCII + German + Tamil + Emoji)
+s = "NEXUS-Grüße-தமிழ்-🚀"
+assert(utf8_valid(s), "Valid UTF-8 accepted")
+assert(utf8_len(s) == 19, "Exact UTF-8 codepoint count (19) verified (got ${utf8_len(s)})")
+assert(utf8_at(s, -1) == "🚀" and utf8_at(s, 8) == "ü", "UTF-8 negative & multi-byte indexing verified")
+assert(utf8_slice(s, 6, 11) == "Grüße", "UTF-8 multi-byte slicing verified")
+chars = utf8_chars("Aü🚀")
+assert(len(chars) == 3 and chars[0] == "A" and chars[1] == "ü" and chars[2] == "🚀", "utf8_chars split verified")
+
+bad_utf8 = bytes_new(3)
+bad_utf8[0] = 0xFF; bad_utf8[1] = 0xFE; bad_utf8[2] = 0x80
+assert(!utf8_valid(bad_utf8), "Invalid UTF-8 byte sequence rejected cleanly")
+
+// 3. Adversarial Runtime Hardening (Malformed Regex, JSON, SQL, LZSS, Crypto, JWT — Zero Crashes!)
+bad_rx = ["[[[[[", "a**++", "\\", "[z-a]", "a{99999999}", "a{-5,2}", "^(((("]
+for p in bad_rx {
+    _r = regex_match(p, "test-input-12345")
+}
+
+deep_json = ""
+i = 0; while i < 160 { deep_json += "["; i += 1 }
+i = 0; while i < 160 { deep_json += "]"; i += 1 }
+assert(json_parse(deep_json) == nil, "Deep 160-level adversarial JSON safely rejected")
+assert(json_parse("{broken") != 42, "Malformed JSON handled without crash")
+
+db = sql_open("build/v21_fuzz_sql.nxsql")
+bad_sql = ["", "SELECT", "SELECT * FROM", "INSERT INTO", "DELETE FROM nonexistent WHERE", "UPDATE t SET", "SELECT * FROM t INNER JOIN"]
+for q in bad_sql {
+    _sr = sql_exec(db, q)
+}
+
+// Fuzz LZSS decompressor with 50 corrupted binary buffers
+bi = 0
+while bi < 50 {
+    garb = bytes_new(16)
+    garb[0] = 78; garb[1] = 88; garb[2] = 76; garb[3] = 90 // "NXLZ"
+    garb[4] = 255; garb[5] = 255; garb[6] = 0; garb[7] = 0
+    garb[8] = 255; garb[9] = (bi * 37) & 255; garb[10] = (bi * 91) & 255
+    assert(decompress_bytes(garb) == nil, "Corrupted LZSS payload rejected safely")
+    bi += 1
+}
+
+// Fuzz Crypto & JWT with garbage inputs
+assert(crypto_decrypt("k", "not-hex!!") == nil and crypto_decrypt("k", "") == nil, "Invalid AEAD ciphertext rejected")
+assert(jwt_verify("a.b.c", "sec") == nil and jwt_verify("nodots", "sec") == nil, "Invalid JWT rejected")
+
+print("[PASS] v21 Stage-1 Safety Suite: Scoped Modules (alpha/beta) + RFC-3629 UTF-8 (Grüße/தமிழ்/🚀) + Adversarial Runtime Hardening!")

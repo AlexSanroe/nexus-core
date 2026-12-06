@@ -1,0 +1,92 @@
+import "std/test"
+
+trait Shape {
+    fn area(self) -> i64
+    fn scale(mut self, factor: i64)
+    fn tag_score(self, weight: i64, bonus: i64) -> i64
+}
+
+struct Rect {
+    w: i64
+    h: i64
+}
+
+impl Shape for Rect {
+    fn area(self) -> i64 {
+        return self.w * self.h
+    }
+    fn scale(mut self, factor: i64) {
+        self.w *= factor
+        self.h *= factor
+    }
+    fn tag_score(self, weight: i64, bonus: i64) -> i64 {
+        return self.w + self.h * weight + bonus
+    }
+}
+
+struct Square {
+    side: i64
+}
+
+impl Shape for Square {
+    fn area(self) -> i64 {
+        return self.side * self.side
+    }
+    fn scale(mut self, factor: i64) {
+        self.side *= factor
+    }
+    fn tag_score(self, weight: i64, bonus: i64) -> i64 {
+        return self.side * weight + bonus
+    }
+}
+
+fn measure_area(s: &dyn Shape) -> i64 {
+    return s.area()
+}
+
+fn scale_shape(s: &mut dyn Shape, f: i64) {
+    s.scale(f)
+}
+
+fn sum_weighted(items: [&dyn Shape; 2]) -> i64 {
+    let mut acc: i64 = 0
+    for i in 0..2 {
+        acc += items[i].tag_score(3, 1)
+    }
+    return acc
+}
+
+fn main() -> i32 {
+    let mut r = Rect { w: 3, h: 4 }
+    let mut q = Square { side: 5 }
+
+    // 1. Direct coercion &Circle -> &dyn Shape
+    assert_eq_i64(measure_area(&r), 12, "dyn Rect area == 12")
+    assert_eq_i64(measure_area(&q), 25, "dyn Square area == 25")
+
+    // 2. Mutable &mut dyn Shape dispatch mutates concrete storage
+    scale_shape(&mut r, 2)
+    scale_shape(&mut q, 3)
+    assert_eq_i64(r.area(), 48, "mutated Rect area == 48 (6*8)")
+    assert_eq_i64(q.area(), 225, "mutated Square area == 225 (15*15)")
+
+    // 3. Heterogeneous trait-object array + multi-arg dispatch + borrow release
+    {
+        let arr: [&dyn Shape; 2] = [&r, &q]
+        // Rect: 6 + 8*3 + 1 = 31; Square: 15*3 + 1 = 46; sum = 77
+        assert_eq_i64(sum_weighted(arr), 77, "heterogeneous [&dyn Shape; 2] dispatch")
+    }
+
+    // 4. Explicit cast & covariant downgrade &mut dyn -> &dyn + borrow release
+    {
+        let dmut: &mut dyn Shape = &mut r
+        assert_eq_i64(measure_area(dmut), 48, "covariant &mut dyn -> &dyn downgrade")
+        dmut.scale(2)
+    }
+    r.w += 1
+    assert_eq_i64(r.w, 13, "target mutable after dyn borrow scope ends")
+
+    let dc = (&q) as &dyn Shape
+    assert_eq_i64(dc.area(), 225, "explicit (&q) as &dyn Shape cast")
+    return 0
+}

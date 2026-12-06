@@ -1,0 +1,97 @@
+import "std/mem"
+import "std/str"
+import "std/crypto"
+import "std/gpu"
+import "std/test"
+
+// 1. Stateful Callable Closures / Functors via op_call (both immutable self and mutable mut self)
+struct AffineClosure {
+    scale: i64
+    bias: i64
+}
+
+impl AffineClosure {
+    fn op_call(self, x: i64) -> i64 {
+        return self.scale * x + self.bias
+    }
+}
+
+struct RunningSum {
+    total: i64
+    count: i64
+}
+
+impl RunningSum {
+    fn op_call(mut self, delta: i64) -> i64 {
+        self.total += delta
+        self.count += 1
+        return self.total
+    }
+}
+
+fn main() -> i32 {
+    // 1. Test Callable Functors (op_call)
+    let f = AffineClosure { scale: 3, bias: 10 }
+    assert_eq_i64(f(7), 31, "Immutable callable functor f(7) == 3*7 + 10 = 31")
+    assert_eq_i64(f(f(2)), 58, "Nested callable functor f(f(2)) == 3*(16) + 10 = 58")
+
+    let mut acc = RunningSum { total: 0, count: 0 }
+    assert_eq_i64(acc(10), 10, "Mutable stateful closure call 1")
+    assert_eq_i64(acc(25), 35, "Mutable stateful closure call 2")
+    assert_eq_i64(acc(5), 40, "Mutable stateful closure call 3")
+    assert_eq_i64(acc.count, 3, "Mutable stateful closure tracked 3 calls")
+
+    // 2. Test RFC 2104 / RFC 4231 Test Case 2 HMAC-SHA256
+    let mut arena = arena_new(32768)
+    defer arena_free(&arena)
+    let mac = hmac_sha256_hex(&arena, Str::from_cstr("Jefe"), Str::from_cstr("what do ya want for nothing?"))
+    assert_true(ct_eq(mac, Str::from_cstr("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")),
+                "RFC 4231 HMAC-SHA256 Test Case 2 exact match")
+
+    // 3. Test RFC 8439 Sec 2.3.2 ChaCha20 Official Vector + Encrypt/Decrypt Round-Trip
+    let mut key: [u8; 32] = []
+    let mut ki: usize = 0
+    while ki < 32 { key[ki] = ki as u8; ki += 1 }
+    let nonce: [u8; 12] = [0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x4a, 0x00, 0x00, 0x00, 0x00]
+    let mut blk: [u8; 64] = []
+    chacha20_block(&key[0], 1, &nonce[0], &blk[0])
+    assert_eq_u64(blk[0] as u64, 0x10, "RFC 8439 ChaCha20 byte[0] == 0x10")
+    assert_eq_u64(blk[1] as u64, 0xf1, "RFC 8439 ChaCha20 byte[1] == 0xf1")
+    assert_eq_u64(blk[2] as u64, 0xe7, "RFC 8439 ChaCha20 byte[2] == 0xe7")
+    assert_eq_u64(blk[3] as u64, 0xe4, "RFC 8439 ChaCha20 byte[3] == 0xe4")
+    assert_eq_u64(blk[4] as u64, 0xd1, "RFC 8439 ChaCha20 byte[4] == 0xd1")
+    assert_eq_u64(blk[63] as u64, 0x4e, "RFC 8439 ChaCha20 byte[63] == 0x4e")
+
+    let plain = Str::from_cstr("NEXUS v7.2 Universal Crypto Payload!")
+    let plen: usize = plain.len()
+    let mut pbuf: [u8; 64] = []
+    let mut cbuf: [u8; 64] = []
+    let mut dbuf: [u8; 64] = []
+    let mut pi: usize = 0
+    while pi < plen { pbuf[pi] = plain.at(pi); pi += 1 }
+    chacha20_xor(&key[0], 1, &nonce[0], &pbuf[0], &cbuf[0], plen)
+    chacha20_xor(&key[0], 1, &nonce[0], &cbuf[0], &dbuf[0], plen)
+    assert_true(!ct_eq(Str::from_slice(pbuf[0..plen]), Str::from_slice(cbuf[0..plen])), "ChaCha20 ciphertext differs from plaintext")
+    assert_true(ct_eq(Str::from_slice(pbuf[0..plen]), Str::from_slice(dbuf[0..plen])), "ChaCha20 decrypt matches plaintext")
+
+    // 4. Test GPU Compute Shaders (WGSL + GLSL 430) + 4-Thread Parallel GEMM
+    let kern = ComputeKernel::new(Str::from_cstr("vec_fma"), 64, Str::from_cstr("out[gid] = a[gid] * b[gid] + 1.0"))
+    let wgsl = kern.emit_wgsl(&arena)
+    let glsl = kern.emit_glsl430(&arena)
+    assert_true(wgsl.contains(Str::from_cstr("@compute @workgroup_size(64)")), "WGSL compute shader emitted")
+    assert_true(glsl.contains(Str::from_cstr("layout(local_size_x = 64) in;")), "GLSL 430 compute shader emitted")
+
+    // 8x4 * 4x4 parallel GEMM across 4 OS threads (A = all 2.0, B = all 3.0 -> every C cell = 4 * 2 * 3 = 24.0)
+    let mut ma: [f64; 32] = []
+    let mut mb: [f64; 16] = []
+    let mut mc: [f64; 32] = []
+    let mut i: usize = 0
+    while i < 32 { ma[i] = 2.0; i += 1 }
+    i = 0
+    while i < 16 { mb[i] = 3.0; i += 1 }
+    gpu_parallel_gemm(&ma[0], &mb[0], &mc[0], 8, 4, 4, 4)
+    assert_near_f64(mc[0], 24.0, 0.0001, "Parallel GEMM C[0,0] == 24.0")
+    assert_near_f64(mc[31], 24.0, 0.0001, "Parallel GEMM C[7,3] == 24.0")
+
+    return 0
+}

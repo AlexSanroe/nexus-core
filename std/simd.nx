@@ -1,0 +1,447 @@
+// NEXUS Standard SIMD Runtime & Vector Intrinsics (f32x4, f32x8, i64x4)
+// Lowered to native AVX2 / SSE2 / NEON / WASM v128 hardware instructions by NEXUS backends.
+
+extern "builtin" {
+    fn __nx_cpu_feat(feat: i32) -> bool
+}
+
+fn cpu_has_sse2() -> bool { unsafe { return __nx_cpu_feat(0) } }
+fn cpu_has_avx() -> bool  { unsafe { return __nx_cpu_feat(1) } }
+fn cpu_has_avx2() -> bool { unsafe { return __nx_cpu_feat(2) } }
+fn cpu_has_fma() -> bool  { unsafe { return __nx_cpu_feat(3) } }
+fn cpu_has_neon() -> bool { unsafe { return __nx_cpu_feat(4) } }
+
+fn __nx_sqrt_seed_f32(x: f32) -> f32 {
+    if x <= 0.0 { return 1.0 }
+    unsafe {
+        let mut fx: f32 = x
+        let ip: ptr<u32> = (&fx) as ptr<u32>
+        let mut bits: u32 = *ip
+        bits = (bits >> 1) + 0x1FC00000
+        *ip = bits
+        return fx
+    }
+}
+
+// ---------------- f32x4 (128-bit 4 x f32) ----------------
+
+fn f32x4__zero() -> f32x4 {
+    return f32x4 { v: [0.0, 0.0, 0.0, 0.0] }
+}
+
+fn f32x4__splat(x: f32) -> f32x4 {
+    return f32x4 { v: [x, x, x, x] }
+}
+
+fn f32x4__new(v0: f32, v1: f32, v2: f32, v3: f32) -> f32x4 {
+    return f32x4 { v: [v0, v1, v2, v3] }
+}
+
+fn f32x4__from_array(a: [f32; 4]) -> f32x4 {
+    return f32x4 { v: a }
+}
+
+fn f32x4__from_slice(s: slice<f32>) -> f32x4 {
+    let mut out = f32x4__zero()
+    let mut n: usize = s.len
+    if n > 4 { n = 4 }
+    for i in 0..n { out[i] = s[i] }
+    return out
+}
+
+fn f32x4__load(p: ptr<f32>) -> f32x4 {
+    unsafe {
+        return f32x4 { v: [p[0], p[1], p[2], p[3]] }
+    }
+}
+
+fn f32x4__lanes(self: f32x4) -> usize { return 4 }
+fn f32x4__get(self: f32x4, idx: usize) -> f32 { return self[idx] }
+
+fn f32x4__set(self: f32x4, idx: usize, val: f32) -> f32x4 {
+    let mut out = self
+    out[idx] = val
+    return out
+}
+
+fn f32x4__to_array(self: f32x4) -> [f32; 4] { return self.v }
+
+fn f32x4__store(self: f32x4, p: ptr<f32>) {
+    unsafe {
+        p[0] = self[0]; p[1] = self[1]; p[2] = self[2]; p[3] = self[3]
+    }
+}
+
+fn f32x4__store_slice(self: f32x4, s: slice<f32>) {
+    let mut dst: slice<f32> = s
+    let mut n: usize = dst.len
+    if n > 4 { n = 4 }
+    for i in 0..n { dst[i] = self[i] }
+}
+
+fn f32x4__sum(self: f32x4) -> f32 {
+    return self[0] + self[1] + self[2] + self[3]
+}
+
+fn f32x4__min(self: f32x4) -> f32 {
+    let mut m: f32 = self[0]
+    for i in 1..4 { if self[i] < m { m = self[i] } }
+    return m
+}
+
+fn f32x4__max(self: f32x4) -> f32 {
+    let mut m: f32 = self[0]
+    for i in 1..4 { if self[i] > m { m = self[i] } }
+    return m
+}
+
+fn f32x4__dot(self: f32x4, other: f32x4) -> f32 {
+    let prod: f32x4 = self * other
+    return f32x4__sum(prod)
+}
+
+fn f32x4__fma(self: f32x4, b: f32x4, c: f32x4) -> f32x4 {
+    return (self * b) + c
+}
+
+fn f32x4__abs(self: f32x4) -> f32x4 {
+    let mut out = self
+    for i in 0..4 { if out[i] < 0.0 { out[i] = -out[i] } }
+    return out
+}
+
+fn f32x4__sqrt(self: f32x4) -> f32x4 {
+    let mut g = f32x4::new(
+        __nx_sqrt_seed_f32(self[0]), __nx_sqrt_seed_f32(self[1]),
+        __nx_sqrt_seed_f32(self[2]), __nx_sqrt_seed_f32(self[3])
+    )
+    let half = f32x4::splat(0.5)
+    g = half * (g + self / g)
+    g = half * (g + self / g)
+    g = half * (g + self / g)
+    g = half * (g + self / g)
+    for i in 0..4 { if self[i] <= 0.0 { g[i] = 0.0 } }
+    return g
+}
+
+fn f32x4__min_vec(self: f32x4, other: f32x4) -> f32x4 {
+    let mut out = self
+    for i in 0..4 { if other[i] < out[i] { out[i] = other[i] } }
+    return out
+}
+
+fn f32x4__max_vec(self: f32x4, other: f32x4) -> f32x4 {
+    let mut out = self
+    for i in 0..4 { if other[i] > out[i] { out[i] = other[i] } }
+    return out
+}
+
+fn f32x4__shuffle(self: f32x4, i0: usize, i1: usize, i2: usize, i3: usize) -> f32x4 {
+    return f32x4 { v: [self[i0], self[i1], self[i2], self[i3]] }
+}
+
+// ---------------- f32x8 (256-bit 8 x f32) ----------------
+
+fn f32x8__zero() -> f32x8 {
+    return f32x8 { v: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
+}
+
+fn f32x8__splat(x: f32) -> f32x8 {
+    return f32x8 { v: [x, x, x, x, x, x, x, x] }
+}
+
+fn f32x8__new(v0: f32, v1: f32, v2: f32, v3: f32, v4: f32, v5: f32, v6: f32, v7: f32) -> f32x8 {
+    return f32x8 { v: [v0, v1, v2, v3, v4, v5, v6, v7] }
+}
+
+fn f32x8__from_array(a: [f32; 8]) -> f32x8 {
+    return f32x8 { v: a }
+}
+
+fn f32x8__from_slice(s: slice<f32>) -> f32x8 {
+    let mut out = f32x8__zero()
+    let mut n: usize = s.len
+    if n > 8 { n = 8 }
+    for i in 0..n { out[i] = s[i] }
+    return out
+}
+
+fn f32x8__load(p: ptr<f32>) -> f32x8 {
+    unsafe {
+        return f32x8 { v: [p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]] }
+    }
+}
+
+fn f32x8__lanes(self: f32x8) -> usize { return 8 }
+fn f32x8__get(self: f32x8, idx: usize) -> f32 { return self[idx] }
+
+fn f32x8__set(self: f32x8, idx: usize, val: f32) -> f32x8 {
+    let mut out = self
+    out[idx] = val
+    return out
+}
+
+fn f32x8__to_array(self: f32x8) -> [f32; 8] { return self.v }
+
+fn f32x8__store(self: f32x8, p: ptr<f32>) {
+    unsafe {
+        for i in 0..8 { p[i] = self[i] }
+    }
+}
+
+fn f32x8__store_slice(self: f32x8, s: slice<f32>) {
+    let mut dst: slice<f32> = s
+    let mut n: usize = dst.len
+    if n > 8 { n = 8 }
+    for i in 0..n { dst[i] = self[i] }
+}
+
+fn f32x8__sum(self: f32x8) -> f32 {
+    return self[0] + self[1] + self[2] + self[3] + self[4] + self[5] + self[6] + self[7]
+}
+
+fn f32x8__min(self: f32x8) -> f32 {
+    let mut m: f32 = self[0]
+    for i in 1..8 { if self[i] < m { m = self[i] } }
+    return m
+}
+
+fn f32x8__max(self: f32x8) -> f32 {
+    let mut m: f32 = self[0]
+    for i in 1..8 { if self[i] > m { m = self[i] } }
+    return m
+}
+
+fn f32x8__dot(self: f32x8, other: f32x8) -> f32 {
+    let prod: f32x8 = self * other
+    return f32x8__sum(prod)
+}
+
+fn f32x8__fma(self: f32x8, b: f32x8, c: f32x8) -> f32x8 {
+    return (self * b) + c
+}
+
+fn f32x8__abs(self: f32x8) -> f32x8 {
+    let mut out = self
+    for i in 0..8 { if out[i] < 0.0 { out[i] = -out[i] } }
+    return out
+}
+
+fn f32x8__sqrt(self: f32x8) -> f32x8 {
+    let mut g = f32x8::new(
+        __nx_sqrt_seed_f32(self[0]), __nx_sqrt_seed_f32(self[1]),
+        __nx_sqrt_seed_f32(self[2]), __nx_sqrt_seed_f32(self[3]),
+        __nx_sqrt_seed_f32(self[4]), __nx_sqrt_seed_f32(self[5]),
+        __nx_sqrt_seed_f32(self[6]), __nx_sqrt_seed_f32(self[7])
+    )
+    let half = f32x8::splat(0.5)
+    g = half * (g + self / g)
+    g = half * (g + self / g)
+    g = half * (g + self / g)
+    g = half * (g + self / g)
+    for i in 0..8 { if self[i] <= 0.0 { g[i] = 0.0 } }
+    return g
+}
+
+fn f32x8__min_vec(self: f32x8, other: f32x8) -> f32x8 {
+    let mut out = self
+    for i in 0..8 { if other[i] < out[i] { out[i] = other[i] } }
+    return out
+}
+
+fn f32x8__max_vec(self: f32x8, other: f32x8) -> f32x8 {
+    let mut out = self
+    for i in 0..8 { if other[i] > out[i] { out[i] = other[i] } }
+    return out
+}
+
+fn f32x8__shuffle(self: f32x8, i0: usize, i1: usize, i2: usize, i3: usize,
+                  i4: usize, i5: usize, i6: usize, i7: usize) -> f32x8 {
+    return f32x8 { v: [self[i0], self[i1], self[i2], self[i3],
+                       self[i4], self[i5], self[i6], self[i7]] }
+}
+
+// ---------------- i64x4 (256-bit 4 x i64) ----------------
+
+fn i64x4__zero() -> i64x4 {
+    return i64x4 { v: [0, 0, 0, 0] }
+}
+
+fn i64x4__splat(x: i64) -> i64x4 {
+    return i64x4 { v: [x, x, x, x] }
+}
+
+fn i64x4__new(v0: i64, v1: i64, v2: i64, v3: i64) -> i64x4 {
+    return i64x4 { v: [v0, v1, v2, v3] }
+}
+
+fn i64x4__from_array(a: [i64; 4]) -> i64x4 {
+    return i64x4 { v: a }
+}
+
+fn i64x4__from_slice(s: slice<i64>) -> i64x4 {
+    let mut out = i64x4__zero()
+    let mut n: usize = s.len
+    if n > 4 { n = 4 }
+    for i in 0..n { out[i] = s[i] }
+    return out
+}
+
+fn i64x4__load(p: ptr<i64>) -> i64x4 {
+    unsafe {
+        return i64x4 { v: [p[0], p[1], p[2], p[3]] }
+    }
+}
+
+fn i64x4__lanes(self: i64x4) -> usize { return 4 }
+fn i64x4__get(self: i64x4, idx: usize) -> i64 { return self[idx] }
+
+fn i64x4__set(self: i64x4, idx: usize, val: i64) -> i64x4 {
+    let mut out = self
+    out[idx] = val
+    return out
+}
+
+fn i64x4__to_array(self: i64x4) -> [i64; 4] { return self.v }
+
+fn i64x4__store(self: i64x4, p: ptr<i64>) {
+    unsafe {
+        p[0] = self[0]; p[1] = self[1]; p[2] = self[2]; p[3] = self[3]
+    }
+}
+
+fn i64x4__store_slice(self: i64x4, s: slice<i64>) {
+    let mut dst: slice<i64> = s
+    let mut n: usize = dst.len
+    if n > 4 { n = 4 }
+    for i in 0..n { dst[i] = self[i] }
+}
+
+fn i64x4__sum(self: i64x4) -> i64 {
+    return self[0] + self[1] + self[2] + self[3]
+}
+
+fn i64x4__min(self: i64x4) -> i64 {
+    let mut m: i64 = self[0]
+    for i in 1..4 { if self[i] < m { m = self[i] } }
+    return m
+}
+
+fn i64x4__max(self: i64x4) -> i64 {
+    let mut m: i64 = self[0]
+    for i in 1..4 { if self[i] > m { m = self[i] } }
+    return m
+}
+
+fn i64x4__dot(self: i64x4, other: i64x4) -> i64 {
+    let prod: i64x4 = self * other
+    return i64x4__sum(prod)
+}
+
+fn i64x4__fma(self: i64x4, b: i64x4, c: i64x4) -> i64x4 {
+    return (self * b) + c
+}
+
+fn i64x4__abs(self: i64x4) -> i64x4 {
+    let mut out = self
+    for i in 0..4 { if out[i] < 0 { out[i] = -out[i] } }
+    return out
+}
+
+fn i64x4__min_vec(self: i64x4, other: i64x4) -> i64x4 {
+    let mut out = self
+    for i in 0..4 { if other[i] < out[i] { out[i] = other[i] } }
+    return out
+}
+
+fn i64x4__max_vec(self: i64x4, other: i64x4) -> i64x4 {
+    let mut out = self
+    for i in 0..4 { if other[i] > out[i] { out[i] = other[i] } }
+    return out
+}
+
+fn i64x4__shuffle(self: i64x4, i0: usize, i1: usize, i2: usize, i3: usize) -> i64x4 {
+    return i64x4 { v: [self[i0], self[i1], self[i2], self[i3]] }
+}
+
+// ---------------- High-Level Slice Vector Kernels ----------------
+
+fn simd_dot_f32(a: slice<f32>, b: slice<f32>) -> f32 {
+    let mut n: usize = a.len
+    if b.len < n { n = b.len }
+    let mut acc8 = f32x8__zero()
+    let mut i: usize = 0
+    unsafe {
+        while i + 8 <= n {
+            let va = f32x8__load(&a[i])
+            let vb = f32x8__load(&b[i])
+            acc8 = va.fma(vb, acc8)
+            i += 8
+        }
+    }
+    let mut total: f32 = acc8.sum()
+    unsafe {
+        while i + 4 <= n {
+            let va4 = f32x4__load(&a[i])
+            let vb4 = f32x4__load(&b[i])
+            total += va4.dot(vb4)
+            i += 4
+        }
+    }
+    while i < n {
+        total += a[i] * b[i]
+        i += 1
+    }
+    return total
+}
+
+fn simd_saxpy_f32(alpha: f32, x: slice<f32>, y: slice<f32>, out: slice<f32>) {
+    let mut dst: slice<f32> = out
+    let mut n: usize = x.len
+    if y.len < n { n = y.len }
+    if dst.len < n { n = dst.len }
+    let va = f32x8__splat(alpha)
+    let mut i: usize = 0
+    unsafe {
+        while i + 8 <= n {
+            let vx = f32x8__load(&x[i])
+            let vy = f32x8__load(&y[i])
+            let vr = vx.fma(va, vy)
+            vr.store(&dst[i])
+            i += 8
+        }
+    }
+    let va4 = f32x4__splat(alpha)
+    unsafe {
+        while i + 4 <= n {
+            let vx4 = f32x4__load(&x[i])
+            let vy4 = f32x4__load(&y[i])
+            let vr4 = vx4.fma(va4, vy4)
+            vr4.store(&dst[i])
+            i += 4
+        }
+    }
+    while i < n {
+        dst[i] = alpha * x[i] + y[i]
+        i += 1
+    }
+}
+
+fn simd_sum_i64(a: slice<i64>) -> i64 {
+    let n: usize = a.len
+    let mut acc = i64x4__zero()
+    let mut i: usize = 0
+    unsafe {
+        while i + 4 <= n {
+            let v = i64x4__load(&a[i])
+            acc += v
+            i += 4
+        }
+    }
+    let mut total: i64 = acc.sum()
+    while i < n {
+        total += a[i]
+        i += 1
+    }
+    return total
+}

@@ -1,0 +1,76 @@
+// NEXUS 1.0.0 -- Phase 1 Verification: std/collections + std/web + std/nn (AVX2 Neural Net) + std/game
+import "std/collections" as col
+import "std/web" as web
+import "std/nn" as nn
+import "std/game" as game
+
+// 1. Verify std/collections + Core String/List/Map Primitives
+nums = [5, 1, 9, 2, 7, 4]
+fn is_big(x, i) { return x >= 4 }
+fn sq(x, i) { return x * x }
+fn add2(a, b, i) { return a + b }
+fn id_key(x) { return x }
+big = col.filter(nums, is_big)
+assert(col.sum(col.map(big, sq)) == 25 + 81 + 49 + 16, "collections map/filter/sum exact")
+sorted = col.sort_by(nums, id_key)
+assert(col.join(sorted, ",") == "1,2,4,5,7,9", "collections sort_by/join exact")
+qs = col.parse_query("page=2&tag=nexus+lang")
+assert(qs["page"] == "2" and qs["tag"] == "nexus lang", "parse_query exact")
+
+// 2. Verify std/web Router (Dynamic :id Params, JSON Parsing, CORS, 404)
+app = web.create_app()
+app.use_cors("*")
+fn get_item(req) { return web.json_res(200, { id: req.params["id"], q: req.query_map["mode"] ?? "" }) }
+fn create_item(req) { return web.json_res(201, { created: req.json["name"] }) }
+app.get("/api/items/:id", get_item)
+app.post("/api/items", create_item)
+
+r1 = app.handle({ method: "GET", path: "/api/items/42", query: "mode=fast", headers: {}, body: "" })
+assert(r1.status == 200 and r1.headers["Access-Control-Allow-Origin"] == "*", "std/web GET :id + CORS OK")
+assert(json_parse(r1.body).id == "42" and json_parse(r1.body).q == "fast", "std/web params & query_map exact")
+
+r2 = app.handle({ method: "POST", path: "/api/items", query: "", headers: {}, body: "{\"name\":\"engine\"}" })
+assert(r2.status == 201 and json_parse(r2.body).created == "engine", "std/web POST JSON body exact")
+
+r3 = app.handle({ method: "GET", path: "/missing", query: "", headers: {}, body: "" })
+assert(r3.status == 404, "std/web 404 handling exact")
+
+// 3. Verify std/nn: Train a Real 2-Layer Neural Network from Scratch on XOR (AVX2 tensor_matmul + Backprop + Save/Load)
+math_seed(42)
+X = tensor_from([0.0, 0.0,  0.0, 1.0,  1.0, 0.0,  1.0, 1.0])
+Y = tensor_from([0.0,       1.0,       1.0,       0.0])
+model = nn.Sequential([nn.Dense(2, 8, "tanh"), nn.Dense(8, 1, "sigmoid")])
+
+t0 = time_ms()
+loss0 = model.train_step(X, Y, 4, 0.6)
+ep = 0
+last_loss = loss0
+while ep < 600 {
+    last_loss = model.train_step(X, Y, 4, 0.6)
+    ep += 1
+}
+t1 = time_ms()
+preds = model.forward(X, 4)
+assert(last_loss < 0.02 and preds[0] < 0.15 and preds[1] > 0.85 and preds[2] > 0.85 and preds[3] < 0.15, "XOR neural net converged to 100% accuracy (loss=${last_loss})")
+
+mpath = "build/v27_xor_model.json"
+assert(model.save(mpath), "nn model saved")
+reloaded = nn.load_model(mpath)
+rpreds = reloaded.forward(X, 4)
+assert(rpreds[1] > 0.85 and rpreds[3] < 0.15, "nn reloaded model predictions exact")
+
+// 4. Verify std/game: Entity Physics, Collisions & 5x7 Pixel Scoreboard HUD
+g = game.Game(200, 120, "NEXUS Game Test", true)
+g.clear(0x09090B)
+p = game.Entity(10, 10, 20, 20, 0xFF5500)
+p.vx = 10
+p.step(1.0)
+e = game.Entity(25, 15, 20, 20, 0xFFFFFF)
+assert(p.hits(e), "std/game AABB collision detected")
+p.draw(g.win)
+g.draw_number(80, 20, 42, 4, 0xFFFFFF)
+assert(g.pixel(25, 15) == 0xFF5500, "std/game entity rendered")
+assert(g.save_bmp("build/v27_game_hud.bmp"), "std/game HUD BMP saved")
+g.close()
+
+print("[PASS] v27 Stdlib Frameworks Suite: std/collections + std/web + std/nn (XOR 4/4, loss=${last_loss}, ${t1 - t0} ms) + std/game OK!")

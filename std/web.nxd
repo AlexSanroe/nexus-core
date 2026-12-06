@@ -1,0 +1,132 @@
+// NEXUS 1.0 Standard Library: std/web -- Express/FastAPI-Style Router, Dynamic :params, JSON & CORS
+
+_ACTIVE = [nil]
+
+fn _dispatch(req) {
+    app = _ACTIVE[0]
+    if app == nil { return { status: 500, type: "application/json", body: "{\"error\":\"no_app\"}" } }
+    return app.handle(req)
+}
+
+fn json_res(status, data) {
+    return { status: status, type: "application/json; charset=utf-8", body: json_stringify(data), headers: {} }
+}
+
+fn html_res(status, html) {
+    return { status: status, type: "text/html; charset=utf-8", body: html, headers: {} }
+}
+
+fn text_res(status, txt) {
+    return { status: status, type: "text/plain; charset=utf-8", body: txt, headers: {} }
+}
+
+fn _parse_qs(q) {
+    out = {}
+    if q == nil or len(q) == 0 { return out }
+    parts = str_split(q, "&")
+    i = 0
+    while i < len(parts) {
+        seg = parts[i]
+        eq = str_index_of(seg, "=")
+        if eq > 0 {
+            out[str_sub(seg, 0, eq)] = str_replace(str_sub(seg, eq + 1, len(seg)), "+", " ")
+        }
+        i += 1
+    }
+    return out
+}
+
+fn _match_route(pattern, path) {
+    if pattern == path { return {} }
+    p_segs = str_split(pattern, "/")
+    u_segs = str_split(path, "/")
+    if len(p_segs) != len(u_segs) { return nil }
+    params = {}
+    i = 0
+    while i < len(p_segs) {
+        ps = p_segs[i]
+        us = u_segs[i]
+        if len(ps) > 1 and str_starts_with(ps, ":") {
+            params[str_sub(ps, 1, len(ps))] = us
+        } else if ps != us {
+            return nil
+        }
+        i += 1
+    }
+    return params
+}
+
+class App {
+    fn init() {
+        this.routes = []
+        this.cors_origin = ""
+    }
+
+    fn use_cors(origin) {
+        this.cors_origin = origin
+        return this
+    }
+
+    fn route(method, pattern, handler) {
+        list_push(this.routes, { method: str_upper(method), pattern: pattern, handler: handler })
+        return this
+    }
+
+    fn get(pattern, handler)  { return this.route("GET", pattern, handler) }
+    fn post(pattern, handler) { return this.route("POST", pattern, handler) }
+    fn put(pattern, handler)  { return this.route("PUT", pattern, handler) }
+    fn del(pattern, handler)  { return this.route("DELETE", pattern, handler) }
+
+    fn _apply_cors(resp) {
+        if len(this.cors_origin) > 0 {
+            if !map_has(resp, "headers") or resp["headers"] == nil { resp["headers"] = {} }
+            resp["headers"]["Access-Control-Allow-Origin"] = this.cors_origin
+            resp["headers"]["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
+            resp["headers"]["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+        }
+        return resp
+    }
+
+    fn handle(req) {
+        if req.method == "OPTIONS" {
+            return this._apply_cors({ status: 204, type: "text/plain", body: "", headers: {} })
+        }
+        req["query_map"] = _parse_qs(req.query)
+        req["json"] = nil
+        if len(req.body) > 0 {
+            b = str_trim(req.body)
+            if str_starts_with(b, "{") or str_starts_with(b, "[") {
+                try { req["json"] = json_parse(b) } catch e { req["json"] = nil }
+            }
+        }
+
+        i = 0
+        while i < len(this.routes) {
+            rt = this.routes[i]
+            if rt.method == req.method or rt.method == "*" {
+                params = _match_route(rt.pattern, req.path)
+                if params != nil {
+                    req["params"] = params
+                    try {
+                        out = rt.handler(req)
+                        if type(out) == "map" and map_has(out, "status") {
+                            return this._apply_cors(out)
+                        }
+                        return this._apply_cors(json_res(200, out))
+                    } catch e {
+                        return this._apply_cors(json_res(500, { error: "internal_error", detail: str(e) }))
+                    }
+                }
+            }
+            i += 1
+        }
+        return this._apply_cors(json_res(404, { error: "not_found", path: req.path }))
+    }
+
+    fn listen(port, max_reqs) {
+        _ACTIVE[0] = this
+        return http_serve_async(port, max_reqs, _dispatch)
+    }
+}
+
+fn create_app() { return App() }

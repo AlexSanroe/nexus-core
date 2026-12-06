@@ -1,0 +1,87 @@
+// NEXUS v7.4.0 -- Subsystem 9: Higher-Order Functional Pipelines (map, filter, reduce, any, all, sort_by)
+import "std/vec"
+
+fn map_i64(src: slice<i64>, f: fn(i64) -> i64) -> Vec<i64> {
+    let mut out = Vec<i64>::new(if src.len > 0 { src.len } else { 4 })
+    let mut i: usize = 0
+    while i < src.len {
+        out.push(f(src[i]))
+        i += 1
+    }
+    return out
+}
+
+fn filter_i64(src: slice<i64>, pred: fn(i64) -> bool) -> Vec<i64> {
+    let mut out = Vec<i64>::new(if src.len > 0 { src.len } else { 4 })
+    let mut i: usize = 0
+    while i < src.len {
+        if pred(src[i]) { out.push(src[i]) }
+        i += 1
+    }
+    return out
+}
+
+fn reduce_i64(src: slice<i64>, init: i64, f: fn(i64, i64) -> i64) -> i64 {
+    let mut acc: i64 = init
+    let mut i: usize = 0
+    while i < src.len {
+        acc = f(acc, src[i])
+        i += 1
+    }
+    return acc
+}
+
+fn any_i64(src: slice<i64>, pred: fn(i64) -> bool) -> bool {
+    let mut i: usize = 0
+    while i < src.len {
+        if pred(src[i]) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn all_i64(src: slice<i64>, pred: fn(i64) -> bool) -> bool {
+    let mut i: usize = 0
+    while i < src.len {
+        if !pred(src[i]) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn sort_by_i64(v: ptr<Vec<i64>>, before: fn(i64, i64) -> bool) {
+    unsafe {
+        let n: usize = v.count()
+        let mut i: usize = 1
+        while i < n {
+            let key: i64 = v.get(i)
+            let mut j: usize = i
+            while j > 0 && before(key, v.get(j - 1)) {
+                v.set(j, v.get(j - 1))
+                j -= 1
+            }
+            v.set(j, key)
+            i += 1
+        }
+    }
+}
+
+fn map_f64(src: slice<f64>, f: fn(f64) -> f64) -> Vec<f64> {
+    let mut out = Vec<f64>::new(if src.len > 0 { src.len } else { 4 })
+    let mut i: usize = 0
+    while i < src.len {
+        out.push(f(src[i]))
+        i += 1
+    }
+    return out
+}
+
+fn reduce_f64(src: slice<f64>, init: f64, f: fn(f64, f64) -> f64) -> f64 {
+    let mut acc: f64 = init
+    let mut i: usize = 0
+    while i < src.len {
+        acc = f(acc, src[i])
+        i += 1
+    }
+    return acc
+}

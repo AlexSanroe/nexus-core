@@ -1,0 +1,389 @@
+// NEXUS Standard Library: std/nn -- Neural Network Framework (AVX2+FMA, SGD & Adam, Softmax, Cross-Entropy, Mini-Batch)
+
+// Transpose a flat row-major (rows x cols) tensor into (cols x rows)
+fn transpose(t, rows, cols) {
+    out = tensor_new(rows * cols, 0.0)
+    r = 0
+    while r < rows {
+        c = 0
+        while c < cols {
+            out[c * rows + r] = t[r * cols + c]
+            c += 1
+        }
+        r += 1
+    }
+    return out
+}
+
+// Numerically stable row-wise softmax over (batch x classes) logits
+fn softmax_rows(logits, batch, classes) {
+    out = tensor_new(batch * classes, 0.0)
+    r = 0
+    while r < batch {
+        base = r * classes
+        mx = logits[base]
+        c = 1
+        while c < classes {
+            if logits[base + c] > mx { mx = logits[base + c] }
+            c += 1
+        }
+        s = 0.0
+        c = 0
+        while c < classes {
+            e = math_exp(logits[base + c] - mx)
+            out[base + c] = e
+            s += e
+            c += 1
+        }
+        inv_s = s > 0.0 ? (1.0 / s) : 0.0
+        c = 0
+        while c < classes {
+            out[base + c] = out[base + c] * inv_s
+            c += 1
+        }
+        r += 1
+    }
+    return out
+}
+
+// Compute classification accuracy percentage (0.0 to 100.0)
+fn accuracy(preds, labels) {
+    n = len(labels)
+    if n == 0 { return 0.0 }
+    ok = 0
+    i = 0
+    while i < n {
+        if preds[i] == labels[i] { ok += 1 }
+        i += 1
+    }
+    return (ok * 100.0) / n
+}
+
+fn _act_fwd(v, kind) {
+    if kind == "relu"    { return v > 0.0 ? v : 0.0 }
+    if kind == "tanh"    { return math_tanh(v) }
+    if kind == "sigmoid" {
+        if v < -30.0 { return 0.0 }
+        if v >  30.0 { return 1.0 }
+        return 1.0 / (1.0 + math_exp(-v))
+    }
+    return v
+}
+
+fn _act_bwd(z, a, kind) {
+    if kind == "relu"    { return z > 0.0 ? 1.0 : 0.0 }
+    if kind == "tanh"    { return 1.0 - a * a }
+    if kind == "sigmoid" { return a * (1.0 - a) }
+    return 1.0
+}
+
+// Fully-connected layer backed by 256-bit AVX2+FMA tensor_matmul with SGD and Adam state
+class Dense {
+    fn init(in_dim, out_dim, act) {
+        this.in_dim = in_dim
+        this.out_dim = out_dim
+        this.act = act ?? "linear"
+        wn = in_dim * out_dim
+        this.W = tensor_new(wn, 0.0)
+        this.b = tensor_new(out_dim, 0.0)
+        this.mW = tensor_new(wn, 0.0)
+        this.vW = tensor_new(wn, 0.0)
+        this.mb = tensor_new(out_dim, 0.0)
+        this.vb = tensor_new(out_dim, 0.0)
+        scale = math_sqrt(2.0 / (in_dim + out_dim))
+        i = 0
+        while i < wn {
+            this.W[i] = (math_rand() * 2.0 - 1.0) * scale
+            i += 1
+        }
+        this.last_x = nil
+        this.last_z = nil
+        this.last_a = nil
+        this.last_batch = 0
+    }
+
+    // Forward pass: computes act(x * W + b)
+    fn forward(x, batch) {
+        this.last_x = x
+        this.last_batch = batch
+        z = tensor_matmul(x, this.W, batch, this.in_dim, this.out_dim)
+        a = tensor_new(batch * this.out_dim, 0.0)
+        r = 0
+        while r < batch {
+            c = 0
+            while c < this.out_dim {
+                idx = r * this.out_dim + c
+                zv = z[idx] + this.b[c]
+                z[idx] = zv
+                a[idx] = _act_fwd(zv, this.act)
+                c += 1
+            }
+            r += 1
+        }
+        this.last_z = z
+        this.last_a = a
+        return a
+    }
+
+    // Backward pass with SGD update
+    fn backward(d_out, lr) {
+        batch = this.last_batch
+        n = batch * this.out_dim
+        dZ = tensor_new(n, 0.0)
+        i = 0
+        while i < n {
+            dZ[i] = d_out[i] * _act_bwd(this.last_z[i], this.last_a[i], this.act)
+            i += 1
+        }
+
+        xT = transpose(this.last_x, batch, this.in_dim)
+        dW = tensor_matmul(xT, dZ, this.in_dim, batch, this.out_dim)
+        wT = transpose(this.W, this.in_dim, this.out_dim)
+        dX = tensor_matmul(dZ, wT, batch, this.out_dim, this.in_dim)
+
+        inv_b = lr / batch
+        wi = 0
+        wn = this.in_dim * this.out_dim
+        while wi < wn {
+            this.W[wi] = this.W[wi] - inv_b * dW[wi]
+            wi += 1
+        }
+        c = 0
+        while c < this.out_dim {
+            gb = 0.0
+            r = 0
+            while r < batch { gb += dZ[r * this.out_dim + c]; r += 1 }
+            this.b[c] = this.b[c] - inv_b * gb
+            c += 1
+        }
+        return dX
+    }
+
+    // Backward pass with Adam adaptive moment estimation
+    fn backward_adam(d_out, lr, step, beta1, beta2, eps) {
+        batch = this.last_batch
+        n = batch * this.out_dim
+        dZ = tensor_new(n, 0.0)
+        i = 0
+        while i < n {
+            dZ[i] = d_out[i] * _act_bwd(this.last_z[i], this.last_a[i], this.act)
+            i += 1
+        }
+
+        xT = transpose(this.last_x, batch, this.in_dim)
+        dW = tensor_matmul(xT, dZ, this.in_dim, batch, this.out_dim)
+        wT = transpose(this.W, this.in_dim, this.out_dim)
+        dX = tensor_matmul(dZ, wT, batch, this.out_dim, this.in_dim)
+
+        b1 = beta1 ?? 0.9
+        b2 = beta2 ?? 0.999
+        ep = eps ?? 0.00000001
+        bc1 = 1.0 - math_pow(b1, step)
+        bc2 = 1.0 - math_pow(b2, step)
+        inv_b = 1.0 / batch
+
+        wi = 0
+        wn = this.in_dim * this.out_dim
+        while wi < wn {
+            g = dW[wi] * inv_b
+            mw = b1 * this.mW[wi] + (1.0 - b1) * g
+            vw = b2 * this.vW[wi] + (1.0 - b2) * g * g
+            this.mW[wi] = mw
+            this.vW[wi] = vw
+            m_hat = mw / bc1
+            v_hat = vw / bc2
+            this.W[wi] = this.W[wi] - lr * m_hat / (math_sqrt(v_hat) + ep)
+            wi += 1
+        }
+        c = 0
+        while c < this.out_dim {
+            gb = 0.0
+            r = 0
+            while r < batch { gb += dZ[r * this.out_dim + c]; r += 1 }
+            gb = gb * inv_b
+            mb = b1 * this.mb[c] + (1.0 - b1) * gb
+            vb = b2 * this.vb[c] + (1.0 - b2) * gb * gb
+            this.mb[c] = mb
+            this.vb[c] = vb
+            m_hat = mb / bc1
+            v_hat = vb / bc2
+            this.b[c] = this.b[c] - lr * m_hat / (math_sqrt(v_hat) + ep)
+            c += 1
+        }
+        return dX
+    }
+
+    fn to_map() {
+        wl = []; i = 0; while i < len(this.W) { list_push(wl, this.W[i]); i += 1 }
+        bl = []; j = 0; while j < len(this.b) { list_push(bl, this.b[j]); j += 1 }
+        return { in_dim: this.in_dim, out_dim: this.out_dim, act: this.act, W: wl, b: bl }
+    }
+}
+
+// Sequential multi-layer neural network supporting SGD, Adam, MSE, Cross-Entropy, and mini-batch training
+class Sequential {
+    fn init(layers) {
+        this.layers = layers
+        this.adam_step = 0
+    }
+
+    fn forward(x, batch) {
+        h = x
+        i = 0
+        while i < len(this.layers) {
+            h = this.layers[i].forward(h, batch)
+            i += 1
+        }
+        return h
+    }
+
+    // One SGD training step using MSE loss
+    fn train_step(x, y, batch, lr) {
+        pred = this.forward(x, batch)
+        n = len(pred)
+        grad = tensor_new(n, 0.0)
+        loss = 0.0
+        i = 0
+        while i < n {
+            diff = pred[i] - y[i]
+            loss += diff * diff
+            grad[i] = 2.0 * diff
+            i += 1
+        }
+        li = len(this.layers) - 1
+        while li >= 0 {
+            grad = this.layers[li].backward(grad, lr)
+            li -= 1
+        }
+        return loss / n
+    }
+
+    // One Adam training step supporting 'mse' or 'cross_entropy' (with row-wise softmax)
+    fn train_step_adam(x, y, batch, lr, loss_kind) {
+        lk = loss_kind ?? "mse"
+        pred = this.forward(x, batch)
+        n = len(pred)
+        grad = tensor_new(n, 0.0)
+        loss = 0.0
+
+        if lk == "cross_entropy" {
+            out_dim = this.layers[len(this.layers) - 1].out_dim
+            probs = softmax_rows(pred, batch, out_dim)
+            i = 0
+            while i < n {
+                if y[i] > 0.0 {
+                    p = probs[i] > 0.0000000001 ? probs[i] : 0.0000000001
+                    loss -= y[i] * math_log(p)
+                }
+                grad[i] = probs[i] - y[i]
+                i += 1
+            }
+            loss = loss / batch
+        } else {
+            i = 0
+            while i < n {
+                diff = pred[i] - y[i]
+                loss += diff * diff
+                grad[i] = 2.0 * diff
+                i += 1
+            }
+            loss = loss / n
+        }
+
+        this.adam_step += 1
+        li = len(this.layers) - 1
+        while li >= 0 {
+            grad = this.layers[li].backward_adam(grad, lr, this.adam_step, 0.9, 0.999, 0.00000001)
+            li -= 1
+        }
+        return loss
+    }
+
+    // Mini-batch training loop across epochs using 'adam' or 'sgd'
+    fn fit_minibatch(x, y, total_n, in_dim, out_dim, batch_size, epochs, lr, optimizer, loss_kind) {
+        opt = optimizer ?? "adam"
+        lk = loss_kind ?? "cross_entropy"
+        bs = batch_size > 0 ? batch_size : total_n
+        history = []
+        ep = 0
+        last_loss = 0.0
+        while ep < epochs {
+            ep_loss = 0.0
+            batches = 0
+            start = 0
+            while start < total_n {
+                cur = (start + bs <= total_n) ? bs : (total_n - start)
+                bx = tensor_new(cur * in_dim, 0.0)
+                by = tensor_new(cur * out_dim, 0.0)
+                r = 0
+                while r < cur {
+                    c = 0
+                    while c < in_dim {
+                        bx[r * in_dim + c] = x[(start + r) * in_dim + c]
+                        c += 1
+                    }
+                    k = 0
+                    while k < out_dim {
+                        by[r * out_dim + k] = y[(start + r) * out_dim + k]
+                        k += 1
+                    }
+                    r += 1
+                }
+                bl = (opt == "adam") ? this.train_step_adam(bx, by, cur, lr, lk) : this.train_step(bx, by, cur, lr)
+                ep_loss += bl
+                batches += 1
+                start += cur
+            }
+            last_loss = batches > 0 ? (ep_loss / batches) : 0.0
+            list_push(history, last_loss)
+            ep += 1
+        }
+        return { final_loss: last_loss, history: history }
+    }
+
+    // Predict argmax class index for each sample row
+    fn predict_classes(x, batch) {
+        out = this.forward(x, batch)
+        classes = this.layers[len(this.layers) - 1].out_dim
+        preds = []
+        r = 0
+        while r < batch {
+            base = r * classes
+            best = 0
+            c = 1
+            while c < classes {
+                if out[base + c] > out[base + best] { best = c }
+                c += 1
+            }
+            list_push(preds, best)
+            r += 1
+        }
+        return preds
+    }
+
+    fn save(path) {
+        out = []
+        i = 0
+        while i < len(this.layers) {
+            list_push(out, this.layers[i].to_map())
+            i += 1
+        }
+        return write_file(path, json_stringify({ format: "nexus-nn-1.1", layers: out }))
+    }
+}
+
+// Load a saved Sequential model JSON file from disk
+fn load_model(path) {
+    raw = json_parse(read_file(path))
+    layers = []
+    i = 0
+    while i < len(raw.layers) {
+        spec = raw.layers[i]
+        d = Dense(spec.in_dim, spec.out_dim, spec.act)
+        wi = 0; while wi < len(spec.W) { d.W[wi] = spec.W[wi]; wi += 1 }
+        bi = 0; while bi < len(spec.b) { d.b[bi] = spec.b[bi]; bi += 1 }
+        list_push(layers, d)
+        i += 1
+    }
+    return Sequential(layers)
+}

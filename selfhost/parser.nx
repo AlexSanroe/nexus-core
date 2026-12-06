@@ -1,0 +1,1564 @@
+// NEXUS Self-Hosted Compiler -- Full Recursive-Descent & Precedence-Climbing Parser
+import "ast.nx"
+
+struct Parser {
+    pool: ptr<MemPool>
+    reg: ptr<SrcRegistry>
+    ast: ptr<AstArena>
+    file_id: i32
+    toks: Vec<Token>
+    pos: usize
+    allow_struct_lit: bool
+    pending_gt: bool
+    lam_seq: i32
+}
+
+fn pr_peek_at(p: ptr<Parser>, off: usize) -> Token {
+    unsafe {
+        let idx: usize = p.pos + off
+        let n: usize = p.toks.count()
+        if n == 0 {
+            return Token { kind: TK_EOF, text: Str::from_cstr("EOF"), ival: 0, fval: 0.0, span: span_zero() }
+        }
+        if idx >= n { return p.toks.get(n - 1) }
+        return p.toks.get(idx)
+    }
+}
+fn pr_peek(p: ptr<Parser>) -> Token { return pr_peek_at(p, 0) }
+fn pr_adv(p: ptr<Parser>) -> Token {
+    unsafe {
+        let t = pr_peek(p)
+        let n: usize = p.toks.count()
+        if p.pos + 1 < n { p.pos += 1 }
+        return t
+    }
+}
+fn pr_skip_nl(p: ptr<Parser>) {
+    while pr_peek(p).kind == TK_NL { pr_adv(p) }
+}
+fn pr_match(p: ptr<Parser>, k: i32) -> bool {
+    if pr_peek(p).kind == k { pr_adv(p); return true }
+    return false
+}
+fn pr_expect(p: ptr<Parser>, k: i32, what: ptr<u8>) -> Token {
+    let t = pr_peek(p)
+    if t.kind == k { return pr_adv(p) }
+    unsafe {
+        let msg = pool_cat3(p.pool, pool_cat3(p.pool, Str::from_cstr("expected "), Str::from_cstr(what), Str::from_cstr(", got '")), t.text, Str::from_cstr("'"))
+        diag_err(p.reg, p.pool, t.span, msg)
+    }
+    return t
+}
+fn pr_at_gt(p: ptr<Parser>) -> bool {
+    unsafe {
+        if p.pending_gt { return true }
+        let k = pr_peek(p).kind
+        return k == TK_GT || k == TK_SHR
+    }
+}
+fn pr_expect_gt(p: ptr<Parser>) {
+    unsafe {
+        if p.pending_gt { p.pending_gt = false; return }
+        let t = pr_peek(p)
+        if t.kind == TK_GT { pr_adv(p); return }
+        if t.kind == TK_SHR { pr_adv(p); p.pending_gt = true; return }
+        let msg = pool_cat3(p.pool, Str::from_cstr("expected '>', got '"), t.text, Str::from_cstr("'"))
+        diag_err(p.reg, p.pool, t.span, msg)
+    }
+}
+
+fn pr_new_type(p: ptr<Parser>, k: i32, sp: Span) -> i32 {
+    unsafe {
+        let id: i32 = p.ast.types.count() as i32
+        p.ast.types.push(TypeAst {
+            kind: k, span: sp, name: Str::from_cstr(""), inner: -1, len_ex: -1, array_len: 0,
+            is_mut: false, p_start: 0, p_count: 0, a_start: 0, a_count: 0
+        })
+        return id
+    }
+}
+
+fn pr_new_expr(p: ptr<Parser>, k: i32, sp: Span) -> i32 {
+    unsafe {
+        let id: i32 = p.ast.exprs.count() as i32
+        p.ast.exprs.push(ExprAst {
+            kind: k, span: sp, ival: 0, fval: 0.0, bval: false, sval: Str::from_cstr(""),
+            op: 0, lhs: -1, rhs: -1, end_ex: -1, comptime_body: -1, cast_tn: -1,
+            arg_start: 0, arg_count: 0, init_start: 0, init_count: 0,
+            ta_start: 0, ta_count: 0, arm_start: 0, arm_count: 0,
+            member: Str::from_cstr(""), lambda_fn: -1, cap_start: 0, cap_count: 0,
+            clos_env_ty: -1, lam_callee: Str::from_cstr(""), move_guard: Str::from_cstr(""),
+            try_ret_ty: -1, borrow_is_ref: false, borrow_is_mut: false, borrow_depth: 0,
+            borrow_root: Str::from_cstr(""), sema_ty: -1
+        })
+        return id
+    }
+}
+
+fn pr_new_stmt(p: ptr<Parser>, k: i32, sp: Span) -> i32 {
+    unsafe {
+        let id: i32 = p.ast.stmts.count() as i32
+        p.ast.stmts.push(StmtAst {
+            kind: k, span: sp, name: Str::from_cstr(""), is_mut: false, type_ann: -1, op: 0,
+            target: -1, expr: -1, then_b: -1, else_b: -1, body: -1,
+            st_start: 0, st_count: 0, arm_start: 0, arm_count: 0,
+            reinit_guard: Str::from_cstr(""), drop_old_fn: Str::from_cstr(""), sema_ty: -1
+        })
+        return id
+    }
+}
+
+fn pr_commit_type_ids(p: ptr<Parser>, tmp: ptr<Vec<i32> >) -> i32 {
+    unsafe {
+        let st: i32 = p.ast.type_ids.count() as i32
+        let n: usize = tmp.count()
+        let mut i: usize = 0
+        while i < n { p.ast.type_ids.push(tmp.get(i)); i += 1 }
+        return st
+    }
+}
+fn pr_commit_expr_ids(p: ptr<Parser>, tmp: ptr<Vec<i32> >) -> i32 {
+    unsafe {
+        let st: i32 = p.ast.expr_ids.count() as i32
+        let n: usize = tmp.count()
+        let mut i: usize = 0
+        while i < n { p.ast.expr_ids.push(tmp.get(i)); i += 1 }
+        return st
+    }
+}
+fn pr_commit_stmt_ids(p: ptr<Parser>, tmp: ptr<Vec<i32> >) -> i32 {
+    unsafe {
+        let st: i32 = p.ast.stmt_ids.count() as i32
+        let n: usize = tmp.count()
+        let mut i: usize = 0
+        while i < n { p.ast.stmt_ids.push(tmp.get(i)); i += 1 }
+        return st
+    }
+}
+
+// Forward-like parsing entrypoints ordered carefully: parse_type <-> parse_expr <-> parse_stmt
+fn pr_parse_type(p: ptr<Parser>) -> i32 {
+    let t = pr_peek(p)
+    // &T / &mut T reference types
+    if pr_match(p, TK_AMP) {
+        let is_m = pr_match(p, TK_MUT)
+        let inner = pr_parse_type(p)
+        let tid = pr_new_type(p, TN_REF, t.span)
+        unsafe {
+            p.ast.types.data[tid].inner = inner
+            p.ast.types.data[tid].is_mut = is_m
+        }
+        return tid
+    }
+    if pr_match(p, TK_LBR) {
+        let elem = pr_parse_type(p)
+        pr_expect(p, TK_SEMI, "';'")
+        let tid = pr_new_type(p, TN_ARRAY, t.span)
+        unsafe { p.ast.types.data[tid].inner = elem }
+        let nxt = pr_peek(p)
+        let nxt2 = pr_peek_at(p, 1)
+        if nxt.kind == TK_INT && nxt2.kind == TK_RBR {
+            let ntok = pr_adv(p)
+            pr_expect(p, TK_RBR, "']'")
+            unsafe { p.ast.types.data[tid].array_len = ntok.ival }
+        } else {
+            let mut prev: bool = true
+            unsafe { prev = p.allow_struct_lit; p.allow_struct_lit = false }
+            let lex = pr_parse_expr(p)
+            unsafe { p.allow_struct_lit = prev }
+            pr_expect(p, TK_RBR, "']'")
+            unsafe { p.ast.types.data[tid].len_ex = lex }
+        }
+        return tid
+    }
+    if pr_match(p, TK_FN) {
+        pr_expect(p, TK_LP, "'('")
+        pr_skip_nl(p)
+        let mut pt = Vec<i32>::new(4)
+        while pr_peek(p).kind != TK_RP && pr_peek(p).kind != TK_EOF {
+            pt.push(pr_parse_type(p))
+            pr_match(p, TK_COMMA)
+            pr_skip_nl(p)
+        }
+        pr_expect(p, TK_RP, "')'")
+        let mut ret: i32 = -1
+        if pr_match(p, TK_ARROW) { ret = pr_parse_type(p) }
+        let ps = pr_commit_type_ids(p, &pt)
+        let pc = pt.count() as i32
+        pt.free()
+        let tid = pr_new_type(p, TN_FN, t.span)
+        unsafe {
+            p.ast.types.data[tid].p_start = ps
+            p.ast.types.data[tid].p_count = pc
+            p.ast.types.data[tid].inner = ret
+        }
+        return tid
+    }
+
+    if pr_match(p, TK_DYN) {
+        let trn = pr_expect(p, TK_IDENT, "trait name")
+        let tid = pr_new_type(p, TN_DYN, t.span)
+        unsafe { p.ast.types.data[tid].name = trn.text }
+        return tid
+    }
+
+    let id = pr_expect(p, TK_IDENT, "type name")
+    if id.text.eq(Str::from_cstr("ptr")) && pr_match(p, TK_LT) {
+        let inner = pr_parse_type(p)
+        pr_expect_gt(p)
+        let tid = pr_new_type(p, TN_PTR, id.span)
+        unsafe { p.ast.types.data[tid].inner = inner }
+        return tid
+    }
+    if id.text.eq(Str::from_cstr("slice")) && pr_match(p, TK_LT) {
+        let inner = pr_parse_type(p)
+        pr_expect_gt(p)
+        let tid = pr_new_type(p, TN_SLICE, id.span)
+        unsafe { p.ast.types.data[tid].inner = inner }
+        return tid
+    }
+    if id.text.eq(Str::from_cstr("Future")) && pr_match(p, TK_LT) {
+        let inner = pr_parse_type(p)
+        pr_expect_gt(p)
+        let tid = pr_new_type(p, TN_FUTURE, id.span)
+        unsafe { p.ast.types.data[tid].inner = inner }
+        return tid
+    }
+    if id.text.eq(Str::from_cstr("Fn")) && pr_match(p, TK_LP) {
+        pr_skip_nl(p)
+        let mut pt = Vec<i32>::new(4)
+        while pr_peek(p).kind != TK_RP && pr_peek(p).kind != TK_EOF {
+            pt.push(pr_parse_type(p))
+            pr_match(p, TK_COMMA)
+            pr_skip_nl(p)
+        }
+        pr_expect(p, TK_RP, "')'")
+        let mut ret: i32 = -1
+        if pr_match(p, TK_ARROW) { ret = pr_parse_type(p) }
+        let ps = pr_commit_type_ids(p, &pt)
+        let pc = pt.count() as i32
+        pt.free()
+        let tid = pr_new_type(p, TN_CLOSURE, id.span)
+        unsafe {
+            p.ast.types.data[tid].p_start = ps
+            p.ast.types.data[tid].p_count = pc
+            p.ast.types.data[tid].inner = ret
+        }
+        return tid
+    }
+
+    let tid = pr_new_type(p, TN_NAMED, id.span)
+    unsafe { p.ast.types.data[tid].name = id.text }
+    if pr_match(p, TK_LT) {
+        pr_skip_nl(p)
+        let mut ta = Vec<i32>::new(4)
+        while !pr_at_gt(p) && pr_peek(p).kind != TK_EOF {
+            ta.push(pr_parse_type(p))
+            pr_match(p, TK_COMMA)
+            pr_skip_nl(p)
+        }
+        pr_expect_gt(p)
+        let as_ = pr_commit_type_ids(p, &ta)
+        let ac = ta.count() as i32
+        ta.free()
+        unsafe {
+            p.ast.types.data[tid].a_start = as_
+            p.ast.types.data[tid].a_count = ac
+        }
+    }
+    return tid
+}
+
+fn pr_looks_generic_expr(p: ptr<Parser>) -> bool {
+    if pr_peek(p).kind != TK_LT { return false }
+    unsafe {
+        let mut i: usize = p.pos
+        let cnt: usize = p.toks.count()
+        let mut depth: i32 = 0
+        let mut bdepth: i32 = 0
+        let mut pdepth: i32 = 0
+        while i < cnt {
+            let k = p.toks.get(i).kind
+            if k == TK_LT && pdepth == 0 { depth += 1 }
+            else if k == TK_GT && pdepth == 0 {
+                depth -= 1
+                if depth == 0 { i += 1; break }
+            } else if k == TK_SHR && pdepth == 0 {
+                depth -= 2
+                if depth <= 0 { i += 1; break }
+            } else if k == TK_LBR { bdepth += 1 }
+            else if k == TK_RBR {
+                if bdepth == 0 { return false }
+                bdepth -= 1
+            } else if k == TK_LP { pdepth += 1 }
+            else if k == TK_RP {
+                if pdepth == 0 { return false }
+                pdepth -= 1
+            }
+            else if k == TK_IDENT || k == TK_FN || k == TK_DYN || k == TK_COMMA || k == TK_ARROW || k == TK_AMP || k == TK_MUT ||
+                    (bdepth > 0 && (k == TK_SEMI || k == TK_INT)) {
+            } else { return false }
+            i += 1
+        }
+        if depth != 0 || bdepth != 0 || pdepth != 0 || i >= cnt { return false }
+        let nk = p.toks.get(i).kind
+        return nk == TK_CC || nk == TK_LB || nk == TK_LP
+    }
+}
+
+// Forward declarations via mutually-ordered functions or wrapper helpers
+// Wait: Stage-1 `nexusc` supports forward calls cleanly (checked in `sema.c`!).
+// Wait — check whether `nexusc` requires forward declaration? `sema.c` collects all fn decls in pass 1 before checking bodies!
+
+fn pr_parse_struct_lit_fields(p: ptr<Parser>, expr_id: i32) {
+    pr_skip_nl(p)
+    let mut keys = Vec<Str>::new(8)
+    let mut vals = Vec<i32>::new(8)
+    while pr_peek(p).kind != TK_RB && pr_peek(p).kind != TK_EOF {
+        let fnm = pr_expect(p, TK_IDENT, "field name")
+        pr_expect(p, TK_COLON, "':'")
+        pr_skip_nl(p)
+        let mut prev: bool = true
+        unsafe { prev = p.allow_struct_lit; p.allow_struct_lit = true }
+        let v = pr_parse_expr(p)
+        unsafe { p.allow_struct_lit = prev }
+        keys.push(fnm.text)
+        vals.push(v)
+        pr_match(p, TK_COMMA)
+        pr_skip_nl(p)
+    }
+    pr_expect(p, TK_RB, "'}'")
+    unsafe {
+        let st: i32 = p.ast.finits.count() as i32
+        let cnt: usize = keys.count()
+        let mut i: usize = 0
+        while i < cnt {
+            p.ast.finits.push(FieldInitAst { name: keys.get(i), value: vals.get(i) })
+            i += 1
+        }
+        p.ast.exprs.data[expr_id].init_start = st
+        p.ast.exprs.data[expr_id].init_count = cnt as i32
+    }
+    keys.free()
+    vals.free()
+}
+
+fn pr_parse_primary(p: ptr<Parser>) -> i32 {
+    let t = pr_adv(p)
+    // Anonymous lambda / capturing closure: |a: T, b| -> R => expr  |  || { ... }
+    if t.kind == TK_PIPE || t.kind == TK_OR {
+        let mut fid: i32 = -1
+        let mut lname = Str::from_cstr("")
+        unsafe {
+            let seq = p.lam_seq; p.lam_seq += 1
+            let fid_i64 = p.file_id as i64
+            lname = pool_cat3(p.pool, pool_cat2(p.pool, Str::from_cstr("__nx_lam_"), pool_i64_str(p.pool, fid_i64)),
+                              Str::from_cstr("_"), pool_i64_str(p.pool, seq as i64))
+        }
+        let mut p_names = Vec<Str>::new(4)
+        let mut p_tns = Vec<i32>::new(4)
+        let mut p_spans = Vec<Span>::new(4)
+        if t.kind == TK_PIPE {
+            pr_skip_nl(p)
+            while pr_peek(p).kind != TK_PIPE && pr_peek(p).kind != TK_EOF {
+                let pn = pr_expect(p, TK_IDENT, "lambda parameter name")
+                let mut ptn: i32 = -1
+                if pr_match(p, TK_COLON) { ptn = pr_parse_type(p) }
+                p_names.push(pn.text)
+                p_tns.push(ptn)
+                p_spans.push(pn.span)
+                pr_match(p, TK_COMMA)
+                pr_skip_nl(p)
+            }
+            pr_expect(p, TK_PIPE, "'|' closing lambda parameters")
+        }
+        let mut rtn: i32 = -1
+        if pr_match(p, TK_ARROW) { rtn = pr_parse_type(p) }
+        pr_skip_nl(p)
+
+        let mut prev_sl: bool = true
+        unsafe { prev_sl = p.allow_struct_lit; p.allow_struct_lit = true }
+        let mut body_stmt: i32 = -1
+        let mut is_expr_body: bool = false
+        if pr_match(p, TK_FATARROW) {
+            pr_skip_nl(p)
+            let be = pr_parse_expr(p)
+            let mut bsp = t.span
+            unsafe { bsp = p.ast.exprs.get(be as usize).span }
+            let ret_s = pr_new_stmt(p, ST_RETURN, bsp)
+            unsafe { p.ast.stmts.data[ret_s].expr = be }
+            body_stmt = pr_new_stmt(p, ST_BLOCK, bsp)
+            unsafe {
+                let ss: i32 = p.ast.stmt_ids.count() as i32
+                p.ast.stmt_ids.push(ret_s)
+                p.ast.stmts.data[body_stmt].st_start = ss
+                p.ast.stmts.data[body_stmt].st_count = 1
+            }
+            is_expr_body = true
+        } else {
+            body_stmt = pr_parse_block(p)
+        }
+        unsafe { p.allow_struct_lit = prev_sl }
+
+        unsafe {
+            let ps: i32 = p.ast.fields.count() as i32
+            let pc: usize = p_names.count()
+            let mut i: usize = 0
+            while i < pc {
+                p.ast.fields.push(FieldAst { name: p_names.get(i), tn: p_tns.get(i), span: p_spans.get(i), sema_ty: -1 })
+                i += 1
+            }
+            fid = p.ast.fns.count() as i32
+            p.ast.fns.push(FnAst {
+                name: lname, span: t.span, file_id: p.file_id,
+                param_start: ps, param_count: pc as i32, is_variadic: false,
+                ret_tn: rtn, body: body_stmt, tp_start: 0, tp_count: 0,
+                resolved_ret: -1, is_const: false, is_async: false, lam_expr_body: is_expr_body,
+                cap_start: 0, cap_count: 0, clos_env_ty: -1,
+                is_extern: false, extern_abi: Str::from_cstr("")
+            })
+        }
+        p_names.free(); p_tns.free(); p_spans.free()
+        let ex = pr_new_expr(p, EX_LAMBDA, t.span)
+        unsafe { p.ast.exprs.data[ex].lambda_fn = fid }
+        return ex
+    }
+
+    if t.kind == TK_INT {
+        let ex = pr_new_expr(p, EX_INT, t.span)
+        unsafe { p.ast.exprs.data[ex].ival = t.ival }
+        return ex
+    }
+    if t.kind == TK_FLOAT {
+        let ex = pr_new_expr(p, EX_FLOAT, t.span)
+        unsafe { p.ast.exprs.data[ex].fval = t.fval }
+        return ex
+    }
+    if t.kind == TK_STR {
+        let ex = pr_new_expr(p, EX_STR, t.span)
+        unsafe { p.ast.exprs.data[ex].sval = t.text }
+        return ex
+    }
+    if t.kind == TK_TRUE || t.kind == TK_FALSE {
+        let ex = pr_new_expr(p, EX_BOOL, t.span)
+        unsafe { p.ast.exprs.data[ex].bval = (t.kind == TK_TRUE) }
+        return ex
+    }
+    if t.kind == TK_SIZEOF {
+        pr_expect(p, TK_LP, "'('")
+        let tn = pr_parse_type(p)
+        pr_expect(p, TK_RP, "')'")
+        let ex = pr_new_expr(p, EX_SIZEOF, t.span)
+        unsafe { p.ast.exprs.data[ex].cast_tn = tn }
+        return ex
+    }
+    if t.kind == TK_NULL { return pr_new_expr(p, EX_NULL, t.span) }
+    if t.kind == TK_TRY {
+        let ex = pr_new_expr(p, EX_TRY, t.span)
+        let inner = pr_parse_expr(p)
+        unsafe { p.ast.exprs.data[ex].lhs = inner }
+        return ex
+    }
+    if t.kind == TK_MATCH {
+        let mut prev: bool = true
+        unsafe { prev = p.allow_struct_lit; p.allow_struct_lit = false }
+        let scr = pr_parse_expr(p)
+        unsafe { p.allow_struct_lit = prev }
+        pr_skip_nl(p)
+        pr_expect(p, TK_LB, "'{'")
+        pr_skip_nl(p)
+        let mut pats = Vec<i32>::new(8)
+        let mut vals = Vec<i32>::new(8)
+        while pr_peek(p).kind != TK_RB && pr_peek(p).kind != TK_EOF {
+            let mut pat: i32 = -1
+            if pr_peek(p).kind == TK_IDENT && pr_peek(p).text.eq(Str::from_cstr("_")) {
+                pr_adv(p)
+            } else {
+                unsafe { p.allow_struct_lit = false }
+                pat = pr_parse_expr(p)
+                unsafe { p.allow_struct_lit = true }
+            }
+            pr_expect(p, TK_FATARROW, "'=>'")
+            pr_skip_nl(p)
+            let mut prev2: bool = true
+            unsafe { prev2 = p.allow_struct_lit; p.allow_struct_lit = true }
+            let val = pr_parse_expr(p)
+            unsafe { p.allow_struct_lit = prev2 }
+            pats.push(pat)
+            vals.push(val)
+            pr_match(p, TK_COMMA)
+            pr_skip_nl(p)
+        }
+        pr_expect(p, TK_RB, "'}'")
+        let ex = pr_new_expr(p, EX_MATCH, t.span)
+        unsafe {
+            let st: i32 = p.ast.marms.count() as i32
+            let cnt: usize = pats.count()
+            let mut i: usize = 0
+            while i < cnt {
+                p.ast.marms.push(MatchArmAst { pattern: pats.get(i), body: vals.get(i) })
+                i += 1
+            }
+            p.ast.exprs.data[ex].lhs = scr
+            p.ast.exprs.data[ex].arm_start = st
+            p.ast.exprs.data[ex].arm_count = cnt as i32
+        }
+        pats.free(); vals.free()
+        return ex
+    }
+    if t.kind == TK_COMPTIME {
+        let ex = pr_new_expr(p, EX_COMPTIME, t.span)
+        pr_skip_nl(p)
+        if pr_peek(p).kind == TK_LB {
+            let blk = pr_parse_block(p)
+            unsafe { p.ast.exprs.data[ex].comptime_body = blk }
+        } else {
+            let lhs = pr_parse_expr(p)
+            unsafe { p.ast.exprs.data[ex].lhs = lhs }
+        }
+        return ex
+    }
+    if t.kind == TK_IF {
+        let mut prev: bool = true
+        unsafe { prev = p.allow_struct_lit; p.allow_struct_lit = false }
+        let cond = pr_parse_expr(p)
+        unsafe { p.allow_struct_lit = prev }
+        pr_skip_nl(p)
+        pr_expect(p, TK_LB, "'{'")
+        pr_skip_nl(p)
+        let te = pr_parse_expr(p)
+        pr_skip_nl(p)
+        pr_expect(p, TK_RB, "'}'")
+        pr_skip_nl(p)
+        pr_expect(p, TK_ELSE, "'else' in if-expression")
+        pr_skip_nl(p)
+        let mut ee: i32 = -1
+        if pr_peek(p).kind == TK_IF {
+            ee = pr_parse_primary(p)
+        } else {
+            pr_expect(p, TK_LB, "'{'")
+            pr_skip_nl(p)
+            ee = pr_parse_expr(p)
+            pr_skip_nl(p)
+            pr_expect(p, TK_RB, "'}'")
+        }
+        let ex = pr_new_expr(p, EX_IF, t.span)
+        unsafe {
+            p.ast.exprs.data[ex].lhs = cond
+            p.ast.exprs.data[ex].rhs = te
+            p.ast.exprs.data[ex].end_ex = ee
+        }
+        return ex
+    }
+    if t.kind == TK_IDENT {
+        if pr_looks_generic_expr(p) {
+            pr_adv(p) // '<'
+            let mut ta = Vec<i32>::new(4)
+            pr_skip_nl(p)
+            while !pr_at_gt(p) && pr_peek(p).kind != TK_EOF {
+                ta.push(pr_parse_type(p))
+                pr_match(p, TK_COMMA)
+                pr_skip_nl(p)
+            }
+            pr_expect_gt(p)
+            let tas = pr_commit_type_ids(p, &ta)
+            let tac = ta.count() as i32
+            ta.free()
+
+            if pr_match(p, TK_CC) {
+                let mem = pr_expect(p, TK_IDENT, "associated function name")
+                let ex = pr_new_expr(p, EX_IDENT, t.span)
+                unsafe {
+                    p.ast.exprs.data[ex].sval = t.text
+                    p.ast.exprs.data[ex].ta_start = tas
+                    p.ast.exprs.data[ex].ta_count = tac
+                    p.ast.exprs.data[ex].member = mem.text
+                }
+                return ex
+            }
+            let mut asl: bool = true
+            unsafe { asl = p.allow_struct_lit }
+            if asl && pr_match(p, TK_LB) {
+                let ex = pr_new_expr(p, EX_STRUCT_LIT, t.span)
+                unsafe {
+                    p.ast.exprs.data[ex].sval = t.text
+                    p.ast.exprs.data[ex].ta_start = tas
+                    p.ast.exprs.data[ex].ta_count = tac
+                }
+                pr_parse_struct_lit_fields(p, ex)
+                return ex
+            }
+            if pr_peek(p).kind == TK_LP {
+                let ex = pr_new_expr(p, EX_IDENT, t.span)
+                unsafe {
+                    p.ast.exprs.data[ex].sval = t.text
+                    p.ast.exprs.data[ex].ta_start = tas
+                    p.ast.exprs.data[ex].ta_count = tac
+                }
+                return ex
+            }
+            unsafe { diag_err(p.reg, p.pool, t.span, Str::from_cstr("expected '::', '{', or '(' after generic arguments")) }
+            return pr_new_expr(p, EX_IDENT, t.span)
+        }
+        if pr_match(p, TK_CC) {
+            let mem = pr_expect(p, TK_IDENT, "associated function name")
+            let mut mangled = t.text
+            unsafe { mangled = pool_cat3(p.pool, t.text, Str::from_cstr("__"), mem.text) }
+            let ex = pr_new_expr(p, EX_IDENT, t.span)
+            unsafe { p.ast.exprs.data[ex].sval = mangled }
+            return ex
+        }
+        let mut asl: bool = true
+        unsafe { asl = p.allow_struct_lit }
+        if asl && pr_peek(p).kind == TK_LB {
+            pr_adv(p) // '{'
+            let ex = pr_new_expr(p, EX_STRUCT_LIT, t.span)
+            unsafe { p.ast.exprs.data[ex].sval = t.text }
+            pr_parse_struct_lit_fields(p, ex)
+            return ex
+        }
+        let ex = pr_new_expr(p, EX_IDENT, t.span)
+        unsafe { p.ast.exprs.data[ex].sval = t.text }
+        return ex
+    }
+    if t.kind == TK_LP {
+        pr_skip_nl(p)
+        let mut prev: bool = true
+        unsafe { prev = p.allow_struct_lit; p.allow_struct_lit = true }
+        let inner = pr_parse_expr(p)
+        unsafe { p.allow_struct_lit = prev }
+        pr_skip_nl(p)
+        pr_expect(p, TK_RP, "')'")
+        return inner
+    }
+    if t.kind == TK_LBR {
+        let mut args = Vec<i32>::new(8)
+        let mut rep_cnt: i64 = 0
+        pr_skip_nl(p)
+        let mut prev: bool = true
+        unsafe { prev = p.allow_struct_lit; p.allow_struct_lit = true }
+        if pr_peek(p).kind != TK_RBR && pr_peek(p).kind != TK_EOF {
+            let first = pr_parse_expr(p)
+            args.push(first)
+            if pr_match(p, TK_SEMI) {
+                let ntok = pr_expect(p, TK_INT, "array repeat count")
+                rep_cnt = ntok.ival
+                pr_skip_nl(p)
+            } else {
+                while pr_match(p, TK_COMMA) {
+                    pr_skip_nl(p)
+                    if pr_peek(p).kind == TK_RBR { break }
+                    args.push(pr_parse_expr(p))
+                    pr_skip_nl(p)
+                }
+            }
+        }
+        unsafe { p.allow_struct_lit = prev }
+        pr_skip_nl(p)
+        pr_expect(p, TK_RBR, "']'")
+        let ast_s = pr_commit_expr_ids(p, &args)
+        let ac = args.count() as i32
+        args.free()
+        let ex = pr_new_expr(p, EX_ARRAY_LIT, t.span)
+        unsafe {
+            p.ast.exprs.data[ex].arg_start = ast_s
+            p.ast.exprs.data[ex].arg_count = ac
+            p.ast.exprs.data[ex].ival = rep_cnt
+        }
+        return ex
+    }
+
+    unsafe {
+        let msg = pool_cat3(p.pool, Str::from_cstr("unexpected token '"), t.text, Str::from_cstr("' in expression"))
+        diag_err(p.reg, p.pool, t.span, msg)
+    }
+    return pr_new_expr(p, EX_NULL, t.span)
+}
+
+fn pr_parse_postfix(p: ptr<Parser>) -> i32 {
+    let mut expr = pr_parse_primary(p)
+    while true {
+        if pr_peek(p).kind == TK_LP {
+            let lp = pr_adv(p)
+            let mut args = Vec<i32>::new(8)
+            pr_skip_nl(p)
+            let mut prev: bool = true
+            unsafe { prev = p.allow_struct_lit; p.allow_struct_lit = true }
+            while pr_peek(p).kind != TK_RP && pr_peek(p).kind != TK_EOF {
+                args.push(pr_parse_expr(p))
+                pr_match(p, TK_COMMA)
+                pr_skip_nl(p)
+            }
+            unsafe { p.allow_struct_lit = prev }
+            pr_expect(p, TK_RP, "')'")
+            let ast_s = pr_commit_expr_ids(p, &args)
+            let ac = args.count() as i32
+            args.free()
+            let call = pr_new_expr(p, EX_CALL, lp.span)
+            unsafe {
+                p.ast.exprs.data[call].lhs = expr
+                p.ast.exprs.data[call].arg_start = ast_s
+                p.ast.exprs.data[call].arg_count = ac
+            }
+            expr = call
+        } else if pr_peek(p).kind == TK_DOT {
+            let dot = pr_adv(p)
+            if pr_match(p, TK_AWAIT) {
+                let ae = pr_new_expr(p, EX_AWAIT, dot.span)
+                unsafe { p.ast.exprs.data[ae].lhs = expr }
+                expr = ae
+            } else {
+                let fld = pr_expect(p, TK_IDENT, "field name")
+                let fe = pr_new_expr(p, EX_FIELD, dot.span)
+                unsafe {
+                    p.ast.exprs.data[fe].lhs = expr
+                    p.ast.exprs.data[fe].sval = fld.text
+                }
+                // Optional generic args on method call: obj.method<T>(...)
+                if pr_looks_generic_expr(p) {
+                    pr_adv(p) // '<'
+                    let mut ta = Vec<i32>::new(4)
+                    pr_skip_nl(p)
+                    while !pr_at_gt(p) && pr_peek(p).kind != TK_EOF {
+                        ta.push(pr_parse_type(p))
+                        pr_match(p, TK_COMMA)
+                        pr_skip_nl(p)
+                    }
+                    pr_expect_gt(p)
+                    let tas = pr_commit_type_ids(p, &ta)
+                    let tac = ta.count() as i32
+                    ta.free()
+                    unsafe {
+                        p.ast.exprs.data[fe].ta_start = tas
+                        p.ast.exprs.data[fe].ta_count = tac
+                    }
+                }
+                expr = fe
+            }
+        } else if pr_peek(p).kind == TK_LBR {
+            let lb = pr_adv(p)
+            pr_skip_nl(p)
+            let mut prev: bool = true
+            unsafe { prev = p.allow_struct_lit; p.allow_struct_lit = true }
+            let idx = pr_parse_expr(p)
+            if pr_match(p, TK_DOTDOT) {
+                pr_skip_nl(p)
+                let end_e = pr_parse_expr(p)
+                unsafe { p.allow_struct_lit = prev }
+                pr_skip_nl(p)
+                pr_expect(p, TK_RBR, "']'")
+                let se = pr_new_expr(p, EX_SLICE, lb.span)
+                unsafe {
+                    p.ast.exprs.data[se].lhs = expr
+                    p.ast.exprs.data[se].rhs = idx
+                    p.ast.exprs.data[se].end_ex = end_e
+                }
+                expr = se
+            } else {
+                unsafe { p.allow_struct_lit = prev }
+                pr_skip_nl(p)
+                pr_expect(p, TK_RBR, "']'")
+                let ie = pr_new_expr(p, EX_INDEX, lb.span)
+                unsafe {
+                    p.ast.exprs.data[ie].lhs = expr
+                    p.ast.exprs.data[ie].rhs = idx
+                }
+                expr = ie
+            }
+        } else {
+            break
+        }
+    }
+    return expr
+}
+
+fn pr_parse_unary(p: ptr<Parser>) -> i32 {
+    let k = pr_peek(p).kind
+    if k == TK_AWAIT {
+        let op = pr_adv(p)
+        let ae = pr_new_expr(p, EX_AWAIT, op.span)
+        let inner = pr_parse_unary(p)
+        unsafe { p.ast.exprs.data[ae].lhs = inner }
+        return ae
+    }
+    if k == TK_MINUS || k == TK_BANG || k == TK_AMP || k == TK_STAR || k == TK_TILDE {
+        let op = pr_adv(p)
+        let mut is_mut_ref: bool = false
+        if k == TK_AMP && pr_match(p, TK_MUT) { is_mut_ref = true }
+        let u = pr_new_expr(p, EX_UNARY, op.span)
+        let rhs = pr_parse_unary(p)
+        unsafe {
+            p.ast.exprs.data[u].op = op.kind
+            p.ast.exprs.data[u].bval = is_mut_ref
+            p.ast.exprs.data[u].lhs = rhs
+        }
+        return u
+    }
+    return pr_parse_postfix(p)
+}
+
+fn pr_parse_cast(p: ptr<Parser>) -> i32 {
+    let mut left = pr_parse_unary(p)
+    while pr_peek(p).kind == TK_AS {
+        let kw = pr_adv(p)
+        let ct = pr_parse_type(p)
+        let ce = pr_new_expr(p, EX_CAST, kw.span)
+        unsafe {
+            p.ast.exprs.data[ce].lhs = left
+            p.ast.exprs.data[ce].cast_tn = ct
+        }
+        left = ce
+    }
+    return left
+}
+
+fn pr_make_bin(p: ptr<Parser>, op: Token, left: i32, right: i32) -> i32 {
+    let b = pr_new_expr(p, EX_BINARY, op.span)
+    unsafe {
+        p.ast.exprs.data[b].op = op.kind
+        p.ast.exprs.data[b].lhs = left
+        p.ast.exprs.data[b].rhs = right
+    }
+    return b
+}
+
+fn pr_parse_mul(p: ptr<Parser>) -> i32 {
+    let mut left = pr_parse_cast(p)
+    while true {
+        let k = pr_peek(p).kind
+        if k != TK_STAR && k != TK_SLASH && k != TK_MOD { break }
+        let op = pr_adv(p); pr_skip_nl(p)
+        left = pr_make_bin(p, op, left, pr_parse_cast(p))
+    }
+    return left
+}
+fn pr_parse_add(p: ptr<Parser>) -> i32 {
+    let mut left = pr_parse_mul(p)
+    while pr_peek(p).kind == TK_PLUS || pr_peek(p).kind == TK_MINUS {
+        let op = pr_adv(p); pr_skip_nl(p)
+        left = pr_make_bin(p, op, left, pr_parse_mul(p))
+    }
+    return left
+}
+fn pr_parse_shift(p: ptr<Parser>) -> i32 {
+    let mut left = pr_parse_add(p)
+    while pr_peek(p).kind == TK_SHL || pr_peek(p).kind == TK_SHR {
+        let op = pr_adv(p); pr_skip_nl(p)
+        left = pr_make_bin(p, op, left, pr_parse_add(p))
+    }
+    return left
+}
+fn pr_parse_cmp(p: ptr<Parser>) -> i32 {
+    let mut left = pr_parse_shift(p)
+    while true {
+        let k = pr_peek(p).kind
+        if k != TK_LT && k != TK_LTE && k != TK_GT && k != TK_GTE { break }
+        let op = pr_adv(p); pr_skip_nl(p)
+        left = pr_make_bin(p, op, left, pr_parse_shift(p))
+    }
+    return left
+}
+fn pr_parse_eq(p: ptr<Parser>) -> i32 {
+    let mut left = pr_parse_cmp(p)
+    while pr_peek(p).kind == TK_EQ || pr_peek(p).kind == TK_NEQ {
+        let op = pr_adv(p); pr_skip_nl(p)
+        left = pr_make_bin(p, op, left, pr_parse_cmp(p))
+    }
+    return left
+}
+fn pr_parse_bitand(p: ptr<Parser>) -> i32 {
+    let mut left = pr_parse_eq(p)
+    while pr_peek(p).kind == TK_AMP {
+        let op = pr_adv(p); pr_skip_nl(p)
+        left = pr_make_bin(p, op, left, pr_parse_eq(p))
+    }
+    return left
+}
+fn pr_parse_bitxor(p: ptr<Parser>) -> i32 {
+    let mut left = pr_parse_bitand(p)
+    while pr_peek(p).kind == TK_CARET {
+        let op = pr_adv(p); pr_skip_nl(p)
+        left = pr_make_bin(p, op, left, pr_parse_bitand(p))
+    }
+    return left
+}
+fn pr_parse_bitor(p: ptr<Parser>) -> i32 {
+    let mut left = pr_parse_bitxor(p)
+    while pr_peek(p).kind == TK_PIPE {
+        let op = pr_adv(p); pr_skip_nl(p)
+        left = pr_make_bin(p, op, left, pr_parse_bitxor(p))
+    }
+    return left
+}
+fn pr_parse_and(p: ptr<Parser>) -> i32 {
+    let mut left = pr_parse_bitor(p)
+    while pr_peek(p).kind == TK_AND {
+        let op = pr_adv(p); pr_skip_nl(p)
+        left = pr_make_bin(p, op, left, pr_parse_bitor(p))
+    }
+    return left
+}
+fn pr_parse_expr(p: ptr<Parser>) -> i32 {
+    let mut left = pr_parse_and(p)
+    while pr_peek(p).kind == TK_OR {
+        let op = pr_adv(p); pr_skip_nl(p)
+        left = pr_make_bin(p, op, left, pr_parse_and(p))
+    }
+    return left
+}
+
+// Statements & Blocks
+fn pr_parse_block(p: ptr<Parser>) -> i32 {
+    let lb = pr_expect(p, TK_LB, "'{'")
+    pr_skip_nl(p)
+    let mut sts = Vec<i32>::new(16)
+    while pr_peek(p).kind != TK_RB && pr_peek(p).kind != TK_EOF {
+        sts.push(pr_parse_stmt(p))
+        pr_skip_nl(p)
+    }
+    pr_expect(p, TK_RB, "'}'")
+    let ss = pr_commit_stmt_ids(p, &sts)
+    let sc = sts.count() as i32
+    sts.free()
+    let blk = pr_new_stmt(p, ST_BLOCK, lb.span)
+    unsafe {
+        p.ast.stmts.data[blk].st_start = ss
+        p.ast.stmts.data[blk].st_count = sc
+    }
+    return blk
+}
+
+fn pr_parse_stmt(p: ptr<Parser>) -> i32 {
+    pr_skip_nl(p)
+    let cur = pr_peek(p)
+    if cur.kind == TK_LB { return pr_parse_block(p) }
+
+    if pr_match(p, TK_LET) {
+        let is_m = pr_match(p, TK_MUT)
+        let nm = pr_expect(p, TK_IDENT, "variable name")
+        let mut tn: i32 = -1
+        if pr_match(p, TK_COLON) { tn = pr_parse_type(p) }
+        pr_expect(p, TK_ASSIGN, "'='")
+        let val = pr_parse_expr(p)
+        pr_match(p, TK_SEMI)
+        let st = pr_new_stmt(p, ST_LET, cur.span)
+        unsafe {
+            p.ast.stmts.data[st].is_mut = is_m
+            p.ast.stmts.data[st].name = nm.text
+            p.ast.stmts.data[st].type_ann = tn
+            p.ast.stmts.data[st].expr = val
+        }
+        return st
+    }
+    if pr_match(p, TK_CONST) {
+        let nm = pr_expect(p, TK_IDENT, "constant name")
+        let mut tn: i32 = -1
+        if pr_match(p, TK_COLON) { tn = pr_parse_type(p) }
+        pr_expect(p, TK_ASSIGN, "'='")
+        let val = pr_parse_expr(p)
+        pr_match(p, TK_SEMI)
+        let st = pr_new_stmt(p, ST_LET, cur.span)
+        unsafe {
+            p.ast.stmts.data[st].is_mut = false
+            p.ast.stmts.data[st].name = nm.text
+            p.ast.stmts.data[st].type_ann = tn
+            p.ast.stmts.data[st].expr = val
+        }
+        return st
+    }
+    if pr_match(p, TK_IF) {
+        unsafe { p.allow_struct_lit = false }
+        let cond = pr_parse_expr(p)
+        unsafe { p.allow_struct_lit = true }
+        pr_skip_nl(p)
+        let tb = pr_parse_block(p)
+        pr_skip_nl(p)
+        let mut eb: i32 = -1
+        if pr_match(p, TK_ELSE) {
+            pr_skip_nl(p)
+            if pr_peek(p).kind == TK_IF { eb = pr_parse_stmt(p) }
+            else { eb = pr_parse_block(p) }
+        }
+        let st = pr_new_stmt(p, ST_IF, cur.span)
+        unsafe {
+            p.ast.stmts.data[st].expr = cond
+            p.ast.stmts.data[st].then_b = tb
+            p.ast.stmts.data[st].else_b = eb
+        }
+        return st
+    }
+    if pr_match(p, TK_WHILE) {
+        unsafe { p.allow_struct_lit = false }
+        let cond = pr_parse_expr(p)
+        unsafe { p.allow_struct_lit = true }
+        pr_skip_nl(p)
+        let bd = pr_parse_block(p)
+        let st = pr_new_stmt(p, ST_WHILE, cur.span)
+        unsafe {
+            p.ast.stmts.data[st].expr = cond
+            p.ast.stmts.data[st].body = bd
+        }
+        return st
+    }
+    if pr_match(p, TK_FOR) {
+        let var = pr_expect(p, TK_IDENT, "loop variable")
+        pr_expect(p, TK_IN, "'in'")
+        unsafe { p.allow_struct_lit = false }
+        let start_e = pr_parse_expr(p)
+        pr_expect(p, TK_DOTDOT, "'..'")
+        let end_e = pr_parse_expr(p)
+        unsafe { p.allow_struct_lit = true }
+        pr_skip_nl(p)
+        let bd = pr_parse_block(p)
+        let st = pr_new_stmt(p, ST_FOR_RANGE, cur.span)
+        unsafe {
+            p.ast.stmts.data[st].name = var.text
+            p.ast.stmts.data[st].expr = start_e
+            p.ast.stmts.data[st].target = end_e
+            p.ast.stmts.data[st].body = bd
+        }
+        return st
+    }
+    if pr_match(p, TK_MATCH) {
+        unsafe { p.allow_struct_lit = false }
+        let scr = pr_parse_expr(p)
+        unsafe { p.allow_struct_lit = true }
+        pr_skip_nl(p)
+        pr_expect(p, TK_LB, "'{'")
+        pr_skip_nl(p)
+        let mut pats = Vec<i32>::new(8)
+        let mut bds = Vec<i32>::new(8)
+        while pr_peek(p).kind != TK_RB && pr_peek(p).kind != TK_EOF {
+            let mut pat: i32 = -1
+            if pr_peek(p).kind == TK_IDENT && pr_peek(p).text.eq(Str::from_cstr("_")) {
+                pr_adv(p)
+            } else {
+                unsafe { p.allow_struct_lit = false }
+                pat = pr_parse_expr(p)
+                unsafe { p.allow_struct_lit = true }
+            }
+            pr_expect(p, TK_FATARROW, "'=>'")
+            pr_skip_nl(p)
+            let mut bd: i32 = -1
+            if pr_peek(p).kind == TK_LB { bd = pr_parse_block(p) }
+            else { bd = pr_parse_stmt(p) }
+            pats.push(pat)
+            bds.push(bd)
+            pr_match(p, TK_COMMA)
+            pr_skip_nl(p)
+        }
+        pr_expect(p, TK_RB, "'}'")
+        let st = pr_new_stmt(p, ST_MATCH, cur.span)
+        unsafe {
+            let ms: i32 = p.ast.marms.count() as i32
+            let cnt: usize = pats.count()
+            let mut i: usize = 0
+            while i < cnt {
+                p.ast.marms.push(MatchArmAst { pattern: pats.get(i), body: bds.get(i) })
+                i += 1
+            }
+            p.ast.stmts.data[st].expr = scr
+            p.ast.stmts.data[st].arm_start = ms
+            p.ast.stmts.data[st].arm_count = cnt as i32
+        }
+        pats.free(); bds.free()
+        return st
+    }
+    if pr_match(p, TK_RETURN) {
+        let st = pr_new_stmt(p, ST_RETURN, cur.span)
+        let nk = pr_peek(p).kind
+        if nk != TK_NL && nk != TK_SEMI && nk != TK_RB && nk != TK_EOF {
+            let re = pr_parse_expr(p)
+            unsafe { p.ast.stmts.data[st].expr = re }
+        }
+        pr_match(p, TK_SEMI)
+        return st
+    }
+    if pr_match(p, TK_BREAK) { pr_match(p, TK_SEMI); return pr_new_stmt(p, ST_BREAK, cur.span) }
+    if pr_match(p, TK_CONTINUE) { pr_match(p, TK_SEMI); return pr_new_stmt(p, ST_CONTINUE, cur.span) }
+    if pr_match(p, TK_DEFER) {
+        pr_skip_nl(p)
+        let mut bd: i32 = -1
+        if pr_peek(p).kind == TK_LB { bd = pr_parse_block(p) }
+        else { bd = pr_parse_stmt(p) }
+        let st = pr_new_stmt(p, ST_DEFER, cur.span)
+        unsafe { p.ast.stmts.data[st].body = bd }
+        return st
+    }
+    if pr_match(p, TK_UNSAFE) {
+        pr_skip_nl(p)
+        let bd = pr_parse_block(p)
+        let st = pr_new_stmt(p, ST_UNSAFE, cur.span)
+        unsafe { p.ast.stmts.data[st].body = bd }
+        return st
+    }
+
+    let lhs = pr_parse_expr(p)
+    let k = pr_peek(p).kind
+    if k == TK_ASSIGN || k == TK_PLUSEQ || k == TK_MINUSEQ || k == TK_STAREQ || k == TK_SLASHEQ ||
+       k == TK_MODEQ || k == TK_AMPEQ || k == TK_PIPEEQ || k == TK_CARETEQ || k == TK_SHLEQ || k == TK_SHREQ {
+        let op = pr_adv(p)
+        let rhs = pr_parse_expr(p)
+        pr_match(p, TK_SEMI)
+        let st = pr_new_stmt(p, ST_ASSIGN, op.span)
+        unsafe {
+            p.ast.stmts.data[st].op = op.kind
+            p.ast.stmts.data[st].target = lhs
+            p.ast.stmts.data[st].expr = rhs
+        }
+        return st
+    }
+    pr_match(p, TK_SEMI)
+    let st = pr_new_stmt(p, ST_EXPR, cur.span)
+    unsafe { p.ast.stmts.data[st].expr = lhs }
+    return st
+}
+
+// Type params & function signatures
+fn pr_parse_tparams(p: ptr<Parser>, out_start: ptr<i32>, out_count: ptr<i32>) {
+    let mut tps = Vec<Str>::new(4)
+    let mut tbs = Vec<Str>::new(4)
+    pr_skip_nl(p)
+    while !pr_at_gt(p) && pr_peek(p).kind != TK_EOF {
+        let tp = pr_expect(p, TK_IDENT, "type parameter")
+        let mut bnd = Str::from_cstr("")
+        if pr_match(p, TK_COLON) {
+            let tr = pr_expect(p, TK_IDENT, "trait bound name")
+            bnd = tr.text
+        }
+        tps.push(tp.text)
+        tbs.push(bnd)
+        pr_match(p, TK_COMMA)
+        pr_skip_nl(p)
+    }
+    pr_expect_gt(p)
+    unsafe {
+        *out_start = p.ast.tparams.count() as i32
+        let cnt: usize = tps.count()
+        *out_count = cnt as i32
+        let mut i: usize = 0
+        while i < cnt {
+            p.ast.tparams.push(TypeParamAst { name: tps.get(i), bound_trait: tbs.get(i) })
+            i += 1
+        }
+    }
+    tps.free(); tbs.free()
+}
+
+fn pr_parse_fn_sig(p: ptr<Parser>, allow_variadic: bool, impl_struct: Str,
+                   impl_tp_start: i32, impl_tp_count: i32, is_ext: bool, ext_abi: Str) -> i32 {
+    let kw = pr_expect(p, TK_FN, "'fn'")
+    let nm = pr_expect(p, TK_IDENT, "function name")
+
+    let mut tp_s: i32 = 0
+    let mut tp_c: i32 = 0
+    if impl_struct.len() == 0 && !allow_variadic && pr_match(p, TK_LT) {
+        pr_parse_tparams(p, &tp_s, &tp_c)
+    }
+
+    pr_expect(p, TK_LP, "'('")
+    pr_skip_nl(p)
+    let mut pnames = Vec<Str>::new(8)
+    let mut ptns = Vec<i32>::new(8)
+    let mut pspans = Vec<Span>::new(8)
+    let mut variadic: bool = false
+
+    while pr_peek(p).kind != TK_RP && pr_peek(p).kind != TK_EOF {
+        if allow_variadic && pr_match(p, TK_ELLIPSIS) {
+            variadic = true
+            pr_skip_nl(p)
+            break
+        }
+        if impl_struct.len() > 0 && pnames.count() == 0 {
+            if pr_peek(p).kind == TK_MUT && pr_peek_at(p, 1).kind == TK_IDENT &&
+               pr_peek_at(p, 1).text.eq(Str::from_cstr("self")) {
+                pr_adv(p)
+                let st = pr_adv(p)
+                let nt = pr_new_type(p, TN_NAMED, st.span)
+                unsafe { p.ast.types.data[nt].name = impl_struct }
+                if impl_tp_count > 0 {
+                    let mut ta = Vec<i32>::new(4)
+                    let mut ti: i32 = 0
+                    while ti < impl_tp_count {
+                        let tp = pr_new_type(p, TN_NAMED, st.span)
+                        unsafe { p.ast.types.data[tp].name = p.ast.tparams.get((impl_tp_start + ti) as usize).name }
+                        ta.push(tp)
+                        ti += 1
+                    }
+                    let as_ = pr_commit_type_ids(p, &ta)
+                    unsafe { p.ast.types.data[nt].a_start = as_; p.ast.types.data[nt].a_count = impl_tp_count }
+                    ta.free()
+                }
+                let pt = pr_new_type(p, TN_PTR, st.span)
+                unsafe { p.ast.types.data[pt].inner = nt }
+                pnames.push(Str::from_cstr("self"))
+                ptns.push(pt)
+                pspans.push(st.span)
+                pr_match(p, TK_COMMA)
+                pr_skip_nl(p)
+                continue
+            }
+            if pr_peek(p).kind == TK_IDENT && pr_peek(p).text.eq(Str::from_cstr("self")) && pr_peek_at(p, 1).kind != TK_COLON {
+                let st = pr_adv(p)
+                let nt = pr_new_type(p, TN_NAMED, st.span)
+                unsafe { p.ast.types.data[nt].name = impl_struct }
+                if impl_tp_count > 0 {
+                    let mut ta = Vec<i32>::new(4)
+                    let mut ti: i32 = 0
+                    while ti < impl_tp_count {
+                        let tp = pr_new_type(p, TN_NAMED, st.span)
+                        unsafe { p.ast.types.data[tp].name = p.ast.tparams.get((impl_tp_start + ti) as usize).name }
+                        ta.push(tp)
+                        ti += 1
+                    }
+                    let as_ = pr_commit_type_ids(p, &ta)
+                    unsafe { p.ast.types.data[nt].a_start = as_; p.ast.types.data[nt].a_count = impl_tp_count }
+                    ta.free()
+                }
+                pnames.push(Str::from_cstr("self"))
+                ptns.push(nt)
+                pspans.push(st.span)
+                pr_match(p, TK_COMMA)
+                pr_skip_nl(p)
+                continue
+            }
+        }
+        let pn = pr_expect(p, TK_IDENT, "parameter name")
+        pr_expect(p, TK_COLON, "':'")
+        let pty = pr_parse_type(p)
+        pnames.push(pn.text)
+        ptns.push(pty)
+        pspans.push(pn.span)
+        pr_match(p, TK_COMMA)
+        pr_skip_nl(p)
+    }
+    pr_expect(p, TK_RP, "')'")
+    let mut rtn: i32 = -1
+    if pr_match(p, TK_ARROW) { rtn = pr_parse_type(p) }
+
+    let mut fid: i32 = -1
+    unsafe {
+        let ps: i32 = p.ast.fields.count() as i32
+        let pc: usize = pnames.count()
+        let mut i: usize = 0
+        while i < pc {
+            p.ast.fields.push(FieldAst { name: pnames.get(i), tn: ptns.get(i), span: pspans.get(i), sema_ty: -1 })
+            i += 1
+        }
+        fid = p.ast.fns.count() as i32
+        p.ast.fns.push(FnAst {
+            name: nm.text, span: kw.span, file_id: p.file_id,
+            param_start: ps, param_count: pc as i32, is_variadic: variadic,
+            ret_tn: rtn, body: -1, tp_start: tp_s, tp_count: tp_c,
+            resolved_ret: -1, is_const: false, is_async: false, lam_expr_body: false,
+            cap_start: 0, cap_count: 0, clos_env_ty: -1,
+            is_extern: is_ext, extern_abi: ext_abi
+        })
+    }
+    pnames.free(); ptns.free(); pspans.free()
+    return fid
+}
+
+fn pr_new_decl(p: ptr<Parser>, k: i32, sp: Span, nm: Str) -> i32 {
+    unsafe {
+        let id: i32 = p.ast.decls.count() as i32
+        p.ast.decls.push(DeclAst {
+            kind: k, span: sp, file_id: p.file_id, name: nm, trait_name: Str::from_cstr(""),
+            f_start: 0, f_count: 0, fn_id: -1, ext_start: 0, ext_count: 0,
+            var_start: 0, var_count: 0, tp_start: 0, tp_count: 0,
+            const_tn: -1, const_expr: -1, is_mut: false, resolved_ty: -1
+        })
+        return id
+    }
+}
+
+fn pr_parse_decl(p: ptr<Parser>) -> i32 {
+    pr_skip_nl(p)
+    let cur = pr_peek(p)
+
+    if pr_match(p, TK_IMPORT) {
+        let path = pr_expect(p, TK_STR, "module path string")
+        pr_match(p, TK_SEMI)
+        return pr_new_decl(p, DK_IMPORT, cur.span, path.text)
+    }
+
+    if pr_match(p, TK_STRUCT) {
+        let nm = pr_expect(p, TK_IDENT, "struct name")
+        let mut tp_s: i32 = 0
+        let mut tp_c: i32 = 0
+        if pr_match(p, TK_LT) { pr_parse_tparams(p, &tp_s, &tp_c) }
+        pr_skip_nl(p)
+        pr_expect(p, TK_LB, "'{'")
+        pr_skip_nl(p)
+        let mut fnames = Vec<Str>::new(8)
+        let mut ftns = Vec<i32>::new(8)
+        let mut fspans = Vec<Span>::new(8)
+        while pr_peek(p).kind != TK_RB && pr_peek(p).kind != TK_EOF {
+            let fnm = pr_expect(p, TK_IDENT, "field name")
+            pr_expect(p, TK_COLON, "':'")
+            let fty = pr_parse_type(p)
+            fnames.push(fnm.text); ftns.push(fty); fspans.push(fnm.span)
+            pr_match(p, TK_COMMA); pr_match(p, TK_SEMI)
+            pr_skip_nl(p)
+        }
+        pr_expect(p, TK_RB, "'}'")
+        let did = pr_new_decl(p, DK_STRUCT, cur.span, nm.text)
+        unsafe {
+            let fs: i32 = p.ast.fields.count() as i32
+            let fc: usize = fnames.count()
+            let mut i: usize = 0
+            while i < fc {
+                p.ast.fields.push(FieldAst { name: fnames.get(i), tn: ftns.get(i), span: fspans.get(i), sema_ty: -1 })
+                i += 1
+            }
+            p.ast.decls.data[did].f_start = fs
+            p.ast.decls.data[did].f_count = fc as i32
+            p.ast.decls.data[did].tp_start = tp_s
+            p.ast.decls.data[did].tp_count = tp_c
+        }
+        fnames.free(); ftns.free(); fspans.free()
+        return did
+    }
+
+    if pr_match(p, TK_EXTERN) {
+        let lib = pr_expect(p, TK_STR, "library/ABI name string")
+        pr_skip_nl(p)
+        pr_expect(p, TK_LB, "'{'")
+        pr_skip_nl(p)
+        let mut fids = Vec<i32>::new(8)
+        while pr_peek(p).kind != TK_RB && pr_peek(p).kind != TK_EOF {
+            let fid = pr_parse_fn_sig(p, true, Str::from_cstr(""), 0, 0, true, lib.text)
+            pr_match(p, TK_SEMI)
+            fids.push(fid)
+            pr_skip_nl(p)
+        }
+        pr_expect(p, TK_RB, "'}'")
+        let did = pr_new_decl(p, DK_EXTERN, cur.span, lib.text)
+        unsafe {
+            let es: i32 = p.ast.fn_ids.count() as i32
+            let ec: usize = fids.count()
+            let mut i: usize = 0
+            while i < ec { p.ast.fn_ids.push(fids.get(i)); i += 1 }
+            p.ast.decls.data[did].ext_start = es
+            p.ast.decls.data[did].ext_count = ec as i32
+        }
+        fids.free()
+        return did
+    }
+
+    if pr_match(p, TK_CONST) {
+        if pr_peek(p).kind == TK_FN {
+            let fid = pr_parse_fn_sig(p, false, Str::from_cstr(""), 0, 0, false, Str::from_cstr(""))
+            pr_skip_nl(p)
+            let bd = pr_parse_block(p)
+            unsafe {
+                p.ast.fns.data[fid].is_const = true
+                p.ast.fns.data[fid].body = bd
+            }
+            let did = pr_new_decl(p, DK_FN, cur.span, Str::from_cstr(""))
+            unsafe {
+                p.ast.decls.data[did].name = p.ast.fns.get(fid as usize).name
+                p.ast.decls.data[did].fn_id = fid
+            }
+            return did
+        }
+        let nm = pr_expect(p, TK_IDENT, "constant name")
+        let mut tn: i32 = -1
+        if pr_match(p, TK_COLON) { tn = pr_parse_type(p) }
+        pr_expect(p, TK_ASSIGN, "'='")
+        let val = pr_parse_expr(p)
+        pr_match(p, TK_SEMI)
+        let did = pr_new_decl(p, DK_CONST, cur.span, nm.text)
+        unsafe {
+            p.ast.decls.data[did].const_tn = tn
+            p.ast.decls.data[did].const_expr = val
+        }
+        return did
+    }
+
+    if pr_match(p, TK_LET) {
+        let is_m = pr_match(p, TK_MUT)
+        let nm = pr_expect(p, TK_IDENT, "global variable name")
+        let mut tn: i32 = -1
+        if pr_match(p, TK_COLON) { tn = pr_parse_type(p) }
+        pr_expect(p, TK_ASSIGN, "'='")
+        let val = pr_parse_expr(p)
+        pr_match(p, TK_SEMI)
+        let did = pr_new_decl(p, DK_GLOBAL, cur.span, nm.text)
+        unsafe {
+            p.ast.decls.data[did].is_mut = is_m
+            p.ast.decls.data[did].const_tn = tn
+            p.ast.decls.data[did].const_expr = val
+        }
+        return did
+    }
+
+    if pr_match(p, TK_ENUM) {
+        let nm = pr_expect(p, TK_IDENT, "enum name")
+        let mut tp_s: i32 = 0
+        let mut tp_c: i32 = 0
+        if pr_match(p, TK_LT) { pr_parse_tparams(p, &tp_s, &tp_c) }
+        pr_skip_nl(p)
+        pr_expect(p, TK_LB, "'{'")
+        pr_skip_nl(p)
+        let mut vnames = Vec<Str>::new(8)
+        let mut vhas = Vec<bool>::new(8)
+        let mut vivs = Vec<i64>::new(8)
+        let mut vptns = Vec<i32>::new(8)
+        let mut vspans = Vec<Span>::new(8)
+        while pr_peek(p).kind != TK_RB && pr_peek(p).kind != TK_EOF {
+            let vn = pr_expect(p, TK_IDENT, "enum variant name")
+            let mut hv: bool = false
+            let mut iv: i64 = 0
+            let mut ptn: i32 = -1
+            if pr_match(p, TK_LP) {
+                ptn = pr_parse_type(p)
+                pr_expect(p, TK_RP, "')'")
+            } else if pr_match(p, TK_ASSIGN) {
+                let neg = pr_match(p, TK_MINUS)
+                let num = pr_expect(p, TK_INT, "integer enum value")
+                iv = num.ival
+                if neg { iv = -iv }
+                hv = true
+            }
+            vnames.push(vn.text); vhas.push(hv); vivs.push(iv); vptns.push(ptn); vspans.push(vn.span)
+            pr_match(p, TK_COMMA); pr_match(p, TK_SEMI)
+            pr_skip_nl(p)
+        }
+        pr_expect(p, TK_RB, "'}'")
+        let did = pr_new_decl(p, DK_ENUM, cur.span, nm.text)
+        unsafe {
+            let vs: i32 = p.ast.variants.count() as i32
+            let vc: usize = vnames.count()
+            let mut i: usize = 0
+            while i < vc {
+                p.ast.variants.push(VariantAst {
+                    name: vnames.get(i), has_val: vhas.get(i), ival: vivs.get(i),
+                    payload_tn: vptns.get(i), span: vspans.get(i)
+                })
+                i += 1
+            }
+            p.ast.decls.data[did].var_start = vs
+            p.ast.decls.data[did].var_count = vc as i32
+            p.ast.decls.data[did].tp_start = tp_s
+            p.ast.decls.data[did].tp_count = tp_c
+        }
+        vnames.free(); vhas.free(); vivs.free(); vptns.free(); vspans.free()
+        return did
+    }
+
+    if pr_match(p, TK_TRAIT) {
+        let nm = pr_expect(p, TK_IDENT, "trait name")
+        pr_skip_nl(p)
+        pr_expect(p, TK_LB, "'{'")
+        pr_skip_nl(p)
+        let mut fids = Vec<i32>::new(8)
+        while pr_peek(p).kind != TK_RB && pr_peek(p).kind != TK_EOF {
+            let m_async = pr_match(p, TK_ASYNC)
+            let fid = pr_parse_fn_sig(p, false, Str::from_cstr("Self"), 0, 0, false, Str::from_cstr(""))
+            unsafe { p.ast.fns.data[fid].is_async = m_async }
+            pr_match(p, TK_SEMI)
+            fids.push(fid)
+            pr_skip_nl(p)
+        }
+        pr_expect(p, TK_RB, "'}'")
+        let did = pr_new_decl(p, DK_TRAIT, cur.span, nm.text)
+        unsafe {
+            let es: i32 = p.ast.fn_ids.count() as i32
+            let ec: usize = fids.count()
+            let mut i: usize = 0
+            while i < ec { p.ast.fn_ids.push(fids.get(i)); i += 1 }
+            p.ast.decls.data[did].ext_start = es
+            p.ast.decls.data[did].ext_count = ec as i32
+        }
+        fids.free()
+        return did
+    }
+
+    if pr_match(p, TK_IMPL) {
+        let nm = pr_expect(p, TK_IDENT, "struct or trait name")
+        let mut tr_name = Str::from_cstr("")
+        let mut target_name = nm.text
+        if pr_match(p, TK_FOR) {
+            tr_name = nm.text
+            let targ = pr_expect(p, TK_IDENT, "struct name after 'for'")
+            target_name = targ.text
+        }
+        let mut tp_s: i32 = 0
+        let mut tp_c: i32 = 0
+        if pr_match(p, TK_LT) { pr_parse_tparams(p, &tp_s, &tp_c) }
+        pr_skip_nl(p)
+        pr_expect(p, TK_LB, "'{'")
+        pr_skip_nl(p)
+        let mut fids = Vec<i32>::new(8)
+        while pr_peek(p).kind != TK_RB && pr_peek(p).kind != TK_EOF {
+            let m_const = pr_match(p, TK_CONST)
+            let mut m_async: bool = false
+            if !m_const { m_async = pr_match(p, TK_ASYNC) }
+            let fid = pr_parse_fn_sig(p, false, target_name, tp_s, tp_c, false, Str::from_cstr(""))
+            pr_skip_nl(p)
+            let bd = pr_parse_block(p)
+            unsafe {
+                p.ast.fns.data[fid].is_const = m_const
+                p.ast.fns.data[fid].is_async = m_async
+                p.ast.fns.data[fid].body = bd
+            }
+            fids.push(fid)
+            pr_skip_nl(p)
+        }
+        pr_expect(p, TK_RB, "'}'")
+        let did = pr_new_decl(p, DK_IMPL, cur.span, target_name)
+        unsafe {
+            p.ast.decls.data[did].trait_name = tr_name
+            p.ast.decls.data[did].tp_start = tp_s
+            p.ast.decls.data[did].tp_count = tp_c
+            let es: i32 = p.ast.fn_ids.count() as i32
+            let ec: usize = fids.count()
+            let mut i: usize = 0
+            while i < ec { p.ast.fn_ids.push(fids.get(i)); i += 1 }
+            p.ast.decls.data[did].ext_start = es
+            p.ast.decls.data[did].ext_count = ec as i32
+        }
+        fids.free()
+        return did
+    }
+
+    if pr_match(p, TK_ASYNC) {
+        if pr_peek(p).kind != TK_FN {
+            unsafe { diag_err(p.reg, p.pool, pr_peek(p).span, Str::from_cstr("expected 'fn' after 'async'")) }
+        }
+        let fid = pr_parse_fn_sig(p, false, Str::from_cstr(""), 0, 0, false, Str::from_cstr(""))
+        pr_skip_nl(p)
+        let bd = pr_parse_block(p)
+        unsafe {
+            p.ast.fns.data[fid].is_async = true
+            p.ast.fns.data[fid].body = bd
+        }
+        let did = pr_new_decl(p, DK_FN, cur.span, Str::from_cstr(""))
+        unsafe {
+            p.ast.decls.data[did].name = p.ast.fns.get(fid as usize).name
+            p.ast.decls.data[did].fn_id = fid
+        }
+        return did
+    }
+
+    if cur.kind == TK_FN {
+        let fid = pr_parse_fn_sig(p, false, Str::from_cstr(""), 0, 0, false, Str::from_cstr(""))
+        pr_skip_nl(p)
+        let bd = pr_parse_block(p)
+        unsafe { p.ast.fns.data[fid].body = bd }
+        let did = pr_new_decl(p, DK_FN, cur.span, Str::from_cstr(""))
+        unsafe {
+            p.ast.decls.data[did].name = p.ast.fns.get(fid as usize).name
+            p.ast.decls.data[did].fn_id = fid
+        }
+        return did
+    }
+
+    unsafe {
+        let msg = pool_cat3(p.pool, Str::from_cstr("expected top-level declaration (fn, struct, extern, import), got '"), cur.text, Str::from_cstr("'"))
+        diag_err(p.reg, p.pool, cur.span, msg)
+        pr_adv(p)
+    }
+    return pr_new_decl(p, DK_CONST, cur.span, Str::from_cstr("$err"))
+}

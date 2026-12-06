@@ -1,0 +1,81 @@
+import "std/mem"
+import "std/str"
+import "std/compress"
+import "std/ws"
+import "std/engine"
+import "std/scene"
+import "std/test"
+
+fn classify(score: i64) -> i64 {
+    return if score >= 90 { 4 } else if score >= 80 { 3 } else if score >= 70 { 2 } else { 1 }
+}
+
+fn main() -> i32 {
+    // 1. Value if-expressions + chained else-if
+    let a: i64 = 42
+    let b: i64 = 17
+    let mx: i64 = if a > b { a } else { b }
+    let mn: i64 = if a < b { a } else { b }
+    assert_eq_i64(mx, 42, "if-expression max == 42")
+    assert_eq_i64(mn, 17, "if-expression min == 17")
+    assert_eq_i64(classify(95), 4, "Chained if/else-if expression (95 -> 4)")
+    assert_eq_i64(classify(83), 3, "Chained if/else-if expression (83 -> 3)")
+    assert_eq_i64(classify(60), 1, "Chained if/else-if expression (60 -> 1)")
+
+    // 2. IEEE 802.3 CRC32 + Lossless LZSS Compression / Decompression
+    let c32: u32 = crc32_str(Str::from_cstr("123456789"))
+    assert_eq_u64(c32 as u64, 0xCBF43926, "IEEE 802.3 CRC32('123456789') == 0xCBF43926")
+
+    let mut arena = arena_new(65536)
+    defer arena_free(&arena)
+    let mut sb = StrBuilder::in_arena(&arena, 2048)
+    let mut rep: usize = 0
+    while rep < 12 {
+        sb.push_cstr("NEXUS_UNIVERSAL_COMPUTING_PLATFORM_v7.3.0|")
+        rep += 1
+    }
+    let orig = sb.as_str()
+    let mut compressed = lzss_compress(orig)
+    defer compressed.free()
+    assert_true(compressed.count() < orig.len() / 4, "LZSS achieved >4x lossless compression ratio")
+    let restored = lzss_decompress(&arena, &compressed)
+    assert_true(restored.eq(orig), "LZSS decompress matches original byte-for-byte with CRC32 verified")
+
+    // 3. RFC 4648 Base64 + RFC 6455 WebSocket Handshake + Masked Frame Codec
+    assert_true(base64_encode(&arena, Str::from_cstr("foobar")).eq(Str::from_cstr("Zm9vYmFy")), "RFC 4648 Base64('foobar')")
+    assert_true(base64_encode(&arena, Str::from_cstr("foob")).eq(Str::from_cstr("Zm9vYg==")), "RFC 4648 Base64('foob')")
+    assert_true(base64_decode(&arena, Str::from_cstr("Zm9vYmFy")).eq(Str::from_cstr("foobar")), "RFC 4648 Base64 decode")
+
+    let ws_acc = ws_accept_key(&arena, Str::from_cstr("dGhlIHNhbXBsZSBub25jZQ=="))
+    assert_true(ws_acc.eq(Str::from_cstr("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")),
+                "RFC 6455 Sec 1.3 WebSocket Sec-WebSocket-Accept exact vector")
+
+    let payload = Str::from_cstr("{\"event\":\"tick\",\"engine\":\"NEXUS\"}")
+    let mut wframe = ws_encode_frame(1, payload, true, 0x37FA213D)
+    defer wframe.free()
+    let decoded_ws = ws_decode_frame(&arena, &wframe)
+    assert_true(decoded_ws.eq(payload), "RFC 6455 masked WebSocket frame round-trip")
+
+    // 4. Game Scene: Particle Emitter + TileMap Sliding Collision Solver
+    let mut ps = ParticleEmitter::new(16)
+    defer ps.free()
+    ps.emit(50.0, 50.0, 20.0, -10.0, 1.0, 56, 189, 248)
+    ps.emit(60.0, 50.0, -15.0, -5.0, 0.2, 250, 204, 21)
+    ps.step(0.5, 40.0)
+    assert_eq_u64(ps.alive_count() as u64, 1, "ParticleEmitter expired short-lived particle")
+
+    let mut eng = Engine3D::new_headless(128, 128)
+    defer eng.free()
+    eng.clear(eng_rgb(10, 15, 28))
+    ps.render_to(&eng)
+
+    let mut tmap = TileMap::new(10, 10, 16.0)
+    defer tmap.free()
+    tmap.set_solid(3, 2, true) // Wall at x=[48..64), y=[32..48)
+    // Move player from (30, 34) by dx=+25 (hits wall!), dy=+4 (slides cleanly along Y!)
+    let mv = tmap.move_slide(30.0, 34.0, 25.0, 4.0, 12.0, 12.0)
+    assert_true(mv.hit_x && !mv.hit_y, "TileMap AABB axis-separated wall slide (blocked X, slid Y)")
+    assert_near_f64(mv.x, 30.0, 0.001, "TileMap X stopped before solid tile")
+    assert_near_f64(mv.y, 38.0, 0.001, "TileMap Y slid smoothly")
+    return 0
+}

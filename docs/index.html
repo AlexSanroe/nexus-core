@@ -1,0 +1,884 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>NEXUS v10.0.0 Docs</title><style>body{background:#0b1120;color:#e2e8f0;font-family:system-ui,sans-serif;max-width:960px;margin:32px auto;padding:0 20px}h1{color:#38bdf8}h2{color:#7dd3fc;border-bottom:1px solid #1e293b;padding-bottom:6px;margin-top:28px}pre{background:#0f172a;padding:12px;border-radius:8px;overflow:auto;font-size:13px;color:#cbd5e1}</style></head><body><h1>NEXUS v10.0.0 Standard Library Reference</h1>
+<h2>std/ai.nx</h2><pre>// NEXUS v4.0.0 -- NEXUS AI (Trainable Neural Network + Backpropagation + Ternary Quantization)
+fn ai_exp(x: f64) -&gt; f64 {
+// Range reduction: exp(x) = (exp(x/16))^16
+fn ai_sigmoid(x: f64) -&gt; f64 {
+fn ai_relu(x: f64) -&gt; f64 {
+// 2-Input -&gt; 4-Hidden -&gt; 1-Output Trainable MLP (Pure NEXUS, Zero External Libraries)
+struct Mlp241 {
+impl Mlp241 {
+fn new() -&gt; Mlp241 {
+fn forward(self, x0: f64, x1: f64) -&gt; f64 {
+fn train_step(mut self, x0: f64, x1: f64, target: f64, lr: f64) -&gt; f64 {
+// SGD weight updates
+// 1-Bit / Ternary Quantization ({-1, 0, +1}) for Ultra-Fast Integer-ALU Inference
+fn ai_quantize_ternary(weights: slice&lt;f64&gt;, out_q: ptr&lt;i8&gt;, threshold: f64) {
+fn ai_ternary_dot(q_weights: ptr&lt;i8&gt;, inputs: ptr&lt;i32&gt;, n: usize) -&gt; i64 {
+</pre>
+<h2>std/async.nx</h2><pre>// NEXUS Standard Library: Zero-GC Cooperative Async Task Scheduler
+struct AsyncTask {
+struct Executor {
+impl Executor {
+fn new() -&gt; Executor {
+fn spawn(mut self, poll_fn: fn(ptr&lt;void&gt;, i64) -&gt; bool, ctx: ptr&lt;void&gt;) {
+fn run(mut self) -&gt; i64 {
+fn free(mut self) {
+</pre>
+<h2>std/autograd.nx</h2><pre>// NEXUS v6.0.0 -- Subsystem 20: Dynamic Reverse-Mode Autograd + Adam + BitNet b1.58 Packed Ternary Engine
+fn ag_abs(x: f64) -&gt; f64 { if x &lt; 0.0 { return -x } return x }
+fn ag_sqrt(x: f64) -&gt; f64 {
+fn ag_exp(x: f64) -&gt; f64 {
+fn ag_sigmoid_s(x: f64) -&gt; f64 { return 1.0 / (1.0 + ag_exp(-x)) }
+fn ag_alloc_f64(n: usize) -&gt; ptr&lt;f64&gt; {
+struct AgNode {
+struct Tape {
+impl Tape {
+fn new() -&gt; Tape {
+fn alloc_node(mut self, rows: usize, cols: usize, op: i32, p0: i64, p1: i64, req_grad: bool) -&gt; usize {
+fn tensor(mut self, rows: usize, cols: usize, req_grad: bool) -&gt; usize {
+fn set(mut self, id: usize, idx: usize, val: f64) {
+fn get(self, id: usize, idx: usize) -&gt; f64 {
+fn grad_at(self, id: usize, idx: usize) -&gt; f64 {
+fn matmul(mut self, a_id: usize, b_id: usize) -&gt; usize {
+fn add_bias(mut self, x_id: usize, b_id: usize) -&gt; usize {
+fn add(mut self, a_id: usize, b_id: usize) -&gt; usize {
+fn mul(mut self, a_id: usize, b_id: usize) -&gt; usize {
+fn relu(mut self, x_id: usize) -&gt; usize {
+// BitNet b1.58 Squared ReLU activation: max(0, x)^2
+fn relu2(mut self, x_id: usize) -&gt; usize {
+fn sigmoid(mut self, x_id: usize) -&gt; usize {
+fn mse_loss(mut self, pred_id: usize, tgt_id: usize) -&gt; usize {
+fn zero_grad(mut self) {
+fn backward(mut self, loss_id: usize) {
+fn adam_step(mut self, lr: f64) {
+// Free transient forward/backward nodes while keeping leaf parameter nodes [0..keep)
+fn truncate(mut self, keep: usize) {
+fn free(mut self) {
+// BitNet b1.58 Absmean 2-Bit Packed Ternary Layer (4 weights/byte -&gt; 16x compression vs FP32)
+// Encoding per 2 bits: 0 = 0, 1 = +1, 2 = -1
+struct BitLinear {
+impl BitLinear {
+fn from_f64(out_dim: usize, in_dim: usize, w: ptr&lt;f64&gt;) -&gt; BitLinear {
+// Multiplication-free ternary GEMV: inner loop uses ONLY additions &amp; subtractions
+fn matvec(self, x: ptr&lt;f64&gt;, y: ptr&lt;f64&gt;) {
+fn free(mut self) {
+</pre>
+<h2>std/bridge.nx</h2><pre>// NEXUS v3.0.0 Standard Library: Polyglot Runtime Bridge (C++ Native DLL FFI + Python + JS/Node + PHP + Shell)
+fn _popen(cmd: ptr&lt;u8&gt;, mode: ptr&lt;u8&gt;) -&gt; ptr&lt;void&gt;
+fn _pclose(pipe: ptr&lt;void&gt;) -&gt; i32
+fn fgetc(stream: ptr&lt;void&gt;) -&gt; i32
+fn system(cmd: ptr&lt;u8&gt;) -&gt; i32
+fn LoadLibraryA(path: ptr&lt;u8&gt;) -&gt; ptr&lt;void&gt;
+fn GetProcAddress(mod: ptr&lt;void&gt;, sym: ptr&lt;u8&gt;) -&gt; ptr&lt;void&gt;
+fn FreeLibrary(mod: ptr&lt;void&gt;) -&gt; i32
+fn bridge_cstr(s: Str) -&gt; ptr&lt;u8&gt; {
+fn bridge_exec(arena: ptr&lt;Arena&gt;, cmd: Str) -&gt; Str {
+fn bridge_has_tool(tool_name: Str) -&gt; bool {
+// Execute live JavaScript (Node.js) and capture output into NEXUS
+fn js_eval(arena: ptr&lt;Arena&gt;, js_code: Str) -&gt; Str {
+// Execute live Python and capture output into NEXUS
+fn py_eval(arena: ptr&lt;Arena&gt;, py_code: Str) -&gt; Str {
+// Execute live PHP and capture output into NEXUS
+fn php_eval(arena: ptr&lt;Arena&gt;, php_code: Str) -&gt; Str {
+// Compile &amp; run live C++ code via g++ and capture output into NEXUS
+fn cpp_eval(arena: ptr&lt;Arena&gt;, cpp_code: Str) -&gt; Str {
+// Compile live C++ source into a native Windows DLL for direct in-process FFI calls
+fn cpp_compile_dll(cpp_code: Str, dll_path: Str) -&gt; bool {
+fn dll_load(path: Str) -&gt; ptr&lt;void&gt; {
+fn dll_symbol(lib: ptr&lt;void&gt;, name: Str) -&gt; ptr&lt;void&gt; {
+fn dll_unload(lib: ptr&lt;void&gt;) {
+</pre>
+<h2>std/cli.nx</h2><pre>// NEXUS Standard Library: Command-Line Argument &amp; Flag Parser
+fn GetCommandLineA() -&gt; ptr&lt;u8&gt;
+struct CliArgs {
+impl CliArgs {
+fn parse_line(line: Str) -&gt; CliArgs {
+fn from_os() -&gt; CliArgs {
+fn len(self) -&gt; usize { return self.items.count() }
+fn at(self, idx: usize) -&gt; Str { return self.items.get(idx) }
+fn has_flag(self, flag: Str) -&gt; bool {
+fn get_opt(self, flag: Str, fallback: Str) -&gt; Str {
+fn free(mut self) {
+</pre>
+<h2>std/compress.nx</h2><pre>// NEXUS v7.3.0 -- Subsystem 9/22: IEEE 802.3 CRC32 + Lossless LZSS Sliding-Window Compression (NXLZ)
+fn crc32_bytes(data: ptr&lt;u8&gt;, len: usize) -&gt; u32 {
+fn crc32_str(s: Str) -&gt; u32 {
+fn lz_push_u32(out: ptr&lt;Vec&lt;u8&gt;&gt;, v: u32) {
+fn lz_read_u32(buf: ptr&lt;Vec&lt;u8&gt;&gt;, off: usize) -&gt; u32 {
+fn lz_flush_lits(out: ptr&lt;Vec&lt;u8&gt;&gt;, lits: ptr&lt;Vec&lt;u8&gt;&gt;) {
+// Lossless LZSS Compressor -&gt; NXLZ Container (Header: "NXLZ" + orig_len + IEEE CRC32)
+fn lzss_compress(src: Str) -&gt; Vec&lt;u8&gt; {
+// Lossless LZSS Decompressor with strict length + CRC32 verification
+fn lzss_decompress(arena: ptr&lt;Arena&gt;, comp: ptr&lt;Vec&lt;u8&gt;&gt;) -&gt; Str {
+</pre>
+<h2>std/crypto.nx</h2><pre>// NEXUS v7.2.0 -- Subsystem 15: Cryptography (FIPS 180-4 SHA-256 + RFC 2104 HMAC-SHA256 + RFC 8439 ChaCha20)
+fn rotr32(x: u32, n: u32) -&gt; u32 { return (x &gt;&gt; n) | (x &lt;&lt; (32 - n)) }
+fn rotl32(x: u32, n: u32) -&gt; u32 { return (x &lt;&lt; n) | (x &gt;&gt; (32 - n)) }
+fn hex_nibble(v: u8) -&gt; u8 {
+fn ct_eq(a: Str, b: Str) -&gt; bool {
+fn sha256_raw(msg: Str, out32: ptr&lt;u8&gt;) {
+fn bytes_to_hex(arena: ptr&lt;Arena&gt;, raw: ptr&lt;u8&gt;, len: usize) -&gt; Str {
+fn sha256_hex(arena: ptr&lt;Arena&gt;, msg: Str) -&gt; Str {
+// RFC 2104 HMAC-SHA256
+fn hmac_sha256_hex(arena: ptr&lt;Arena&gt;, key: Str, msg: Str) -&gt; Str {
+// RFC 8439 ChaCha20 Stream Cipher
+fn chacha_ld_le32(p: ptr&lt;u8&gt;, off: usize) -&gt; u32 {
+fn chacha_qr(st: ptr&lt;u32&gt;, ai: usize, bi: usize, ci: usize, di: usize) {
+fn chacha20_block(key32: ptr&lt;u8&gt;, counter: u32, nonce12: ptr&lt;u8&gt;, out64: ptr&lt;u8&gt;) {
+fn chacha20_xor(key32: ptr&lt;u8&gt;, counter: u32, nonce12: ptr&lt;u8&gt;, inp: ptr&lt;u8&gt;, out: ptr&lt;u8&gt;, len: usize) {
+</pre>
+<h2>std/data.nx</h2><pre>// NEXUS v4.0.0 -- NEXUS Data (Statistics, Regression, CSV &amp; SVG Visualization)
+fn data_sqrt(x: f64) -&gt; f64 {
+fn data_mean(xs: slice&lt;f64&gt;) -&gt; f64 {
+fn data_variance(xs: slice&lt;f64&gt;) -&gt; f64 {
+fn data_stddev(xs: slice&lt;f64&gt;) -&gt; f64 {
+struct LinReg {
+fn data_linreg(xs: slice&lt;f64&gt;, ys: slice&lt;f64&gt;) -&gt; LinReg {
+fn data_csv_split_row(line: Str) -&gt; Vec&lt;Str&gt; {
+// Generates a real standalone SVG bar chart file openable in any browser
+fn data_save_bar_svg(path: ptr&lt;u8&gt;, title: Str, vals: slice&lt;f64&gt;) -&gt; bool {
+</pre>
+<h2>std/db.nx</h2><pre>// NEXUS v6.0.0 -- Subsystem 21: Typed Indexed Relational Database (O(1) PK Index + JOIN + ORDER BY + 4KB Binary Pages)
+struct DbVal {
+impl DbVal {
+fn int(v: i64) -&gt; DbVal { return DbVal { kind: DB_INT, ival: v, fval: v as f64, sval: Str::from_cstr("") } }
+fn flt(v: f64) -&gt; DbVal { return DbVal { kind: DB_FLOAT, ival: v as i64, fval: v, sval: Str::from_cstr("") } }
+fn txt(s: Str) -&gt; DbVal { return DbVal { kind: DB_TEXT, ival: 0, fval: 0.0, sval: s } }
+fn db_cmp_val(a: DbVal, b: DbVal) -&gt; i32 {
+fn db_eval_pred(a: DbVal, op: i32, b: DbVal) -&gt; bool {
+fn db_push_u32(out: ptr&lt;Vec&lt;u8&gt;&gt;, v: u32) {
+fn db_push_u64(out: ptr&lt;Vec&lt;u8&gt;&gt;, v: u64) {
+fn db_read_u32(data: Str, off: usize) -&gt; u32 {
+fn db_read_u64(data: Str, off: usize) -&gt; u64 {
+struct JoinPair {
+struct DbTable {
+impl DbTable {
+fn new(name: Str) -&gt; DbTable {
+fn intern(mut self, s: Str) -&gt; Str {
+fn add_col(mut self, cname: Str, ctype: i32) {
+fn insert_row(mut self, vals: slice&lt;DbVal&gt;) -&gt; usize {
+fn cell(self, row: usize, col: usize) -&gt; DbVal {
+fn find_by_pk(self, pk: i64) -&gt; i64 {
+fn filter(self, col: usize, op: i32, rhs: DbVal) -&gt; Vec&lt;usize&gt; {
+fn sort_rows(self, rows: ptr&lt;Vec&lt;usize&gt;&gt;, col: usize, desc: bool) {
+fn agg_sum(self, rows: ptr&lt;Vec&lt;usize&gt;&gt;, col: usize) -&gt; f64 {
+// Write 4KB page-aligned binary database file with FNV-1a integrity checksum
+fn save_pages(self, path: ptr&lt;u8&gt;) -&gt; bool {
+// Page Header: Magic "NXDB" (4B) + Version (4B) + nCols (4B) + nLiveRows (4B) + Checksum placeholder (8B)
+// Column schemas
+// Row records
+// Pad to 4096-byte page boundary
+// Compute FNV-1a 64-bit checksum over bytes [24..end)
+// Patch checksum at bytes 16..23
+fn load_pages(mut self, path: ptr&lt;u8&gt;) -&gt; bool {
+// Verify checksum
+fn free(mut self) {
+fn db_inner_join(left: ptr&lt;DbTable&gt;, lcol: usize, right: ptr&lt;DbTable&gt;, rcol: usize) -&gt; Vec&lt;JoinPair&gt; {
+</pre>
+<h2>std/dyn.nx</h2><pre>// NEXUS v3.0.0 Standard Library: Dynamic Typing Runtime (Python/JS/PHP-style Dyn)
+struct DynPool {
+impl DynPool {
+fn new(cap_bytes: usize) -&gt; DynPool {
+fn alloc(mut self, n: usize) -&gt; ptr&lt;void&gt; {
+fn copy_str(mut self, s: Str) -&gt; Str {
+fn free(mut self) {
+struct Dyn {
+struct DynList {
+struct DynDict {
+fn dyn_nil() -&gt; Dyn {
+fn dyn_push_cstr(out: ptr&lt;Vec&lt;u8&gt;&gt;, s: ptr&lt;u8&gt;) {
+fn dyn_push_str(out: ptr&lt;Vec&lt;u8&gt;&gt;, s: Str) {
+fn dyn_push_i64(out: ptr&lt;Vec&lt;u8&gt;&gt;, val: i64) {
+fn dyn_push_f64(out: ptr&lt;Vec&lt;u8&gt;&gt;, val: f64) {
+fn dyn_write_repr(out: ptr&lt;Vec&lt;u8&gt;&gt;, v: Dyn, as_json: bool) {
+impl Dyn {
+fn nil() -&gt; Dyn { return dyn_nil() }
+fn from_bool(b: bool) -&gt; Dyn {
+fn from_int(i: i64) -&gt; Dyn {
+fn from_float(f: f64) -&gt; Dyn {
+fn from_str(s: Str) -&gt; Dyn {
+fn list(pool: ptr&lt;DynPool&gt;) -&gt; Dyn {
+fn dict(pool: ptr&lt;DynPool&gt;) -&gt; Dyn {
+fn type_name(self) -&gt; Str {
+fn as_i64(self) -&gt; i64 {
+fn as_f64(self) -&gt; f64 {
+fn as_str(self) -&gt; Str { return self.sval }
+fn is_truthy(self) -&gt; bool {
+fn len(self) -&gt; usize {
+fn push(self, pool: ptr&lt;DynPool&gt;, val: Dyn) {
+fn at(self, idx: usize) -&gt; Dyn {
+fn set(self, pool: ptr&lt;DynPool&gt;, key: Str, val: Dyn) {
+fn get(self, key: Str) -&gt; Dyn {
+fn to_str(self, pool: ptr&lt;DynPool&gt;) -&gt; Str {
+fn to_json(self, pool: ptr&lt;DynPool&gt;) -&gt; Str {
+fn add(self, pool: ptr&lt;DynPool&gt;, other: Dyn) -&gt; Dyn {
+</pre>
+<h2>std/engine.nx</h2><pre>// NEXUS v6.0.0 -- Subsystems 18 &amp; 19: Real-Time Interactive 2D/3D Rasterizer + Z-Buffer + Win32 GDI Blitter
+struct NxBitmapInfoHeader {
+fn GetDC(hwnd: ptr&lt;void&gt;) -&gt; ptr&lt;void&gt;
+fn ReleaseDC(hwnd: ptr&lt;void&gt;, hdc: ptr&lt;void&gt;) -&gt; i32
+fn PeekMessageA(msg: ptr&lt;NxMsg&gt;, hwnd: ptr&lt;void&gt;, fmin: u32, fmax: u32, remove: u32) -&gt; i32
+fn GetAsyncKeyState(vkey: i32) -&gt; i16
+fn StretchDIBits(hdc: ptr&lt;void&gt;, dx: i32, dy: i32, dw: i32, dh: i32,
+struct Vec3f {
+fn eng_cos(x: f64) -&gt; f64 { return media_sin(x + 1.5707963267948966) }
+fn eng_rot_y(v: Vec3f, a: f64) -&gt; Vec3f {
+fn eng_rot_x(v: Vec3f, a: f64) -&gt; Vec3f {
+fn eng_rgb(r: u8, g: u8, b: u8) -&gt; u32 {
+struct Engine3D {
+impl Engine3D {
+fn new_headless(w: usize, h: usize) -&gt; Engine3D {
+fn new_window(title: ptr&lt;u8&gt;, w: usize, h: usize) -&gt; Engine3D {
+fn clear(mut self, color: u32) {
+fn plot(mut self, x: i64, y: i64, z: f32, color: u32) {
+fn draw_line(mut self, x0: i64, y0: i64, x1: i64, y1: i64, z: f32, color: u32) {
+// Z-buffered filled 3D triangle rasterizer (barycentric half-space test)
+fn draw_tri_3d(mut self, a: Vec3f, b: Vec3f, c: Vec3f, color: u32) {
+fn draw_cube(mut self, angle_y: f64, angle_x: f64, cam_z: f64) {
+// 6 faces (12 depth-buffered triangles)
+fn poll_events(mut self) -&gt; bool {
+fn present(self) {
+fn save_bmp(self, path: ptr&lt;u8&gt;) -&gt; bool {
+fn free(mut self) {
+</pre>
+<h2>std/fs.nx</h2><pre>// NEXUS Standard Library: Native File System I/O (Direct C ABI, Zero GC)
+fn fopen(path: ptr&lt;u8&gt;, mode: ptr&lt;u8&gt;) -&gt; ptr&lt;void&gt;
+fn fclose(f: ptr&lt;void&gt;) -&gt; i32
+fn fseek(f: ptr&lt;void&gt;, offset: i32, origin: i32) -&gt; i32
+fn ftell(f: ptr&lt;void&gt;) -&gt; i32
+fn fread(buf: ptr&lt;void&gt;, size: usize, count: usize, f: ptr&lt;void&gt;) -&gt; usize
+fn fwrite(buf: ptr&lt;void&gt;, size: usize, count: usize, f: ptr&lt;void&gt;) -&gt; usize
+fn fs_exists(path: ptr&lt;u8&gt;) -&gt; bool {
+fn fs_write_file(path: ptr&lt;u8&gt;, data: Str) -&gt; bool {
+fn fs_read_file(arena: ptr&lt;Arena&gt;, path: ptr&lt;u8&gt;) -&gt; Str {
+</pre>
+<h2>std/game.nx</h2><pre>// NEXUS v4.0.0 -- NEXUS Games (2D RigidBody Physics, AABB Collisions, ECS World &amp; Rasterizer)
+struct Entity2D {
+fn aabb_overlaps(a: Entity2D, b: Entity2D) -&gt; bool {
+struct GameWorld {
+impl GameWorld {
+fn new(w: f64, h: f64, gravity: f64) -&gt; GameWorld {
+fn spawn(mut self, e: Entity2D) -&gt; usize {
+fn step(mut self, dt: f64) {
+fn render_to(self, img: ptr&lt;Image&gt;) {
+fn free(mut self) {
+</pre>
+<h2>std/gc.nx</h2><pre>// NEXUS v10.0.0 -- Automatic Tracing Mark-and-Sweep Garbage Collector + Dynamic Value System
+struct GcVal {
+impl GcVal {
+fn nil() -&gt; GcVal            { return GcVal { tag: GC_NIL,   ival: 0, fval: 0.0, obj_id: 0 } }
+fn bool_v(b: bool) -&gt; GcVal  { return GcVal { tag: GC_BOOL,  ival: if b { 1 } else { 0 }, fval: 0.0, obj_id: 0 } }
+fn int_v(v: i64) -&gt; GcVal    { return GcVal { tag: GC_INT,   ival: v, fval: v as f64, obj_id: 0 } }
+fn float_v(v: f64) -&gt; GcVal  { return GcVal { tag: GC_FLOAT, ival: v as i64, fval: v, obj_id: 0 } }
+fn obj_v(id: usize) -&gt; GcVal { return GcVal { tag: GC_OBJ,   ival: 0, fval: 0.0, obj_id: id } }
+fn is_truthy(self) -&gt; bool {
+fn as_f64(self) -&gt; f64 {
+struct GcObj {
+fn gc_empty_obj() -&gt; GcObj {
+fn gc_release_obj_mem(obj: ptr&lt;GcObj&gt;) {
+struct GcHeap {
+impl GcHeap {
+fn new() -&gt; GcHeap { return GcHeap::new_with_threshold(64) }
+fn new_with_threshold(thresh: usize) -&gt; GcHeap {
+fn push_root(mut self, v: GcVal) -&gt; usize {
+fn set_root(mut self, idx: usize, v: GcVal) { if idx &lt; self.roots.count() { self.roots.set(idx, v) } }
+fn get_root(self, idx: usize) -&gt; GcVal { return if idx &lt; self.roots.count() { self.roots.get(idx) } else { GcVal::nil() } }
+fn root_count(self) -&gt; usize { return self.roots.count() }
+fn pop_roots(mut self, to_len: usize) { while self.roots.count() &gt; to_len { self.roots.pop() } }
+fn mark_obj(mut self, id: usize) {
+fn collect(mut self) -&gt; usize {
+fn alloc_slot(mut self, obj: GcObj) -&gt; usize {
+fn new_str(mut self, s: Str) -&gt; GcVal {
+fn new_list(mut self) -&gt; GcVal {
+fn new_map(mut self) -&gt; GcVal {
+fn obj_kind(self, v: GcVal) -&gt; i32 {
+fn type_name(self, v: GcVal) -&gt; Str {
+fn as_str(self, v: GcVal) -&gt; Str {
+fn list_len(self, v: GcVal) -&gt; usize {
+fn list_push(mut self, list_v: GcVal, item: GcVal) {
+fn list_pop(mut self, list_v: GcVal) -&gt; GcVal {
+fn list_get(self, list_v: GcVal, idx: usize) -&gt; GcVal {
+fn list_set(mut self, list_v: GcVal, idx: usize, val: GcVal) {
+fn map_set(mut self, map_v: GcVal, key: Str, val: GcVal) {
+fn map_get(self, map_v: GcVal, key: Str) -&gt; GcVal {
+fn map_keys(mut self, map_v: GcVal) -&gt; GcVal {
+fn val_len(self, v: GcVal) -&gt; usize {
+fn fmt_val(self, sb: ptr&lt;StrBuilder&gt;, v: GcVal, depth: i32) {
+fn to_str(self, arena: ptr&lt;Arena&gt;, v: GcVal) -&gt; Str {
+fn dyn_add(mut self, a: GcVal, b: GcVal) -&gt; GcVal {
+fn dyn_eq(self, a: GcVal, b: GcVal) -&gt; bool {
+fn drop(mut self) {
+</pre>
+<h2>std/gl.nx</h2><pre>// NEXUS Standard Library: Native Hardware-Accelerated OpenGL 3D GPU Engine
+fn wglCreateContext(hdc: ptr&lt;void&gt;) -&gt; ptr&lt;void&gt;
+fn wglMakeCurrent(hdc: ptr&lt;void&gt;, hglrc: ptr&lt;void&gt;) -&gt; i32
+fn wglDeleteContext(hglrc: ptr&lt;void&gt;) -&gt; i32
+fn glViewport(x: i32, y: i32, w: i32, h: i32) -&gt; void
+fn glMatrixMode(mode: u32) -&gt; void
+fn glLoadIdentity() -&gt; void
+fn glFrustum(left: f64, right: f64, bottom: f64, top: f64, znear: f64, zfar: f64) -&gt; void
+fn glEnable(cap: u32) -&gt; void
+fn glDisable(cap: u32) -&gt; void
+fn glBlendFunc(sfactor: u32, dfactor: u32) -&gt; void
+fn glShadeModel(mode: u32) -&gt; void
+fn glClearColor(r: f32, g: f32, b: f32, a: f32) -&gt; void
+fn glClear(mask: u32) -&gt; void
+fn glPushMatrix() -&gt; void
+fn glPopMatrix() -&gt; void
+fn glTranslatef(x: f32, y: f32, z: f32) -&gt; void
+fn glRotatef(angle: f32, x: f32, y: f32, z: f32) -&gt; void
+fn glScalef(x: f32, y: f32, z: f32) -&gt; void
+fn glLineWidth(w: f32) -&gt; void
+fn glBegin(mode: u32) -&gt; void
+fn glEnd() -&gt; void
+fn glColor3f(r: f32, g: f32, b: f32) -&gt; void
+fn glColor4f(r: f32, g: f32, b: f32, a: f32) -&gt; void
+fn glNormal3f(nx: f32, ny: f32, nz: f32) -&gt; void
+fn glVertex3f(x: f32, y: f32, z: f32) -&gt; void
+fn glLightfv(light: u32, pname: u32, params: ptr&lt;f32&gt;) -&gt; void
+fn glMaterialf(face: u32, pname: u32, param: f32) -&gt; void
+fn glMaterialfv(face: u32, pname: u32, params: ptr&lt;f32&gt;) -&gt; void
+fn glColorMaterial(face: u32, mode: u32) -&gt; void
+struct GlWindow {
+fn gl_window_create(title: ptr&lt;u8&gt;, w: i32, h: i32) -&gt; GlWindow {
+fn gl_window_destroy(win: ptr&lt;GlWindow&gt;) {
+fn gl_set_perspective(fov_deg: f64, aspect: f64, znear: f64, zfar: f64) {
+fn gl_draw_cube(s: f32) {
+// Front (+Z)
+// Back (-Z)
+// Top (+Y)
+// Bottom (-Y)
+// Right (+X)
+// Left (-X)
+fn gl_draw_octahedron(r: f32) {
+// Upper 4 faces
+// Lower 4 faces
+</pre>
+<h2>std/gl_shader.nx</h2><pre>// NEXUS Standard Library: Modern Programmable OpenGL 3.3+ GLSL Shader &amp; VAO/VBO Engine
+fn printf(fmt: ptr&lt;u8&gt;, ...) -&gt; i32
+fn wglGetProcAddress(name: ptr&lt;u8&gt;) -&gt; ptr&lt;void&gt;
+fn glGetString(name: u32) -&gt; ptr&lt;u8&gt;
+fn glDrawArrays(mode: u32, first: i32, count: i32) -&gt; void
+struct GlProcs {
+fn gl_load_proc(name: ptr&lt;u8&gt;) -&gt; ptr&lt;void&gt; {
+fn gl_procs_load() -&gt; GlProcs {
+fn gl_compile_shader(g: ptr&lt;GlProcs&gt;, kind: u32, src: ptr&lt;u8&gt;) -&gt; u32 {
+fn gl_build_program(g: ptr&lt;GlProcs&gt;, vs_src: ptr&lt;u8&gt;, fs_src: ptr&lt;u8&gt;) -&gt; u32 {
+</pre>
+<h2>std/gpu.nx</h2><pre>// NEXUS v7.2.0 -- Subsystem 12: GPU Compute Engine (WebGPU WGSL + OpenGL GLSL 430 Shader Emitter + Multi-Thread Dispatch)
+struct ComputeKernel {
+impl ComputeKernel {
+fn new(name: Str, workgroup_x: u32, expr_body: Str) -&gt; ComputeKernel {
+fn emit_wgsl(self, arena: ptr&lt;Arena&gt;) -&gt; Str {
+fn emit_glsl430(self, arena: ptr&lt;Arena&gt;) -&gt; Str {
+// Parallel Multi-Thread Compute Tile Job (GEMM C[m x n] = A[m x k] * B[k x n])
+struct GemmJob {
+fn gpu_gemm_worker(arg: ptr&lt;void&gt;) -&gt; u32 {
+fn gpu_parallel_gemm(a: ptr&lt;f64&gt;, b: ptr&lt;f64&gt;, c: ptr&lt;f64&gt;, m: usize, k: usize, n: usize, workers: usize) {
+</pre>
+<h2>std/gui.nx</h2><pre>// NEXUS v4.0.0 -- NEXUS Desktop GUI Framework (Direct Native Win32 user32.dll ABI)
+struct NxWndClassExA {
+struct NxMsg {
+fn GetModuleHandleA(name: ptr&lt;u8&gt;) -&gt; ptr&lt;void&gt;
+fn RegisterClassExA(wc: ptr&lt;NxWndClassExA&gt;) -&gt; u16
+fn CreateWindowExA(ex_style: u32, cls: ptr&lt;u8&gt;, title: ptr&lt;u8&gt;, style: u32,
+fn ShowWindow(hwnd: ptr&lt;void&gt;, cmd: i32) -&gt; i32
+fn UpdateWindow(hwnd: ptr&lt;void&gt;) -&gt; i32
+fn DestroyWindow(hwnd: ptr&lt;void&gt;) -&gt; i32
+fn GetMessageA(msg: ptr&lt;NxMsg&gt;, hwnd: ptr&lt;void&gt;, fmin: u32, fmax: u32) -&gt; i32
+fn TranslateMessage(msg: ptr&lt;NxMsg&gt;) -&gt; i32
+fn DispatchMessageA(msg: ptr&lt;NxMsg&gt;) -&gt; i64
+fn DefWindowProcA(hwnd: ptr&lt;void&gt;, msg: u32, wp: u64, lp: i64) -&gt; i64
+fn PostQuitMessage(code: i32) -&gt; void
+fn MessageBoxA(hwnd: ptr&lt;void&gt;, text: ptr&lt;u8&gt;, cap: ptr&lt;u8&gt;, utype: u32) -&gt; i32
+fn gui_default_proc(hwnd: ptr&lt;void&gt;, msg: u32, wp: u64, lp: i64) -&gt; i64 {
+fn gui_create_window(cls_name: ptr&lt;u8&gt;, title: ptr&lt;u8&gt;, w: i32, h: i32) -&gt; ptr&lt;void&gt; {
+fn gui_add_button(parent: ptr&lt;void&gt;, label: ptr&lt;u8&gt;, x: i32, y: i32, w: i32, h: i32, id: usize) -&gt; ptr&lt;void&gt; {
+fn gui_run_loop(hwnd: ptr&lt;void&gt;) {
+</pre>
+<h2>std/hardware.nx</h2><pre>// NEXUS v4.0.0 -- NEXUS Hardware &amp; Robotics (PID Control, Kinematics, GPIO &amp; FPGA Verilog HDL Synthesis)
+fn hw_cos(x: f64) -&gt; f64 {
+// Closed-Loop Robotics PID Controller
+struct PidController {
+impl PidController {
+fn new(kp: f64, ki: f64, kd: f64, out_min: f64, out_max: f64) -&gt; PidController {
+fn update(mut self, setpoint: f64, measured: f64, dt: f64) -&gt; f64 {
+// 2-Link Planar Robotic Arm Forward Kinematics
+struct ArmPos {
+fn robot_fk_2link(l1: f64, l2: f64, theta1: f64, theta2: f64) -&gt; ArmPos {
+// 32-Pin Microcontroller GPIO Register Bank
+struct GpioBank {
+impl GpioBank {
+fn new() -&gt; GpioBank { return GpioBank { dir_mask: 0, out_reg: 0 } }
+fn set_output(mut self, pin: u32) {
+fn write_pin(mut self, pin: u32, high: bool) {
+fn read_pin(self, pin: u32) -&gt; bool {
+// FPGA Hardware Description Language (Synthesizable Verilog .v Emitter)
+struct RtlModule {
+impl RtlModule {
+fn new(name: Str) -&gt; RtlModule {
+fn add_port(mut self, decl: Str) { self.ports.push(decl) }
+fn add_assign(mut self, expr: Str) { self.assigns.push(expr) }
+fn add_seq(mut self, stmt: Str) { self.seq_lines.push(stmt) }
+fn emit_verilog(self, arena: ptr&lt;Arena&gt;) -&gt; Str {
+fn free(mut self) {
+</pre>
+<h2>std/http.nx</h2><pre>// NEXUS Standard Library: High-Level HTTP/1.1 Request Parser, Router &amp; Client
+struct HttpRequest {
+fn http_find_sub(hay: Str, needle: Str) -&gt; i64 {
+fn http_parse_request(raw: Str) -&gt; HttpRequest {
+fn http_route(req: HttpRequest, method: Str, path: Str) -&gt; bool {
+fn http_build_response(arena: ptr&lt;Arena&gt;, code: i32, status: Str, ctype: Str, body: Str) -&gt; Str {
+fn http_send_json(sock: u64, arena: ptr&lt;Arena&gt;, code: i32, status: Str, json_body: Str) {
+fn http_send_text(sock: u64, arena: ptr&lt;Arena&gt;, code: i32, status: Str, text_body: Str) {
+fn http_response_body(raw_resp: Str) -&gt; Str {
+fn http_get_localhost(arena: ptr&lt;Arena&gt;, port: u16, path: Str) -&gt; Str {
+</pre>
+<h2>std/intmap.nx</h2><pre>// NEXUS Standard Library: Zero-Cost Monomorphized HashMap (IntMap&lt;V&gt;)
+fn im_hash_u64(k: i64) -&gt; u64 {
+// states: 0 = empty, 1 = occupied, 2 = tombstone
+struct IntMap&lt;V&gt; {
+impl IntMap&lt;V&gt; {
+fn new(initial_cap: usize) -&gt; IntMap&lt;V&gt; {
+fn set(mut self, key: i64, val: V) {
+fn has(self, key: i64) -&gt; bool {
+fn get(self, key: i64, fallback: V) -&gt; V {
+fn remove(mut self, key: i64) -&gt; bool {
+fn count(self) -&gt; usize {
+fn free(mut self) {
+</pre>
+<h2>std/iter.nx</h2><pre>// NEXUS v7.4.0 -- Subsystem 9: Higher-Order Functional Pipelines (map, filter, reduce, any, all, sort_by)
+fn map_i64(src: slice&lt;i64&gt;, f: fn(i64) -&gt; i64) -&gt; Vec&lt;i64&gt; {
+fn filter_i64(src: slice&lt;i64&gt;, pred: fn(i64) -&gt; bool) -&gt; Vec&lt;i64&gt; {
+fn reduce_i64(src: slice&lt;i64&gt;, init: i64, f: fn(i64, i64) -&gt; i64) -&gt; i64 {
+fn any_i64(src: slice&lt;i64&gt;, pred: fn(i64) -&gt; bool) -&gt; bool {
+fn all_i64(src: slice&lt;i64&gt;, pred: fn(i64) -&gt; bool) -&gt; bool {
+fn sort_by_i64(v: ptr&lt;Vec&lt;i64&gt;&gt;, before: fn(i64, i64) -&gt; bool) {
+fn map_f64(src: slice&lt;f64&gt;, f: fn(f64) -&gt; f64) -&gt; Vec&lt;f64&gt; {
+fn reduce_f64(src: slice&lt;f64&gt;, init: f64, f: fn(f64, f64) -&gt; f64) -&gt; f64 {
+</pre>
+<h2>std/json.nx</h2><pre>// NEXUS Standard Library: Zero-GC Arena-Pooled JSON Parser &amp; Serializer
+struct JsonPool {
+impl JsonPool {
+fn new(cap_bytes: usize) -&gt; JsonPool {
+fn alloc(mut self, n: usize) -&gt; ptr&lt;void&gt; {
+fn free(mut self) {
+struct JsonVal {
+fn json_null() -&gt; JsonVal {
+impl JsonVal {
+fn is_null(self) -&gt; bool { return self.kind == JSON_NULL }
+fn as_bool(self) -&gt; bool { return self.bval }
+fn as_i64(self) -&gt; i64 { return self.ival }
+fn as_f64(self) -&gt; f64 {
+fn as_str(self) -&gt; Str { return self.sval }
+fn len(self) -&gt; usize { return self.count }
+fn at(self, idx: usize) -&gt; JsonVal {
+fn has(self, key: Str) -&gt; bool {
+fn get(self, key: Str) -&gt; JsonVal {
+struct JsonParser {
+fn jp_skip_ws(p: ptr&lt;JsonParser&gt;) {
+fn jp_parse_str_raw(p: ptr&lt;JsonParser&gt;) -&gt; Str {
+fn jp_parse_number(p: ptr&lt;JsonParser&gt;) -&gt; JsonVal {
+fn jp_parse_value(p: ptr&lt;JsonParser&gt;) -&gt; JsonVal {
+fn json_parse(pool: ptr&lt;JsonPool&gt;, text: Str) -&gt; JsonVal {
+fn js_push_cstr(out: ptr&lt;Vec&lt;u8&gt;&gt;, s: ptr&lt;u8&gt;) {
+fn js_push_str(out: ptr&lt;Vec&lt;u8&gt;&gt;, s: Str) {
+fn js_push_i64(out: ptr&lt;Vec&lt;u8&gt;&gt;, val: i64) {
+fn js_write_val(out: ptr&lt;Vec&lt;u8&gt;&gt;, v: JsonVal) {
+fn json_stringify(pool: ptr&lt;JsonPool&gt;, v: JsonVal) -&gt; Str {
+</pre>
+<h2>std/llm.nx</h2><pre>// NEXUS v7.4.0 -- Subsystem 20: Transformer LLM Primitives (RMSNorm, Softmax, Causal Self-Attention, Tokenizer)
+fn llm_sqrt(x: f64) -&gt; f64 {
+fn llm_exp(x: f64) -&gt; f64 {
+// Numerically Stable Softmax
+fn llm_softmax(x: ptr&lt;f64&gt;, out: ptr&lt;f64&gt;, n: usize) {
+// LLaMA / BitNet RMSNorm: out[i] = (x[i] / sqrt(mean(x^2) + eps)) * weight[i]
+fn llm_rmsnorm(x: ptr&lt;f64&gt;, weight: ptr&lt;f64&gt;, out: ptr&lt;f64&gt;, dim: usize, eps: f64) {
+// Causal Scaled Dot-Product Self-Attention: Attention(Q, K, V) = softmax(mask(Q K^T / sqrt(d))) V
+// Shapes: Q, K, V, out = [seq_len x d_head]; optional attn_out = [seq_len x seq_len]
+fn llm_causal_attention(q: ptr&lt;f64&gt;, k: ptr&lt;f64&gt;, v: ptr&lt;f64&gt;, out: ptr&lt;f64&gt;,
+// Greedy Longest-Match Subword/Word Tokenizer (ID 0 = &lt;UNK&gt;)
+struct SimpleTokenizer {
+impl SimpleTokenizer {
+fn new() -&gt; SimpleTokenizer {
+fn add_token(mut self, tok: Str) -&gt; i64 {
+fn encode(self, text: Str) -&gt; Vec&lt;i64&gt; {
+fn decode(self, arena: ptr&lt;Arena&gt;, ids: ptr&lt;Vec&lt;i64&gt;&gt;) -&gt; Str {
+fn free(mut self) { self.vocab.free() }
+</pre>
+<h2>std/map.nx</h2><pre>// NEXUS Standard Library: Zero-Cost Monomorphized String HashMap StrMap&lt;V&gt;
+fn strmap_hash(s: Str) -&gt; u64 {
+struct StrMap&lt;V&gt; {
+impl StrMap&lt;V&gt; {
+fn new(initial_cap: usize) -&gt; StrMap&lt;V&gt; {
+fn set(mut self, key: Str, val: V) {
+fn has(self, key: Str) -&gt; bool {
+fn get(self, key: Str, fallback: V) -&gt; V {
+fn remove(mut self, key: Str) -&gt; bool {
+fn count(self) -&gt; usize {
+fn free(mut self) {
+</pre>
+<h2>std/math.nx</h2><pre>// NEXUS v8.0.0 -- Subsystem 9: Scientific &amp; Engineering Mathematics Library (Pure NEXUS, Zero libm)
+fn math_abs(x: f64) -&gt; f64 { return if x &lt; 0.0 { -x } else { x } }
+fn math_min(a: f64, b: f64) -&gt; f64 { return if a &lt; b { a } else { b } }
+fn math_max(a: f64, b: f64) -&gt; f64 { return if a &gt; b { a } else { b } }
+fn math_clamp(x: f64, lo: f64, hi: f64) -&gt; f64 { return if x &lt; lo { lo } else if x &gt; hi { hi } else { x } }
+fn math_lerp(a: f64, b: f64, t: f64) -&gt; f64 { return a + (b - a) * t }
+fn math_floor(x: f64) -&gt; f64 {
+fn math_ceil(x: f64) -&gt; f64 {
+fn math_sqrt(x: f64) -&gt; f64 {
+fn math_exp(x: f64) -&gt; f64 {
+fn math_ln(x: f64) -&gt; f64 {
+// atanh series: ln(v) = 2 * (u + u^3/3 + u^5/5 + ...), u = (v-1)/(v+1)
+fn math_pow(base: f64, exp: f64) -&gt; f64 {
+fn math_sin(x: f64) -&gt; f64 {
+fn math_cos(x: f64) -&gt; f64 { return math_sin(x + MATH_HALF_PI) }
+fn math_tan(x: f64) -&gt; f64 {
+fn math_atan_unit(z: f64) -&gt; f64 {
+// Accurate on |z| &lt;= 1 using identity reduction: atan(z) = 2 * atan(z / (1 + sqrt(1 + z^2)))
+fn math_atan(x: f64) -&gt; f64 {
+fn math_atan2(y: f64, x: f64) -&gt; f64 {
+</pre>
+<h2>std/media.nx</h2><pre>// NEXUS v4.0.0 -- NEXUS Media (2D Raster Image / BMP Writer + 16-bit PCM WAV Audio Synthesizer + WinMM)
+fn PlaySoundA(psz_sound: ptr&lt;u8&gt;, hmod: ptr&lt;void&gt;, fdw_sound: u32) -&gt; i32
+fn media_sin(x: f64) -&gt; f64 {
+fn media_push_u16(out: ptr&lt;Vec&lt;u8&gt;&gt;, v: u16) {
+fn media_push_u32(out: ptr&lt;Vec&lt;u8&gt;&gt;, v: u32) {
+// 2D RGBA Image Buffer + Real Windows BMP File Exporter
+struct Image {
+impl Image {
+fn new(w: usize, h: usize) -&gt; Image {
+fn set_pixel(mut self, x: i64, y: i64, r: u8, g: u8, b: u8) {
+fn fill(mut self, r: u8, g: u8, b: u8) {
+fn fill_rect(mut self, rx: i64, ry: i64, rw: i64, rh: i64, r: u8, g: u8, b: u8) {
+fn fill_circle(mut self, cx: i64, cy: i64, rad: i64, r: u8, g: u8, b: u8) {
+fn save_bmp(self, path: ptr&lt;u8&gt;) -&gt; bool {
+// BITMAPFILEHEADER (14 bytes)
+// BITMAPINFOHEADER (40 bytes)
+// Bottom-up BGR rows
+fn free(mut self) {
+// 16-bit Mono PCM Audio Synthesizer + Real WAV Exporter
+struct AudioTrack {
+impl AudioTrack {
+fn new(sample_rate: u32) -&gt; AudioTrack {
+fn push_tone(mut self, freq_hz: f64, duration_sec: f64, amp: f64) {
+fn save_wav(self, path: ptr&lt;u8&gt;) -&gt; bool {
+// RIFF WAVE header
+fn free(mut self) {
+fn audio_play_wav(path: ptr&lt;u8&gt;) -&gt; bool {
+</pre>
+<h2>std/mem.nx</h2><pre>// NEXUS Standard Library: Deterministic Arena Allocator (Zero GC)
+fn malloc(size: usize) -&gt; ptr&lt;void&gt;
+fn free(p: ptr&lt;void&gt;) -&gt; void
+fn memset(dst: ptr&lt;void&gt;, val: i32, n: usize) -&gt; ptr&lt;void&gt;
+struct Arena {
+fn arena_new(cap: usize) -&gt; Arena {
+fn arena_alloc(a: ptr&lt;Arena&gt;, size: usize, align: usize) -&gt; ptr&lt;void&gt; {
+fn arena_reset(a: ptr&lt;Arena&gt;) {
+fn arena_free(a: ptr&lt;Arena&gt;) {
+</pre>
+<h2>std/net.nx</h2><pre>// NEXUS Standard Library: Native TCP/IP Networking (Direct Winsock2 ABI, Zero Wrappers)
+struct WsaData {
+struct SockAddrIn {
+fn WSAStartup(ver: u16, data: ptr&lt;WsaData&gt;) -&gt; i32
+fn WSACleanup() -&gt; i32
+fn socket(af: i32, stype: i32, proto: i32) -&gt; u64
+fn setsockopt(s: u64, level: i32, optname: i32, optval: ptr&lt;u8&gt;, optlen: i32) -&gt; i32
+fn bind(s: u64, addr: ptr&lt;SockAddrIn&gt;, namelen: i32) -&gt; i32
+fn listen(s: u64, backlog: i32) -&gt; i32
+fn accept(s: u64, addr: ptr&lt;SockAddrIn&gt;, addrlen: ptr&lt;i32&gt;) -&gt; u64
+fn connect(s: u64, addr: ptr&lt;SockAddrIn&gt;, namelen: i32) -&gt; i32
+fn send(s: u64, buf: ptr&lt;u8&gt;, len: i32, flags: i32) -&gt; i32
+fn recv(s: u64, buf: ptr&lt;u8&gt;, len: i32, flags: i32) -&gt; i32
+fn closesocket(s: u64) -&gt; i32
+fn htons(hostshort: u16) -&gt; u16
+fn net_init() -&gt; bool {
+fn net_cleanup() {
+fn net_tcp_listen(port: u16) -&gt; u64 {
+fn net_accept(server_sock: u64) -&gt; u64 {
+fn net_tcp_connect_localhost(port: u16) -&gt; u64 {
+fn net_send_str(s: u64, msg: Str) -&gt; i32 {
+fn net_recv_buf(s: u64, buf: ptr&lt;u8&gt;, cap: i32) -&gt; i32 {
+fn net_close(s: u64) {
+</pre>
+<h2>std/option.nx</h2><pre>// NEXUS Standard Library: Zero-Cost Monomorphized Option&lt;T&gt; &amp; Result&lt;T, E&gt;
+fn abort() -&gt; void
+struct Option&lt;T&gt; {
+impl Option&lt;T&gt; {
+fn some(v: T) -&gt; Option&lt;T&gt; {
+fn none() -&gt; Option&lt;T&gt; {
+fn is_some(self) -&gt; bool {
+fn is_none(self) -&gt; bool {
+fn unwrap(self) -&gt; T {
+fn unwrap_or(self, fallback: T) -&gt; T {
+struct Result&lt;T, E&gt; {
+impl Result&lt;T, E&gt; {
+fn ok(v: T) -&gt; Result&lt;T, E&gt; {
+fn err(e: E) -&gt; Result&lt;T, E&gt; {
+fn is_ok(self) -&gt; bool {
+fn is_err(self) -&gt; bool {
+fn unwrap(self) -&gt; T {
+fn unwrap_err(self) -&gt; E {
+fn unwrap_or(self, fallback: T) -&gt; T {
+</pre>
+<h2>std/rand.nx</h2><pre>// NEXUS v8.0.0 -- Subsystem 9: Deterministic SplitMix64 PRNG + Uniform / Gaussian (Box-Muller) Distributions
+struct Rng {
+impl Rng {
+fn seed(s: u64) -&gt; Rng {
+fn next_u64(mut self) -&gt; u64 {
+fn next_range(mut self, lo: i64, hi_excl: i64) -&gt; i64 {
+// Uniform f64 in [0.0, 1.0)
+fn next_f64(mut self) -&gt; f64 {
+// Standard Normal N(0, 1) via Box-Muller Transform
+fn next_normal(mut self) -&gt; f64 {
+</pre>
+<h2>std/regex.nx</h2><pre>// NEXUS v7.4.0 -- Subsystem 9: Backtracking NFA Regular Expression Engine (^ $ . * + ? [a-z] [^...] \d \w \s)
+struct RegexMatch {
+fn rx_is_digit(c: u8) -&gt; bool { return c &gt;= '0' &amp;&amp; c &lt;= '9' }
+fn rx_is_word(c: u8) -&gt; bool {
+fn rx_is_space(c: u8) -&gt; bool { return c == 32 || c == 9 || c == 10 || c == 13 }
+fn rx_atom_len(pat: Str, pi: usize) -&gt; usize {
+fn rx_atom_matches(pat: Str, pi: usize, alen: usize, ch: u8) -&gt; bool {
+fn rx_match_here(pat: Str, pi: usize, text: Str, ti: usize) -&gt; i64 {
+fn regex_find_span(pat: Str, text: Str) -&gt; RegexMatch {
+fn regex_find(pat: Str, text: Str) -&gt; i64 {
+fn regex_match(pat: Str, text: Str) -&gt; bool {
+fn regex_full_match(pat: Str, text: Str) -&gt; bool {
+</pre>
+<h2>std/scene.nx</h2><pre>// NEXUS v7.3.0 -- Subsystem 19: Game Scene Systems (Particle Emitter + TileMap AABB Collision Solver)
+struct Particle {
+struct ParticleEmitter {
+impl ParticleEmitter {
+fn new(cap: usize) -&gt; ParticleEmitter {
+fn emit(mut self, x: f64, y: f64, vx: f64, vy: f64, life: f64, r: u8, g: u8, b: u8) {
+fn step(mut self, dt: f64, gravity: f64) {
+fn alive_count(self) -&gt; usize {
+fn render_to(self, eng: ptr&lt;Engine3D&gt;) {
+fn free(mut self) { self.items.free() }
+struct MoveRes {
+struct TileMap {
+impl TileMap {
+fn new(cols: usize, rows: usize, tile_sz: f64) -&gt; TileMap {
+fn set_solid(mut self, c: usize, r: usize, solid: bool) {
+fn is_solid(self, c: i64, r: i64) -&gt; bool {
+fn overlaps_solid(self, x: f64, y: f64, w: f64, h: f64) -&gt; bool {
+// Axis-separated AABB sliding movement solver
+fn move_slide(self, x: f64, y: f64, dx: f64, dy: f64, w: f64, h: f64) -&gt; MoveRes {
+fn free(mut self) {
+</pre>
+<h2>std/simple.nx</h2><pre>// NEXUS v4.0.0 -- NEXUS Simple (Zero-Boilerplate Beginner Helpers)
+fn show(msg: ptr&lt;u8&gt;) {
+fn show_str(s: Str) {
+fn show_int(v: i64) {
+fn show_float(v: f64) {
+fn show_bool(v: bool) {
+</pre>
+<h2>std/sql.nx</h2><pre>// NEXUS v3.0.0 Standard Library: Built-In Embedded Relational SQL Engine
+// Supports: CREATE TABLE, INSERT INTO, SELECT [* | cols] [WHERE col = val], UPDATE, DELETE, DROP TABLE, Disk Save/Load, JSON export
+struct SqlPool {
+impl SqlPool {
+fn new(cap_bytes: usize) -&gt; SqlPool {
+fn intern(mut self, s: Str) -&gt; Str {
+fn free(mut self) {
+fn sql_lower_byte(c: u8) -&gt; u8 {
+fn sql_eq_ci(a: Str, b: Str) -&gt; bool {
+fn sql_is_ident(c: u8) -&gt; bool {
+fn sql_tokenize(sql: Str) -&gt; Vec&lt;Str&gt; {
+struct SqlTable {
+impl SqlTable {
+fn col_index(self, cname: Str) -&gt; i64 {
+fn free(mut self) {
+struct SqlResult {
+fn sql_push_bytes(out: ptr&lt;Vec&lt;u8&gt;&gt;, s: Str) {
+impl SqlResult {
+fn empty(ok: bool, affected: i64) -&gt; SqlResult {
+fn get(self, row: usize, col: usize) -&gt; Str {
+fn to_json(self, pool: ptr&lt;SqlPool&gt;) -&gt; Str {
+fn free(mut self) {
+struct SqlDb {
+impl SqlDb {
+fn open() -&gt; SqlDb {
+fn find_table(self, name: Str) -&gt; i64 {
+fn exec(mut self, sql: Str) -&gt; SqlResult {
+// CREATE TABLE &lt;name&gt; (col1, col2, ...)
+// DROP TABLE &lt;name&gt;
+// INSERT INTO &lt;name&gt; VALUES (v1, v2, ...)
+// SELECT &lt;* | c1, c2&gt; FROM &lt;name&gt; [WHERE col = val]
+// UPDATE &lt;name&gt; SET col = val [WHERE wcol = wval]
+// DELETE FROM &lt;name&gt; [WHERE wcol = wval]
+fn save(self, path: ptr&lt;u8&gt;) -&gt; bool {
+fn load(mut self, path: ptr&lt;u8&gt;) -&gt; bool {
+fn close(mut self) {
+</pre>
+<h2>std/str.nx</h2><pre>// NEXUS Standard Library: Zero-Copy Str View + Arena-Backed StrBuilder (Zero GC)
+fn printf(fmt: ptr&lt;u8&gt;, ...) -&gt; i32
+struct Str {
+impl Str {
+fn from_cstr(c: ptr&lt;u8&gt;) -&gt; Str {
+fn from_slice(s: slice&lt;u8&gt;) -&gt; Str {
+fn len(self) -&gt; usize {
+fn is_empty(self) -&gt; bool {
+fn at(self, i: usize) -&gt; u8 {
+fn sub(self, lo: usize, hi: usize) -&gt; Str {
+fn eq(self, other: Str) -&gt; bool {
+fn starts_with(self, prefix: Str) -&gt; bool {
+fn contains(self, needle: Str) -&gt; bool {
+fn trim(self) -&gt; Str {
+fn println(self) {
+struct StrBuilder {
+impl StrBuilder {
+fn in_arena(arena: ptr&lt;Arena&gt;, cap: usize) -&gt; StrBuilder {
+fn push_byte(mut self, b: u8) {
+fn push_str(mut self, s: Str) {
+fn push_cstr(mut self, c: ptr&lt;u8&gt;) {
+fn push_i64(mut self, value: i64) {
+fn as_str(self) -&gt; Str {
+fn as_cstr(mut self) -&gt; ptr&lt;u8&gt; {
+</pre>
+<h2>std/sync.nx</h2><pre>// NEXUS v7.1.0 -- Subsystem 8: Native OS Concurrency (Mutex, Semaphore, Thread-Safe Blocking Channel)
+fn InitializeCriticalSection(cs: ptr&lt;void&gt;) -&gt; void
+fn EnterCriticalSection(cs: ptr&lt;void&gt;) -&gt; void
+fn LeaveCriticalSection(cs: ptr&lt;void&gt;) -&gt; void
+fn DeleteCriticalSection(cs: ptr&lt;void&gt;) -&gt; void
+fn CreateSemaphoreA(attrs: ptr&lt;void&gt;, init_cnt: i32, max_cnt: i32, name: ptr&lt;u8&gt;) -&gt; ptr&lt;void&gt;
+fn ReleaseSemaphore(sem: ptr&lt;void&gt;, rel_cnt: i32, prev_cnt: ptr&lt;i32&gt;) -&gt; i32
+fn WaitForSingleObjectEx(h: ptr&lt;void&gt;, ms: u32, alertable: i32) -&gt; u32
+// Heap-pinned Win32 CRITICAL_SECTION (never moves in memory even if struct is copied/returned)
+struct Mutex {
+impl Mutex {
+fn new() -&gt; Mutex {
+fn lock(self) {
+fn unlock(self) {
+fn free(mut self) {
+struct Semaphore {
+impl Semaphore {
+fn new(init_cnt: i32, max_cnt: i32) -&gt; Semaphore {
+fn acquire(self) {
+fn release(self, count: i32) {
+fn free(mut self) {
+// Bounded Thread-Safe Blocking MPMC Ring-Buffer Channel (Zero Busy-Wait)
+struct ChannelI64 {
+impl ChannelI64 {
+fn new(cap: usize) -&gt; ChannelI64 {
+fn send(mut self, val: i64) {
+fn recv(mut self) -&gt; i64 {
+fn free(mut self) {
+</pre>
+<h2>std/tensor.nx</h2><pre>// NEXUS Standard Library: Native Contiguous f32 Tensor Compute Engine (Zero GC, -O3 Native)
+struct Tensor2D {
+fn tensor_alloc(arena: ptr&lt;Arena&gt;, rows: usize, cols: usize) -&gt; Tensor2D {
+fn tensor_fill_pattern(t: Tensor2D, scale: f32, bias: f32) {
+// Cache-friendly i-k-j row-major matrix multiplication: C = A * B
+fn tensor_matmul(a: Tensor2D, b: Tensor2D, out: Tensor2D) {
+fn tensor_relu(t: Tensor2D) {
+fn tensor_checksum(t: Tensor2D) -&gt; f64 {
+</pre>
+<h2>std/test.nx</h2><pre>// NEXUS Standard Library: Built-In Test Assertions
+fn exit(code: i32) -&gt; void
+fn assert_true(cond: bool, msg: ptr&lt;u8&gt;) {
+fn assert_eq_i64(actual: i64, expected: i64, msg: ptr&lt;u8&gt;) {
+fn assert_eq_u64(actual: u64, expected: u64, msg: ptr&lt;u8&gt;) {
+fn assert_near_f64(actual: f64, expected: f64, eps: f64, msg: ptr&lt;u8&gt;) {
+</pre>
+<h2>std/thread.nx</h2><pre>// NEXUS Standard Library: Native Multi-Core OS Threading (Win32 kernel32 ABI)
+struct SystemInfo {
+fn CreateThread(sec: ptr&lt;void&gt;, stack_size: usize,
+fn WaitForSingleObject(handle: ptr&lt;void&gt;, ms: u32) -&gt; u32
+fn CloseHandle(handle: ptr&lt;void&gt;) -&gt; i32
+fn GetSystemInfo(info: ptr&lt;SystemInfo&gt;) -&gt; void
+fn thread_cpu_count() -&gt; usize {
+fn thread_spawn(entry: fn(ptr&lt;void&gt;) -&gt; u32, arg: ptr&lt;void&gt;) -&gt; ptr&lt;void&gt; {
+fn thread_join(handle: ptr&lt;void&gt;) {
+</pre>
+<h2>std/time.nx</h2><pre>// NEXUS Standard Library: High-Resolution Monotonic Clock (Win32 QPC + Tick64)
+fn GetTickCount64() -&gt; u64
+fn QueryPerformanceCounter(out: ptr&lt;i64&gt;) -&gt; i32
+fn QueryPerformanceFrequency(out: ptr&lt;i64&gt;) -&gt; i32
+fn time_ms() -&gt; u64 {
+fn time_us() -&gt; u64 {
+fn time_sec() -&gt; f64 {
+</pre>
+<h2>std/tls.nx</h2><pre>// NEXUS Standard Library: Native HTTPS / TLS 1.2 &amp; 1.3 Client (Direct WinHTTP ABI)
+fn WinHttpOpen(agent: ptr&lt;u16&gt;, access_type: u32, proxy: ptr&lt;u16&gt;, bypass: ptr&lt;u16&gt;, flags: u32) -&gt; ptr&lt;void&gt;
+fn WinHttpConnect(session: ptr&lt;void&gt;, host: ptr&lt;u16&gt;, port: u16, reserved: u32) -&gt; ptr&lt;void&gt;
+fn WinHttpOpenRequest(conn: ptr&lt;void&gt;, verb: ptr&lt;u16&gt;, path: ptr&lt;u16&gt;, ver: ptr&lt;u16&gt;, ref_hdr: ptr&lt;u16&gt;, accept: ptr&lt;void&gt;, flags: u32) -&gt; ptr&lt;void&gt;
+fn WinHttpSendRequest(req: ptr&lt;void&gt;, hdrs: ptr&lt;u16&gt;, hdr_len: u32, opt: ptr&lt;void&gt;, opt_len: u32, total_len: u32, ctx: usize) -&gt; i32
+fn WinHttpReceiveResponse(req: ptr&lt;void&gt;, reserved: ptr&lt;void&gt;) -&gt; i32
+fn WinHttpQueryDataAvailable(req: ptr&lt;void&gt;, avail: ptr&lt;u32&gt;) -&gt; i32
+fn WinHttpReadData(req: ptr&lt;void&gt;, buf: ptr&lt;u8&gt;, to_read: u32, read_out: ptr&lt;u32&gt;) -&gt; i32
+fn WinHttpCloseHandle(h: ptr&lt;void&gt;) -&gt; i32
+fn tls_to_wide(s: Str) -&gt; ptr&lt;u16&gt; {
+fn tls_self_check() -&gt; bool {
+fn https_get(arena: ptr&lt;Arena&gt;, host: Str, path: Str) -&gt; Str {
+</pre>
+<h2>std/vec.nx</h2><pre>// NEXUS Standard Library: Zero-Cost Monomorphized Generic Dynamic Array Vec&lt;T&gt;
+fn realloc(p: ptr&lt;void&gt;, size: usize) -&gt; ptr&lt;void&gt;
+struct Vec&lt;T&gt; {
+impl Vec&lt;T&gt; {
+fn new(initial_cap: usize) -&gt; Vec&lt;T&gt; {
+fn push(mut self, val: T) {
+fn get(self, idx: usize) -&gt; T {
+fn set(mut self, idx: usize, val: T) {
+fn pop(mut self) -&gt; T {
+fn count(self) -&gt; usize {
+fn as_slice(self) -&gt; slice&lt;T&gt; {
+fn free(mut self) {
+</pre>
+<h2>std/wasm_mem.nx</h2><pre>// NEXUS Standard Library: Zero-Dependency WebAssembly Linear-Memory Heap Allocator
+// Linear memory layout: [0..1KB reserved] [1KB..64KB strings] [64KB..128KB stack] [128KB..4MB heap]
+struct WasmHeap {
+impl WasmHeap {
+fn init() -&gt; WasmHeap {
+fn alloc(mut self, bytes: usize) -&gt; ptr&lt;u8&gt; {
+fn reset(mut self) {
+fn used(self) -&gt; usize {
+</pre>
+<h2>std/web.nx</h2><pre>// NEXUS v3.0.0 Standard Library: Full-Stack Web Engine (Backend Router + PHP-Style SSR Templates + HTML/CSS/JS)
+fn web_path_only(raw_path: Str) -&gt; Str {
+fn web_query_param(raw_path: Str, key: Str, fallback: Str) -&gt; Str {
+// PHP-style &amp; Mustache dynamic template renderer: supports BOTH &lt;?nx var ?&gt; and {{ var }}
+fn tpl_render(arena: ptr&lt;Arena&gt;, tpl: Str, ctx: ptr&lt;StrMap&lt;Str&gt;&gt;) -&gt; Str {
+// Match {{ key }}
+// Match PHP-style &lt;?nx key ?&gt;
+fn web_html_page(arena: ptr&lt;Arena&gt;, title: Str, css: Str, body: Str, js: Str) -&gt; Str {
+fn http_send_html(sock: u64, arena: ptr&lt;Arena&gt;, code: i32, status: Str, html: Str) {
+fn http_send_css(sock: u64, arena: ptr&lt;Arena&gt;, css: Str) {
+fn http_send_js(sock: u64, arena: ptr&lt;Arena&gt;, js: Str) {
+</pre>
+<h2>std/win32.nx</h2><pre>// NEXUS Standard Library: Direct Win32 Windowing &amp; Input ABI (Zero Wrappers)
+struct WinMsg {
+struct WinRect {
+struct PixelFormatDescriptor {
+fn CreateWindowExA(ex_style: u32, cls: ptr&lt;u8&gt;, title: ptr&lt;u8&gt;, style: u32,
+fn DestroyWindow(hwnd: ptr&lt;void&gt;) -&gt; i32
+fn IsWindow(hwnd: ptr&lt;void&gt;) -&gt; i32
+fn GetDC(hwnd: ptr&lt;void&gt;) -&gt; ptr&lt;void&gt;
+fn ReleaseDC(hwnd: ptr&lt;void&gt;, hdc: ptr&lt;void&gt;) -&gt; i32
+fn GetClientRect(hwnd: ptr&lt;void&gt;, rect: ptr&lt;WinRect&gt;) -&gt; i32
+fn PeekMessageA(msg: ptr&lt;WinMsg&gt;, hwnd: ptr&lt;void&gt;, fmin: u32, fmax: u32, rem: u32) -&gt; i32
+fn TranslateMessage(msg: ptr&lt;WinMsg&gt;) -&gt; i32
+fn DispatchMessageA(msg: ptr&lt;WinMsg&gt;) -&gt; i64
+fn GetAsyncKeyState(vkey: i32) -&gt; i16
+fn SetWindowTextA(hwnd: ptr&lt;void&gt;, text: ptr&lt;u8&gt;) -&gt; i32
+fn ChoosePixelFormat(hdc: ptr&lt;void&gt;, pfd: ptr&lt;PixelFormatDescriptor&gt;) -&gt; i32
+fn SetPixelFormat(hdc: ptr&lt;void&gt;, fmt: i32, pfd: ptr&lt;PixelFormatDescriptor&gt;) -&gt; i32
+fn SwapBuffers(hdc: ptr&lt;void&gt;) -&gt; i32
+fn Sleep(ms: u32) -&gt; void
+fn key_down(vk: i32) -&gt; bool {
+fn win32_pump_events() {
+</pre>
+<h2>std/ws.nx</h2><pre>// NEXUS v7.3.0 -- Subsystem 14/16: RFC 4648 Base64 + FIPS 180-4 SHA-1 + RFC 6455 WebSocket Protocol
+fn ws_rotl32(x: u32, n: u32) -&gt; u32 { return (x &lt;&lt; n) | (x &gt;&gt; (32 - n)) }
+fn base64_encode_raw(arena: ptr&lt;Arena&gt;, raw: ptr&lt;u8&gt;, len: usize) -&gt; Str {
+fn base64_encode(arena: ptr&lt;Arena&gt;, s: Str) -&gt; Str {
+fn b64_val(c: u8) -&gt; i32 {
+fn base64_decode(arena: ptr&lt;Arena&gt;, b64: Str) -&gt; Str {
+// FIPS 180-4 SHA-1 (Required by RFC 6455 WebSocket Handshake)
+fn sha1_raw(msg: Str, out20: ptr&lt;u8&gt;) {
+// RFC 6455 Sec 1.3: Sec-WebSocket-Accept = Base64(SHA1(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+fn ws_accept_key(arena: ptr&lt;Arena&gt;, client_key: Str) -&gt; Str {
+// RFC 6455 Binary/Text WebSocket Frame Encoder (with optional 4-byte XOR client mask)
+fn ws_encode_frame(opcode: u8, payload: Str, masked: bool, mask_key: u32) -&gt; Vec&lt;u8&gt; {
+fn ws_decode_frame(arena: ptr&lt;Arena&gt;, frame: ptr&lt;Vec&lt;u8&gt;&gt;) -&gt; Str {
+</pre>
+</body></html>

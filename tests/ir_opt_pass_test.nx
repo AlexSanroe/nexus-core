@@ -1,0 +1,40 @@
+import "std/test"
+
+fn algebraic_and_cse(x: i64, y: i64) -> i64 {
+    let a: i64 = (x + 0) * 1
+    let b: i64 = (y - 0) | 0
+    let z: i64 = (x - x) + (y ^ y) + (x * 0)
+    let c1: i64 = (a + b) * 2
+    let c2: i64 = (b + a) * 2
+    let d1: i64 = a * 8
+    return c1 + c2 + d1 + z
+}
+
+fn unsigned_sr(v: u64) -> u64 {
+    let q: u64 = v / 16
+    let r: u64 = v % 16
+    return q * 16 + r
+}
+
+fn dead_store_and_forward(n: i64) -> i64 {
+    let mut acc: i64 = 999
+    acc = n + 5
+    acc = acc * 2
+    let copy1: i64 = acc
+    let copy2: i64 = copy1 + 0
+    return copy2
+}
+
+fn bounds_const_arr() -> i64 {
+    let arr: [i64; 4] = [10, 20, 30, 40]
+    return arr[0] + arr[1] + arr[2] + arr[3]
+}
+
+fn main() -> i32 {
+    assert_eq_i64(algebraic_and_cse(3, 5), 56, "algebraic + CSE + mul*2 + mul*8 == 56")
+    assert_eq_u64(unsigned_sr(12345), 12345, "unsigned div/mod/mul strength reduction identity")
+    assert_eq_u64(unsigned_sr(255), 255, "unsigned div/mod/mul strength reduction 255")
+    assert_eq_i64(dead_store_and_forward(7), 24, "dead store + store-to-load forwarding == 24")
+    assert_eq_i64(bounds_const_arr(), 100, "constant-index bounds check elimination == 100")
+    return 0
+}

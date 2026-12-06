@@ -1,0 +1,132 @@
+// NEXUS v3.0.0 Standard Library: Polyglot Runtime Bridge (C++ Native DLL FFI + Python + JS/Node + PHP + Shell)
+import "std/mem"
+import "std/str"
+import "std/vec"
+import "std/fs"
+
+extern "C" {
+    fn _popen(cmd: ptr<u8>, mode: ptr<u8>) -> ptr<void>
+    fn _pclose(pipe: ptr<void>) -> i32
+    fn fgetc(stream: ptr<void>) -> i32
+    fn system(cmd: ptr<u8>) -> i32
+}
+
+extern "kernel32" {
+    fn LoadLibraryA(path: ptr<u8>) -> ptr<void>
+    fn GetProcAddress(mod: ptr<void>, sym: ptr<u8>) -> ptr<void>
+    fn FreeLibrary(mod: ptr<void>) -> i32
+}
+
+fn bridge_cstr(s: Str) -> ptr<u8> {
+    let n: usize = s.len()
+    unsafe {
+        let p = malloc(n + 1) as ptr<u8>
+        for i in 0..n { p[i] = s.at(i) }
+        p[n] = 0
+        return p
+    }
+}
+
+fn bridge_exec(arena: ptr<Arena>, cmd: Str) -> Str {
+    let c_cmd = bridge_cstr(cmd)
+    unsafe {
+        defer free(c_cmd as ptr<void>)
+        let pipe = _popen(c_cmd, "r")
+        if pipe == null { return Str::from_cstr("") }
+        let mut out = Vec<u8>::new(256)
+        defer out.free()
+        while true {
+            let ch: i32 = fgetc(pipe)
+            if ch < 0 { break }
+            out.push(ch as u8)
+        }
+        _pclose(pipe)
+        let out_n: usize = out.count()
+        let mem = malloc(out_n + 1) as ptr<u8>
+        defer free(mem as ptr<void>)
+        for i in 0..out_n { mem[i] = out.get(i) }
+        mem[out_n] = 0
+        let mut sb = StrBuilder::in_arena(arena, out_n + 16)
+        sb.push_str(Str::from_slice(mem[0..out_n]))
+        return sb.as_str().trim()
+    }
+}
+
+fn bridge_has_tool(tool_name: Str) -> bool {
+    let mut arena = arena_new(1024)
+    defer arena_free(&arena)
+    let mut sb = StrBuilder::in_arena(&arena, tool_name.len() + 32)
+    sb.push_cstr("where ")
+    sb.push_str(tool_name)
+    sb.push_cstr(" >nul 2>&1")
+    let c = bridge_cstr(sb.as_str())
+    unsafe {
+        defer free(c as ptr<void>)
+        return system(c) == 0
+    }
+}
+
+// Execute live JavaScript (Node.js) and capture output into NEXUS
+fn js_eval(arena: ptr<Arena>, js_code: Str) -> Str {
+    if !fs_write_file("build\\_nx_bridge.js", js_code) { return Str::from_cstr("") }
+    return bridge_exec(arena, Str::from_cstr("node build\\_nx_bridge.js"))
+}
+
+// Execute live Python and capture output into NEXUS
+fn py_eval(arena: ptr<Arena>, py_code: Str) -> Str {
+    if !fs_write_file("build\\_nx_bridge.py", py_code) { return Str::from_cstr("") }
+    return bridge_exec(arena, Str::from_cstr("python build\\_nx_bridge.py"))
+}
+
+// Execute live PHP and capture output into NEXUS
+fn php_eval(arena: ptr<Arena>, php_code: Str) -> Str {
+    if !fs_write_file("build\\_nx_bridge.php", php_code) { return Str::from_cstr("") }
+    return bridge_exec(arena, Str::from_cstr("php build\\_nx_bridge.php"))
+}
+
+// Compile & run live C++ code via g++ and capture output into NEXUS
+fn cpp_eval(arena: ptr<Arena>, cpp_code: Str) -> Str {
+    if !fs_write_file("build\\_nx_bridge.cpp", cpp_code) { return Str::from_cstr("") }
+    unsafe {
+        let rc = system("g++ -O2 build\\_nx_bridge.cpp -o build\\_nx_bridge_cpp.exe")
+        if rc != 0 { return Str::from_cstr("") }
+    }
+    return bridge_exec(arena, Str::from_cstr("build\\_nx_bridge_cpp.exe"))
+}
+
+// Compile live C++ source into a native Windows DLL for direct in-process FFI calls
+fn cpp_compile_dll(cpp_code: Str, dll_path: Str) -> bool {
+    if !fs_write_file("build\\_nx_plugin.cpp", cpp_code) { return false }
+    let mut arena = arena_new(1024)
+    defer arena_free(&arena)
+    let mut sb = StrBuilder::in_arena(&arena, dll_path.len() + 64)
+    sb.push_cstr("g++ -O2 -shared build\\_nx_plugin.cpp -o ")
+    sb.push_str(dll_path)
+    let c = bridge_cstr(sb.as_str())
+    unsafe {
+        defer free(c as ptr<void>)
+        return system(c) == 0
+    }
+}
+
+fn dll_load(path: Str) -> ptr<void> {
+    let c = bridge_cstr(path)
+    unsafe {
+        defer free(c as ptr<void>)
+        return LoadLibraryA(c)
+    }
+}
+
+fn dll_symbol(lib: ptr<void>, name: Str) -> ptr<void> {
+    let c = bridge_cstr(name)
+    unsafe {
+        defer free(c as ptr<void>)
+        return GetProcAddress(lib, c)
+    }
+}
+
+fn dll_unload(lib: ptr<void>) {
+    unsafe {
+        if lib != null { FreeLibrary(lib) }
+    }
+}

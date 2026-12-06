@@ -1,0 +1,226 @@
+// NEXUS Standard Library: std/matrix -- 2D Linear Algebra Powered by 256-bit AVX2+FMA Tensors
+
+class Matrix {
+    fn init(rows, cols, fill) {
+        this.rows = rows
+        this.cols = cols
+        this.data = tensor_new(rows * cols, fill ?? 0.0)
+    }
+
+    fn at(r, c) {
+        return this.data[r * this.cols + c]
+    }
+
+    fn set(r, c, v) {
+        this.data[r * this.cols + c] = v
+        return this
+    }
+
+    fn copy() {
+        out = Matrix(this.rows, this.cols, 0.0)
+        n = this.rows * this.cols
+        i = 0
+        while i < n { out.data[i] = this.data[i]; i += 1 }
+        return out
+    }
+
+    fn add(other) {
+        assert(this.rows == other.rows and this.cols == other.cols, "Matrix.add dimension mismatch")
+        out = Matrix(this.rows, this.cols, 0.0)
+        out.data = tensor_add(this.data, other.data)
+        return out
+    }
+
+    fn sub(other) {
+        assert(this.rows == other.rows and this.cols == other.cols, "Matrix.sub dimension mismatch")
+        out = Matrix(this.rows, this.cols, 0.0)
+        n = this.rows * this.cols
+        i = 0
+        while i < n { out.data[i] = this.data[i] - other.data[i]; i += 1 }
+        return out
+    }
+
+    fn scale(k) {
+        out = Matrix(this.rows, this.cols, 0.0)
+        out.data = tensor_scale(this.data, k)
+        return out
+    }
+
+    fn hadamard(other) {
+        assert(this.rows == other.rows and this.cols == other.cols, "Matrix.hadamard dimension mismatch")
+        out = Matrix(this.rows, this.cols, 0.0)
+        out.data = tensor_mul(this.data, other.data)
+        return out
+    }
+
+    fn matmul(other) {
+        assert(this.cols == other.rows, "Matrix.matmul dimension mismatch")
+        out = Matrix(this.rows, other.cols, 0.0)
+        out.data = tensor_matmul(this.data, other.data, this.rows, this.cols, other.cols)
+        return out
+    }
+
+    fn transpose() {
+        out = Matrix(this.cols, this.rows, 0.0)
+        r = 0
+        while r < this.rows {
+            c = 0
+            while c < this.cols {
+                out.data[c * this.rows + r] = this.data[r * this.cols + c]
+                c += 1
+            }
+            r += 1
+        }
+        return out
+    }
+
+    fn sum() {
+        return tensor_sum(this.data)
+    }
+
+    fn frobenius_norm() {
+        return math_sqrt(tensor_dot(this.data, this.data))
+    }
+
+    fn det() {
+        assert(this.rows == this.cols, "Matrix.det requires square matrix")
+        n = this.rows
+        m = this.copy()
+        sign = 1.0
+        col = 0
+        while col < n {
+            piv = col
+            max_a = math_abs(m.at(col, col))
+            r = col + 1
+            while r < n {
+                v = math_abs(m.at(r, col))
+                if v > max_a { max_a = v; piv = r }
+                r += 1
+            }
+            if max_a < 0.000000000001 { return 0.0 }
+            if piv != col {
+                sign = -sign
+                c = 0
+                while c < n {
+                    tmp = m.at(col, c)
+                    m.set(col, c, m.at(piv, c))
+                    m.set(piv, c, tmp)
+                    c += 1
+                }
+            }
+            pv = m.at(col, col)
+            r = col + 1
+            while r < n {
+                factor = m.at(r, col) / pv
+                c = col
+                while c < n {
+                    m.set(r, c, m.at(r, c) - factor * m.at(col, c))
+                    c += 1
+                }
+                r += 1
+            }
+            col += 1
+        }
+        prod = sign
+        i = 0
+        while i < n { prod *= m.at(i, i); i += 1 }
+        return prod
+    }
+
+    fn solve(b_vec) {
+        assert(this.rows == this.cols and len(b_vec) == this.rows, "Matrix.solve requires NxN matrix and length-N vector")
+        n = this.rows
+        aug = Matrix(n, n + 1, 0.0)
+        r = 0
+        while r < n {
+            c = 0
+            while c < n { aug.set(r, c, this.at(r, c)); c += 1 }
+            aug.set(r, n, b_vec[r])
+            r += 1
+        }
+        col = 0
+        while col < n {
+            piv = col
+            max_a = math_abs(aug.at(col, col))
+            r = col + 1
+            while r < n {
+                v = math_abs(aug.at(r, col))
+                if v > max_a { max_a = v; piv = r }
+                r += 1
+            }
+            if max_a < 0.000000000001 { return nil }
+            if piv != col {
+                c = col
+                while c <= n {
+                    tmp = aug.at(col, c)
+                    aug.set(col, c, aug.at(piv, c))
+                    aug.set(piv, c, tmp)
+                    c += 1
+                }
+            }
+            pv = aug.at(col, col)
+            r = col + 1
+            while r < n {
+                factor = aug.at(r, col) / pv
+                c = col
+                while c <= n {
+                    aug.set(r, c, aug.at(r, c) - factor * aug.at(col, c))
+                    c += 1
+                }
+                r += 1
+            }
+            col += 1
+        }
+        x = tensor_new(n, 0.0)
+        i = n - 1
+        while i >= 0 {
+            s = aug.at(i, n)
+            j = i + 1
+            while j < n { s -= aug.at(i, j) * x[j]; j += 1 }
+            x[i] = s / aug.at(i, i)
+            i -= 1
+        }
+        return x
+    }
+
+    fn to_list() {
+        out = []
+        r = 0
+        while r < this.rows {
+            row = []
+            c = 0
+            while c < this.cols { list_push(row, this.at(r, c)); c += 1 }
+            list_push(out, row)
+            r += 1
+        }
+        return out
+    }
+}
+
+fn zeros(rows, cols) { return Matrix(rows, cols, 0.0) }
+fn ones(rows, cols)  { return Matrix(rows, cols, 1.0) }
+
+fn identity(n) {
+    m = Matrix(n, n, 0.0)
+    i = 0
+    while i < n { m.set(i, i, 1.0); i += 1 }
+    return m
+}
+
+fn from_list(rows, cols, flat) {
+    assert(len(flat) == rows * cols, "from_list length mismatch")
+    m = Matrix(rows, cols, 0.0)
+    i = 0
+    n = rows * cols
+    while i < n { m.data[i] = flat[i]; i += 1 }
+    return m
+}
+
+fn random(rows, cols, scale) {
+    sc = scale ?? 1.0
+    m = Matrix(rows, cols, 0.0)
+    i = 0
+    n = rows * cols
+    while i < n { m.data[i] = (math_rand() * 2.0 - 1.0) * sc; i += 1 }
+    return m
+}

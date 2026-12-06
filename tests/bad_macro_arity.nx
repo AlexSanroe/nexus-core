@@ -1,0 +1,7 @@
+macro pair_add(a, b) {
+    (a) + (b)
+}
+
+fn main() -> i32 {
+    return pair_add!(1) as i32
+}

@@ -1,0 +1,40 @@
+// NEXUS v8.0.0 -- Subsystem 9: Deterministic SplitMix64 PRNG + Uniform / Gaussian (Box-Muller) Distributions
+import "std/math"
+
+struct Rng {
+    state: u64
+}
+
+impl Rng {
+    fn seed(s: u64) -> Rng {
+        return Rng { state: if s == 0 { 0x9E3779B97F4A7C15 } else { s } }
+    }
+
+    fn next_u64(mut self) -> u64 {
+        self.state += 0x9E3779B97F4A7C15
+        let mut z: u64 = self.state
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+        return z ^ (z >> 31)
+    }
+
+    fn next_range(mut self, lo: i64, hi_excl: i64) -> i64 {
+        if hi_excl <= lo { return lo }
+        let span: u64 = (hi_excl - lo) as u64
+        return lo + ((self.next_u64() % span) as i64)
+    }
+
+    // Uniform f64 in [0.0, 1.0)
+    fn next_f64(mut self) -> f64 {
+        let top53: u64 = self.next_u64() >> 11
+        return (top53 as f64) / 9007199254740992.0
+    }
+
+    // Standard Normal N(0, 1) via Box-Muller Transform
+    fn next_normal(mut self) -> f64 {
+        let mut u1: f64 = self.next_f64()
+        if u1 < 0.000000000001 { u1 = 0.000000000001 }
+        let u2: f64 = self.next_f64()
+        return math_sqrt(-2.0 * math_ln(u1)) * math_cos(MATH_TAU * u2)
+    }
+}

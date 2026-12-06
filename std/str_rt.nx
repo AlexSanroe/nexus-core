@@ -1,0 +1,396 @@
+// NEXUS Standard Runtime: Unified Managed UTF-8 String (__NxStr / str)
+// Layout: { ptr: ptr<u8>, len: usize, cap: usize }
+// cap == 0 => static/borrowed literal; cap > 0 => heap refcount header at (ptr - 16): [rc: i64, cap: usize]
+import "std/mem"
+
+extern "C" {
+    fn printf(fmt: ptr<u8>, ...) -> i32
+}
+
+fn str__alloc(byte_len: usize) -> str {
+    unsafe {
+        let total: usize = byte_len + 17
+        let raw = malloc(total)
+        if raw == null { return "" }
+        memset(raw, 0, total)
+        let hp: ptr<i64> = raw as ptr<i64>
+        *hp = 1
+        let cp: ptr<usize> = ((raw as usize) + 8) as ptr<usize>
+        *cp = byte_len + 1
+        let dp: ptr<u8> = ((raw as usize) + 16) as ptr<u8>
+        return __NxStr { ptr: dp, len: byte_len, cap: byte_len + 1 }
+    }
+}
+
+fn str__empty() -> str {
+    return ""
+}
+
+fn str__retain(s: str) -> str {
+    unsafe {
+        if s.cap > 0 && s.ptr != null {
+            let hp: ptr<i64> = ((s.ptr as usize) - 16) as ptr<i64>
+            *hp = *hp + 1
+        }
+        return s
+    }
+}
+
+fn __NxStr__drop(self: ptr<str>) {
+    unsafe {
+        if self == null { return }
+        let c: usize = self.cap
+        let d: ptr<u8> = self.ptr
+        if c > 0 && d != null {
+            let hp: ptr<i64> = ((d as usize) - 16) as ptr<i64>
+            *hp = *hp - 1
+            if *hp <= 0 {
+                free(hp as ptr<void>)
+            }
+        }
+        self.ptr = null
+        self.len = 0
+        self.cap = 0
+    }
+}
+
+fn str__rc(s: str) -> i64 {
+    unsafe {
+        if s.cap == 0 || s.ptr == null { return 0 }
+        let hp: ptr<i64> = ((s.ptr as usize) - 16) as ptr<i64>
+        let v: i64 = *hp - 1
+        if v < 0 { return 0 }
+        return v
+    }
+}
+
+fn str__from_cstr(c: ptr<u8>) -> str {
+    unsafe {
+        if c == null { return "" }
+        let mut n: usize = 0
+        while c[n] != 0 { n += 1 }
+        if n == 0 { return "" }
+        let out: str = str__alloc(n)
+        if out.ptr != null {
+            for i in 0..n { out.ptr[i] = c[i] }
+            out.ptr[n] = 0
+        }
+        return out
+    }
+}
+
+fn str__from_bytes(sl: slice<u8>) -> str {
+    if sl.len == 0 { return "" }
+    let out: str = str__alloc(sl.len)
+    unsafe {
+        if out.ptr != null {
+            for i in 0..sl.len { out.ptr[i] = sl[i] }
+            out.ptr[sl.len] = 0
+        }
+    }
+    return out
+}
+
+fn str__from_int(val: i64) -> str {
+    if val == 0 { return str__from_cstr("0") }
+    let mut neg: bool = false
+    let mut uv: u64 = 0
+    if val < 0 {
+        neg = true
+        uv = (-(val + 1)) as u64 + 1
+    } else {
+        uv = val as u64
+    }
+    let mut tmp: [u8; 24] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    let mut cnt: usize = 0
+    while uv > 0 && cnt < 23 {
+        let d: u8 = (('0' as u64) + (uv % 10)) as u8
+        tmp[cnt] = d
+        cnt += 1
+        uv = uv / 10
+    }
+    let mut n: usize = cnt
+    if neg { n += 1 }
+    let out: str = str__alloc(n)
+    unsafe {
+        if out.ptr != null {
+            let mut pos: usize = 0
+            if neg { out.ptr[0] = '-'; pos = 1 }
+            while cnt > 0 {
+                cnt -= 1
+                out.ptr[pos] = tmp[cnt]
+                pos += 1
+            }
+            out.ptr[n] = 0
+        }
+    }
+    return out
+}
+
+fn str__len(s: str) -> usize { return s.len }
+fn str__byte_len(s: str) -> usize { return s.len }
+fn str__is_empty(s: str) -> bool { return s.len == 0 }
+fn str__as_ptr(s: str) -> ptr<u8> { return s.ptr }
+fn str__cstr(s: str) -> ptr<u8> { return s.ptr }
+fn str__clone(s: str) -> str { return s }
+
+fn str__byte_at(s: str, idx: usize) -> u8 {
+    if idx >= s.len || s.ptr == null { return 0 }
+    unsafe { return s.ptr[idx] }
+}
+
+fn str__concat(a: str, b: str) -> str {
+    let total: usize = a.len + b.len
+    if total == 0 { return "" }
+    let out: str = str__alloc(total)
+    unsafe {
+        if out.ptr != null {
+            for i in 0..a.len { out.ptr[i] = a.ptr[i] }
+            for j in 0..b.len { out.ptr[a.len + j] = b.ptr[j] }
+            out.ptr[total] = 0
+        }
+    }
+    return out
+}
+
+fn str__eq(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    if a.ptr == b.ptr { return true }
+    unsafe {
+        for i in 0..a.len {
+            if a.ptr[i] != b.ptr[i] { return false }
+        }
+    }
+    return true
+}
+
+fn str__neq(a: str, b: str) -> bool { return !str__eq(a, b) }
+
+fn str__cmp(a: str, b: str) -> i64 {
+    let mut mn: usize = a.len
+    if b.len < mn { mn = b.len }
+    unsafe {
+        for i in 0..mn {
+            let ca: u8 = a.ptr[i]
+            let cb: u8 = b.ptr[i]
+            if ca < cb { return -1 }
+            if ca > cb { return 1 }
+        }
+    }
+    if a.len < b.len { return -1 }
+    if a.len > b.len { return 1 }
+    return 0
+}
+
+fn str__utf8_step(b: u8) -> usize {
+    if b < 0x80 { return 1 }
+    if (b & 0xE0) == 0xC0 { return 2 }
+    if (b & 0xF0) == 0xE0 { return 3 }
+    if (b & 0xF8) == 0xF0 { return 4 }
+    return 1
+}
+
+fn str__char_len(s: str) -> usize {
+    if s.ptr == null || s.len == 0 { return 0 }
+    let mut i: usize = 0
+    let mut cnt: usize = 0
+    unsafe {
+        while i < s.len {
+            let mut st = str__utf8_step(s.ptr[i])
+            if i + st > s.len { st = s.len - i }
+            i += st
+            cnt += 1
+        }
+    }
+    return cnt
+}
+
+fn str__utf8_len(s: str) -> usize { return str__char_len(s) }
+
+fn str__byte_off(s: str, cp_idx: usize) -> usize {
+    if s.ptr == null || s.len == 0 { return 0 }
+    let mut i: usize = 0
+    let mut cp: usize = 0
+    unsafe {
+        while i < s.len && cp < cp_idx {
+            let mut st = str__utf8_step(s.ptr[i])
+            if i + st > s.len { st = s.len - i }
+            i += st
+            cp += 1
+        }
+    }
+    return i
+}
+
+fn str__slice(s: str, lo: usize, hi: usize) -> str {
+    let mut a: usize = lo
+    let mut b: usize = hi
+    if a > s.len { a = s.len }
+    if b > s.len { b = s.len }
+    if b <= a { return "" }
+    let n: usize = b - a
+    let out: str = str__alloc(n)
+    unsafe {
+        if out.ptr != null {
+            for i in 0..n { out.ptr[i] = s.ptr[a + i] }
+            out.ptr[n] = 0
+        }
+    }
+    return out
+}
+
+fn str__utf8_slice(s: str, lo: usize, hi: usize) -> str {
+    if hi <= lo { return "" }
+    let b0: usize = str__byte_off(s, lo)
+    let b1: usize = str__byte_off(s, hi)
+    return str__slice(s, b0, b1)
+}
+
+fn str__utf8_at(s: str, cp_idx: usize) -> str {
+    let st: usize = str__byte_off(s, cp_idx)
+    if st >= s.len || s.ptr == null { return "" }
+    let mut w: usize = 1
+    unsafe { w = str__utf8_step(s.ptr[st]) }
+    let mut en: usize = st + w
+    if en > s.len { en = s.len }
+    return str__slice(s, st, en)
+}
+
+fn str__char_at(s: str, cp_idx: usize) -> str { return str__utf8_at(s, cp_idx) }
+
+fn str__utf8_valid(s: str) -> bool {
+    if s.len == 0 { return true }
+    if s.ptr == null { return false }
+    let mut i: usize = 0
+    unsafe {
+        while i < s.len {
+            let b0: u8 = s.ptr[i]
+            if b0 < 0x80 { i += 1; continue }
+            if (b0 & 0xE0) == 0xC0 {
+                if b0 < 0xC2 || i + 1 >= s.len { return false }
+                let b1: u8 = s.ptr[i + 1]
+                if (b1 & 0xC0) != 0x80 { return false }
+                i += 2; continue
+            }
+            if (b0 & 0xF0) == 0xE0 {
+                if i + 2 >= s.len { return false }
+                let b1: u8 = s.ptr[i + 1]
+                let b2: u8 = s.ptr[i + 2]
+                if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 { return false }
+                if b0 == 0xE0 && b1 < 0xA0 { return false }
+                if b0 == 0xED && b1 >= 0xA0 { return false }
+                i += 3; continue
+            }
+            if (b0 & 0xF8) == 0xF0 {
+                if b0 > 0xF4 || i + 3 >= s.len { return false }
+                let b1: u8 = s.ptr[i + 1]
+                let b2: u8 = s.ptr[i + 2]
+                let b3: u8 = s.ptr[i + 3]
+                if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 { return false }
+                if b0 == 0xF0 && b1 < 0x90 { return false }
+                if b0 == 0xF4 && b1 >= 0x90 { return false }
+                i += 4; continue
+            }
+            return false
+        }
+    }
+    return true
+}
+
+fn str__is_valid_utf8(s: str) -> bool { return str__utf8_valid(s) }
+
+fn str__starts_with(s: str, prefix: str) -> bool {
+    if prefix.len > s.len { return false }
+    unsafe {
+        for i in 0..prefix.len {
+            if s.ptr[i] != prefix.ptr[i] { return false }
+        }
+    }
+    return true
+}
+
+fn str__ends_with(s: str, suffix: str) -> bool {
+    if suffix.len > s.len { return false }
+    let off: usize = s.len - suffix.len
+    unsafe {
+        for i in 0..suffix.len {
+            if s.ptr[off + i] != suffix.ptr[i] { return false }
+        }
+    }
+    return true
+}
+
+fn str__index_of(s: str, needle: str) -> i64 {
+    if needle.len == 0 { return 0 }
+    if needle.len > s.len { return -1 }
+    let limit: usize = s.len - needle.len + 1
+    unsafe {
+        for i in 0..limit {
+            let mut ok: bool = true
+            for j in 0..needle.len {
+                if s.ptr[i + j] != needle.ptr[j] { ok = false; break }
+            }
+            if ok { return i as i64 }
+        }
+    }
+    return -1
+}
+
+fn str__contains(s: str, needle: str) -> bool {
+    return str__index_of(s, needle) >= 0
+}
+
+fn str__trim(s: str) -> str {
+    let mut a: usize = 0
+    let mut b: usize = s.len
+    unsafe {
+        while a < b {
+            let c: u8 = s.ptr[a]
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r' { a += 1 } else { break }
+        }
+        while b > a {
+            let c: u8 = s.ptr[b - 1]
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r' { b -= 1 } else { break }
+        }
+    }
+    return str__slice(s, a, b)
+}
+
+fn str__to_lower(s: str) -> str {
+    if s.len == 0 { return "" }
+    let out: str = str__alloc(s.len)
+    unsafe {
+        if out.ptr != null {
+            for i in 0..s.len {
+                let mut c: u8 = s.ptr[i]
+                if c >= 'A' && c <= 'Z' { c = c + 32 }
+                out.ptr[i] = c
+            }
+            out.ptr[s.len] = 0
+        }
+    }
+    return out
+}
+
+fn str__to_upper(s: str) -> str {
+    if s.len == 0 { return "" }
+    let out: str = str__alloc(s.len)
+    unsafe {
+        if out.ptr != null {
+            for i in 0..s.len {
+                let mut c: u8 = s.ptr[i]
+                if c >= 'a' && c <= 'z' { c = c - 32 }
+                out.ptr[i] = c
+            }
+            out.ptr[s.len] = 0
+        }
+    }
+    return out
+}
+
+fn str__println(s: str) {
+    unsafe {
+        if s.ptr != null { printf("%.*s\n", s.len as i32, s.ptr) }
+        else { printf("\n") }
+    }
+}

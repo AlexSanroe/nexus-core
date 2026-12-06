@@ -1,0 +1,49 @@
+// NEXUS Universal Expansion Chunk 6: std/types Runtime Schemas + tools/nexus-typecheck Static Type Checker
+import "std/test" as t
+import "std/types" as ty
+import "tools/nexus-typecheck" as tc
+
+fn test_runtime_type_guards_and_schema() {
+    t.assert_eq(ty.kind_of(42), "num", "int is num")
+    t.assert_eq(ty.kind_of(3.14), "num", "float is num")
+    t.assert_eq(ty.kind_of("hi"), "str", "str kind")
+    t.assert_eq(ty.kind_of(true), "bool", "bool kind")
+    t.assert_eq(ty.kind_of([1, 2]), "list", "list kind")
+    t.assert_eq(ty.kind_of({ a: 1 }), "map", "map kind")
+    t.assert_true(ty.is_nil(nil), "nil guard")
+
+    user_schema = ty.schema("User")
+    user_schema.field("name", "str", { required: true, min_len: 2 })
+    user_schema.field("age", "num", { required: true, min: 13, max: 130 })
+    user_schema.field("active", "bool", { required: false })
+
+    r_ok = user_schema.validate({ name: "Sanjay", age: 20, active: true })
+    t.assert_true(r_ok.ok and len(r_ok.errors) == 0, "valid user passes schema")
+
+    r_bad = user_schema.validate({ name: "A", age: 9, active: "yes" })
+    t.assert_false(r_bad.ok, "invalid user fails schema")
+    t.assert_eq(len(r_bad.errors), 3, "captures all 3 schema violations")
+}
+
+fn test_static_typechecker_clean_and_errors() {
+    good_src = "// @type fn add(a: num, b: num) -> num\nfn add(a, b) {\n    return a + b\n}\n// @var total: num\ntotal = add(10, 20)\n"
+    r0 = tc.typecheck_source(good_src)
+    t.assert_eq(r0.errors, 0, "clean typed program has 0 errors")
+    t.assert_eq(r0.functions_checked, 1, "checked 1 function")
+
+    bad_src = "// @type fn add(a: num, b: num) -> num\nfn add(a, b) {\n    return \"not_a_number\"\n}\n// @var count: num\ncount = 5\ncount = \"drift\"\nx = add(\"bad\", 2)\ny = add(1)\n"
+    r1 = tc.typecheck_source(bad_src)
+    t.assert_eq(r1.errors, 4, "caught return mismatch + var drift + arg type mismatch + arity mismatch")
+    t.assert_eq(r1.diagnostics[0].code, "TC005", "TC005 return type mismatch")
+    t.assert_eq(r1.diagnostics[1].code, "TC002", "TC002 variable type drift")
+    t.assert_eq(r1.diagnostics[2].code, "TC004", "TC004 argument type mismatch")
+    t.assert_eq(r1.diagnostics[3].code, "TC003", "TC003 argument arity mismatch")
+}
+
+s = t.suite("typecheck-and-schema")
+s.test("runtime_guards_and_schema", test_runtime_type_guards_and_schema)
+s.test("static_typecheck_contracts", test_static_typechecker_clean_and_errors)
+res = s.run()
+assert(res.failed == 0 and res.passed == 2, "v34 typecheck & schema suite failed")
+
+print("[PASS] v34 Static Typecheck (nexus typecheck) & Runtime Schema Validation (std/types) Verified!")

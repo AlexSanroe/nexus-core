@@ -1,0 +1,35 @@
+# Build & Release Outputs
+build/
+dist/
+*.exe
+*.out
+*.o
+*.obj
+*.pdb
+
+# Runtime Data & Generated Artifacts
+*.wal
+*.snap
+*.nxsql
+*.bmp
+*.tmp
+.nexus_scoped_tmp.nxd
+nexus_modules/
+
+# OS & Editor Files
+.DS_Store
+Thumbs.db
+.vscode/
+*.log
+
+# Cross-Target, Polyglot & Cache Artifacts
+*.dll
+*.elf
+*.macho
+*.wasm
+*.ll
+*.nxdb
+*.wav
+.nx_cache/
+.nx_tmp/
+.github.zip

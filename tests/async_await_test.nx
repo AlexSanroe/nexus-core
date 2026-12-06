@@ -1,0 +1,115 @@
+import "std/test"
+
+struct AsyncAcc {
+    base: i64
+    scale: i64
+}
+
+impl AsyncAcc {
+    async fn compute(self, n: i64) -> i64 {
+        let mut sum: i64 = self.base
+        for i in 1..(n + 1) {
+            await yield_now()
+            if i == 3 {
+                sum += 100
+                continue
+            }
+            sum += i * self.scale
+        }
+        return sum
+    }
+}
+
+async fn yield_then_add(a: i64, b: i64) -> i64 {
+    await yield_now()
+    await yield_now()
+    return a + b
+}
+
+async fn early_ret(flag: bool, v: i64) -> i64 {
+    await yield_now()
+    if flag {
+        return v * 10
+    }
+    let inner = yield_then_add(v, 7).await
+    return inner + 1
+}
+
+async fn multi_in_expr(x: i64) -> i64 {
+    let f1 = yield_then_add(x, 1)
+    let f2 = yield_then_add(x, 2)
+    return (await f1) + (await f2)
+}
+
+async fn nested_struct_ret(a: i64, b: i64) -> AsyncAcc {
+    let x = await yield_then_add(a, 5)
+    return AsyncAcc { base: x, scale: b }
+}
+
+async fn async_void_and_defer(log: ptr<i64>) {
+    defer {
+        unsafe { *log += 100 }
+    }
+    let mut k: i64 = 0
+    while k < 5 {
+        await yield_now()
+        k += 1
+        if k == 4 { break }
+        // Inner synchronous loop with local continue/break inside lowered async loop
+        let mut inner: i64 = 0
+        while inner < 4 {
+            inner += 1
+            if inner == 2 { continue }
+            if inner == 4 { break }
+            unsafe { *log += inner }
+        }
+    }
+}
+
+async fn short_circuit_and_if_expr(flag: bool) -> i64 {
+    let ok = flag && ((await yield_then_add(2, 3)) == 5)
+    let picked = if ok { await yield_then_add(30, 12) } else { await yield_then_add(1, 2) }
+    return picked
+}
+
+fn drive_generic<T>(f: Future<T>) -> T {
+    return block_on(f)
+}
+
+fn main() -> i32 {
+    // 1. Multi-step yield + postfix .await + explicit Future<T> generic helper
+    let r1 = drive_generic(yield_then_add(19, 23))
+    assert_eq_i64(r1, 42, "yield_then_add(19, 23) == 42")
+
+    // 2. Early return vs chained await inside async fn
+    let r2 = block_on(early_ret(true, 6))
+    let r3 = block_on(early_ret(false, 6))
+    assert_eq_i64(r2, 60, "early_ret(true) == 60")
+    assert_eq_i64(r3, 14, "early_ret(false) == 14")
+
+    // 3. Multiple awaits inside single binary expression
+    let r4 = block_on(multi_in_expr(10))
+    assert_eq_i64(r4, 23, "multi_in_expr(10) == 23")
+
+    // 4. For-range loop suspending per iteration + continue across await + async method on struct
+    let acc = AsyncAcc { base: 5, scale: 2 }
+    // i=1:+2, i=2:+4, i=3:+100(continue), i=4:+8 -> 5+2+4+100+8 = 119
+    let r5 = block_on(acc.compute(4))
+    assert_eq_i64(r5, 119, "AsyncAcc.compute(4) across loop awaits == 119")
+
+    // 5. Async function returning aggregate struct value
+    let st = block_on(nested_struct_ret(15, 3))
+    assert_eq_i64(st.base, 20, "nested_struct_ret.base == 20")
+    assert_eq_i64(st.scale, 3, "nested_struct_ret.scale == 3")
+
+    // 6. Async void + defer + outer async while break + inner sync while continue/break
+    let mut log_v: i64 = 0
+    unsafe { block_on(async_void_and_defer(&log_v)) }
+    // k=1,2,3 each run inner: +1+3 = +4 (3*4 = 12), k=4 breaks before inner, defer +100 -> 112
+    assert_eq_i64(log_v, 112, "async_void_and_defer == 112")
+
+    // 7. Short-circuit && and if-expression containing awaits
+    assert_eq_i64(block_on(short_circuit_and_if_expr(true)), 42, "short_circuit_and_if_expr(true) == 42")
+    assert_eq_i64(block_on(short_circuit_and_if_expr(false)), 3, "short_circuit_and_if_expr(false) == 3")
+    return 0
+}

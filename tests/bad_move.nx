@@ -1,0 +1,19 @@
+struct OwnedHandle {
+    id: i64
+}
+
+impl OwnedHandle {
+    fn drop(mut self) {
+        self.id = 0
+    }
+}
+
+fn take_handle(h: OwnedHandle) -> i64 {
+    return h.id
+}
+
+fn main() -> i32 {
+    let h = OwnedHandle { id: 42 }
+    let x = take_handle(h)
+    return (h.id + x) as i32
+}

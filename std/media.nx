@@ -1,0 +1,239 @@
+// NEXUS v4.0.0 -- NEXUS Media (2D Raster Image / BMP Writer + 16-bit PCM WAV Audio Synthesizer + WinMM)
+import "std/mem"
+import "std/str"
+import "std/vec"
+import "std/fs"
+
+const SND_SYNC: u32     = 0x00000000
+const SND_ASYNC: u32    = 0x00000001
+const SND_FILENAME: u32 = 0x00020000
+
+extern "winmm" {
+    fn PlaySoundA(psz_sound: ptr<u8>, hmod: ptr<void>, fdw_sound: u32) -> i32
+}
+
+fn media_sin(x: f64) -> f64 {
+    let pi: f64 = 3.141592653589793
+    let two_pi: f64 = 6.283185307179586
+    let k: i64 = (x / two_pi) as i64
+    let mut r: f64 = x - ((k as f64) * two_pi)
+    if r > pi { r -= two_pi }
+    if r < -pi { r += two_pi }
+    let r2: f64 = r * r
+    let mut term: f64 = r
+    let mut sum: f64 = r
+    term = -term * r2 / 6.0;  sum += term
+    term = -term * r2 / 20.0; sum += term
+    term = -term * r2 / 42.0; sum += term
+    term = -term * r2 / 72.0; sum += term
+    term = -term * r2 / 110.0; sum += term
+    return sum
+}
+
+fn media_push_u16(out: ptr<Vec<u8>>, v: u16) {
+    unsafe {
+        out.push((v & 0xFF) as u8)
+        out.push(((v >> 8) & 0xFF) as u8)
+    }
+}
+
+fn media_push_u32(out: ptr<Vec<u8>>, v: u32) {
+    unsafe {
+        out.push((v & 0xFF) as u8)
+        out.push(((v >> 8) & 0xFF) as u8)
+        out.push(((v >> 16) & 0xFF) as u8)
+        out.push(((v >> 24) & 0xFF) as u8)
+    }
+}
+
+// 2D RGBA Image Buffer + Real Windows BMP File Exporter
+struct Image {
+    w: usize
+    h: usize
+    pixels: ptr<u8> // RGB tightly packed (3 bytes/px)
+}
+
+impl Image {
+    fn new(w: usize, h: usize) -> Image {
+        let total: usize = w * h * 3
+        let mut p: ptr<u8> = null
+        unsafe {
+            p = malloc(total) as ptr<u8>
+            for i in 0..total { p[i] = 0 }
+        }
+        return Image { w: w, h: h, pixels: p }
+    }
+
+    fn set_pixel(mut self, x: i64, y: i64, r: u8, g: u8, b: u8) {
+        if x < 0 || y < 0 { return }
+        let ux: usize = x as usize
+        let uy: usize = y as usize
+        if ux >= self.w || uy >= self.h { return }
+        let idx: usize = (uy * self.w + ux) * 3
+        unsafe {
+            self.pixels[idx]     = r
+            self.pixels[idx + 1] = g
+            self.pixels[idx + 2] = b
+        }
+    }
+
+    fn fill(mut self, r: u8, g: u8, b: u8) {
+        for y in 0..self.h {
+            for x in 0..self.w {
+                self.set_pixel(x as i64, y as i64, r, g, b)
+            }
+        }
+    }
+
+    fn fill_rect(mut self, rx: i64, ry: i64, rw: i64, rh: i64, r: u8, g: u8, b: u8) {
+        for dy in 0..rh {
+            for dx in 0..rw {
+                self.set_pixel(rx + dx, ry + dy, r, g, b)
+            }
+        }
+    }
+
+    fn fill_circle(mut self, cx: i64, cy: i64, rad: i64, r: u8, g: u8, b: u8) {
+        let r2: i64 = rad * rad
+        let mut dy: i64 = -rad
+        while dy <= rad {
+            let mut dx: i64 = -rad
+            while dx <= rad {
+                if dx * dx + dy * dy <= r2 {
+                    self.set_pixel(cx + dx, cy + dy, r, g, b)
+                }
+                dx += 1
+            }
+            dy += 1
+        }
+    }
+
+    fn save_bmp(self, path: ptr<u8>) -> bool {
+        let row_raw: usize = self.w * 3
+        let row_pad: usize = (4 - (row_raw % 4)) % 4
+        let row_stride: usize = row_raw + row_pad
+        let img_bytes: u32 = (row_stride * self.h) as u32
+        let file_bytes: u32 = 54 + img_bytes
+
+        let mut out = Vec<u8>::new(file_bytes as usize)
+        defer out.free()
+
+        // BITMAPFILEHEADER (14 bytes)
+        out.push('B'); out.push('M')
+        media_push_u32(&out, file_bytes)
+        media_push_u32(&out, 0)
+        media_push_u32(&out, 54)
+
+        // BITMAPINFOHEADER (40 bytes)
+        media_push_u32(&out, 40)
+        media_push_u32(&out, self.w as u32)
+        media_push_u32(&out, self.h as u32)
+        media_push_u16(&out, 1)
+        media_push_u16(&out, 24)
+        media_push_u32(&out, 0)
+        media_push_u32(&out, img_bytes)
+        media_push_u32(&out, 2835)
+        media_push_u32(&out, 2835)
+        media_push_u32(&out, 0)
+        media_push_u32(&out, 0)
+
+        // Bottom-up BGR rows
+        let mut y: usize = self.h
+        while y > 0 {
+            y -= 1
+            for x in 0..self.w {
+                let idx: usize = (y * self.w + x) * 3
+                unsafe {
+                    out.push(self.pixels[idx + 2]) // B
+                    out.push(self.pixels[idx + 1]) // G
+                    out.push(self.pixels[idx])     // R
+                }
+            }
+            for _p in 0..row_pad { out.push(0) }
+        }
+
+        let n: usize = out.count()
+        unsafe {
+            let mem = malloc(n) as ptr<u8>
+            defer free(mem as ptr<void>)
+            for i in 0..n { mem[i] = out.get(i) }
+            return fs_write_file(path, Str::from_slice(mem[0..n]))
+        }
+    }
+
+    fn free(mut self) {
+        unsafe {
+            if self.pixels != null { free(self.pixels as ptr<void>); self.pixels = null }
+        }
+        self.w = 0
+        self.h = 0
+    }
+}
+
+// 16-bit Mono PCM Audio Synthesizer + Real WAV Exporter
+struct AudioTrack {
+    sample_rate: u32
+    samples: Vec<i16>
+}
+
+impl AudioTrack {
+    fn new(sample_rate: u32) -> AudioTrack {
+        return AudioTrack { sample_rate: sample_rate, samples: Vec<i16>::new(1024) }
+    }
+
+    fn push_tone(mut self, freq_hz: f64, duration_sec: f64, amp: f64) {
+        let count: usize = ((self.sample_rate as f64) * duration_sec) as usize
+        let two_pi: f64 = 6.283185307179586
+        let sr: f64 = self.sample_rate as f64
+        for i in 0..count {
+            let t: f64 = (i as f64) / sr
+            let s: f64 = media_sin(two_pi * freq_hz * t) * amp * 32767.0
+            self.samples.push(s as i16)
+        }
+    }
+
+    fn save_wav(self, path: ptr<u8>) -> bool {
+        let data_bytes: u32 = (self.samples.count() * 2) as u32
+        let mut out = Vec<u8>::new((44 + data_bytes) as usize)
+        defer out.free()
+
+        // RIFF WAVE header
+        out.push('R'); out.push('I'); out.push('F'); out.push('F')
+        media_push_u32(&out, 36 + data_bytes)
+        out.push('W'); out.push('A'); out.push('V'); out.push('E')
+        out.push('f'); out.push('m'); out.push('t'); out.push(' ')
+        media_push_u32(&out, 16)
+        media_push_u16(&out, 1) // PCM
+        media_push_u16(&out, 1) // Mono
+        media_push_u32(&out, self.sample_rate)
+        media_push_u32(&out, self.sample_rate * 2)
+        media_push_u16(&out, 2)
+        media_push_u16(&out, 16)
+        out.push('d'); out.push('a'); out.push('t'); out.push('a')
+        media_push_u32(&out, data_bytes)
+
+        let n_s: usize = self.samples.count()
+        for i in 0..n_s {
+            let v: u16 = self.samples.get(i) as u16
+            media_push_u16(&out, v)
+        }
+
+        let n: usize = out.count()
+        unsafe {
+            let mem = malloc(n) as ptr<u8>
+            defer free(mem as ptr<void>)
+            for i in 0..n { mem[i] = out.get(i) }
+            return fs_write_file(path, Str::from_slice(mem[0..n]))
+        }
+    }
+
+    fn free(mut self) {
+        self.samples.free()
+    }
+}
+
+fn audio_play_wav(path: ptr<u8>) -> bool {
+    unsafe {
+        return PlaySoundA(path, null, SND_FILENAME | SND_SYNC) != 0
+    }
+}

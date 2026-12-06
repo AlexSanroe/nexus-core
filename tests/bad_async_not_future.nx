@@ -1,0 +1,7 @@
+async fn bad() -> i64 {
+    return await 42
+}
+
+fn main() -> i32 {
+    return 0
+}

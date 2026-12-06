@@ -1,0 +1,18 @@
+fn open_vault(base_path) {
+    return wal_open(base_path)
+}
+
+fn put_tx(w, key, value) {
+    wal_begin(w)
+    wal_set(w, key, value)
+    return wal_commit(w)
+}
+
+fn get_val(w, key) {
+    return wal_get(w, key, nil)
+}
+
+fn compact_and_close(w) {
+    wal_checkpoint(w)
+    return wal_close(w)
+}

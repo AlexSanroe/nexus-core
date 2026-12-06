@@ -1,0 +1,11 @@
+fn runtime_only() -> i64 {
+    return 42
+}
+
+const fn bad_call() -> i64 {
+    return runtime_only()
+}
+
+fn main() -> i32 {
+    return bad_call() as i32
+}

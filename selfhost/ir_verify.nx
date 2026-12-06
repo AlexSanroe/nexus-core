@@ -1,0 +1,99 @@
+// NEXUS Self-Hosted Compiler -- Static NX-IR Verifier
+import "ir_opt.nx"
+
+fn ir_v_chk_reg(im: ptr<IrModule>, fn_nm: Str, bb_id: i32, r: i32, max_reg: i32, role: ptr<u8>) -> bool {
+    if r < 0 || r >= max_reg {
+        unsafe {
+            printf("[IR Verify Error] fn '%s' bb%d: invalid %s reg r_%d (max=%d)\n",
+                   pool_cstr(im.pool, fn_nm), bb_id, role, r, max_reg)
+        }
+        return false
+    }
+    return true
+}
+
+fn nx_ir_verify_mod(im: ptr<IrModule>) -> bool {
+    let mut ok: bool = true
+    unsafe {
+        let fc: usize = im.funcs.count()
+        let mut fi: usize = 0
+        while fi < fc {
+            let fn_d = im.funcs.get(fi)
+            if fn_d.dead || fn_d.is_extern || fn_d.bb_count == 0 { fi += 1; continue }
+            let mut bi: i32 = 0
+            while bi < fn_d.bb_count {
+                let blk = im.blocks.get((fn_d.bb_start + bi) as usize)
+                if blk.dead { bi += 1; continue }
+                let mut has_term: bool = false
+                let mut ii = blk.head
+                while ii >= 0 {
+                    let ins = im.insts.get(ii as usize)
+                    if !ins.dead {
+                        if has_term {
+                            printf("[IR Verify Error] fn '%s' bb%d: instruction after terminator\n",
+                                   pool_cstr(im.pool, fn_d.name), blk.id)
+                            ok = false
+                        }
+                        if ins.dst >= 0 {
+                            if !ir_v_chk_reg(im, fn_d.name, blk.id, ins.dst, fn_d.reg_count, "dst") { ok = false }
+                        }
+                        if ins.src1 >= 0 {
+                            if !ir_v_chk_reg(im, fn_d.name, blk.id, ins.src1, fn_d.reg_count, "src1") { ok = false }
+                        }
+                        if ins.src2 >= 0 {
+                            if !ir_v_chk_reg(im, fn_d.name, blk.id, ins.src2, fn_d.reg_count, "src2") { ok = false }
+                        }
+                        if ins.op == IR_CONST_STR {
+                            if ins.ival < 0 || (ins.ival as usize) >= im.strings.count() {
+                                printf("[IR Verify Error] fn '%s' bb%d: invalid string idx %lld\n",
+                                       pool_cstr(im.pool, fn_d.name), blk.id, ins.ival)
+                                ok = false
+                            }
+                        }
+                        if ins.op == IR_CALL || ins.op == IR_FN_ADDR {
+                            if ins.callee.len() == 0 || ir_find_fn_idx(im, ins.callee) < 0 {
+                                printf("[IR Verify Error] fn '%s' bb%d: unresolved callee '%s'\n",
+                                       pool_cstr(im.pool, fn_d.name), blk.id, pool_cstr(im.pool, ins.callee))
+                                ok = false
+                            }
+                        }
+                        if ins.op == IR_CALL || ins.op == IR_CALL_INDIRECT {
+                            let mut a: i32 = 0
+                            while a < ins.arg_count {
+                                let ar = im.call_args.get((ins.arg_start + a) as usize)
+                                if !ir_v_chk_reg(im, fn_d.name, blk.id, ar, fn_d.reg_count, "arg") { ok = false }
+                                a += 1
+                            }
+                        }
+                        if ins.op == IR_BR {
+                            if ins.true_bb < 0 || ins.true_bb >= fn_d.bb_count {
+                                printf("[IR Verify Error] fn '%s' bb%d: invalid br target %d\n",
+                                       pool_cstr(im.pool, fn_d.name), blk.id, ins.true_bb)
+                                ok = false
+                            }
+                            has_term = true
+                        } else if ins.op == IR_CONDBR {
+                            if ins.true_bb < 0 || ins.true_bb >= fn_d.bb_count || ins.false_bb < 0 || ins.false_bb >= fn_d.bb_count {
+                                printf("[IR Verify Error] fn '%s' bb%d: invalid condbr targets (%d, %d)\n",
+                                       pool_cstr(im.pool, fn_d.name), blk.id, ins.true_bb, ins.false_bb)
+                                ok = false
+                            }
+                            has_term = true
+                        } else if ins.op == IR_RET {
+                            has_term = true
+                        }
+                    }
+                    ii = ins.next_in_blk
+                }
+                if !has_term {
+                    printf("[IR Verify Error] fn '%s' bb%d: basic block missing terminator\n",
+                           pool_cstr(im.pool, fn_d.name), blk.id)
+                    ok = false
+                }
+                bi += 1
+            }
+            fi += 1
+        }
+    }
+    return ok
+}

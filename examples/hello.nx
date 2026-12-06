@@ -1,0 +1,36 @@
+// Real NEXUS v0.1 — Clean, zero-semicolon, statically typed, C ABI native
+
+extern "C" {
+    fn printf(fmt: ptr<u8>, ...) -> i32
+}
+
+struct Vec3 {
+    x: f64
+    y: f64
+    z: f64
+}
+
+fn dot(a: Vec3, b: Vec3) -> f64 {
+    return a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+fn main() -> i32 {
+    let a = Vec3 { x: 1.0, y: 2.0, z: 3.0 }
+    let b = Vec3 { x: 4.0, y: 5.0, z: 6.0 }
+    let d = dot(a, b)
+
+    let mut acc = 0
+    let mut i = 1
+    while i <= 10 {
+        acc += i
+        i += 1
+    }
+
+    let raw: ptr<ptr<u8>> = null
+    if acc > 50 {
+        unsafe {
+            printf("dot = %.1f | acc = %lld\n", d, acc)
+        }
+    }
+    return 0
+}

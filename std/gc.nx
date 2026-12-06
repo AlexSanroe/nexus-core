@@ -1,0 +1,496 @@
+// NEXUS v10.0.0 -- Automatic Tracing Mark-and-Sweep Garbage Collector + Dynamic Value System
+import "std/mem"
+import "std/str"
+import "std/vec"
+
+const GC_NIL: i32   = 0
+const GC_BOOL: i32  = 1
+const GC_INT: i32   = 2
+const GC_FLOAT: i32 = 3
+const GC_OBJ: i32   = 4
+
+const OBJ_FREE: i32 = 0
+const OBJ_STR: i32  = 1
+const OBJ_LIST: i32 = 2
+const OBJ_MAP: i32  = 3
+
+struct GcVal {
+    tag: i32
+    ival: i64
+    fval: f64
+    obj_id: usize
+}
+
+impl GcVal {
+    fn nil() -> GcVal            { return GcVal { tag: GC_NIL,   ival: 0, fval: 0.0, obj_id: 0 } }
+    fn bool_v(b: bool) -> GcVal  { return GcVal { tag: GC_BOOL,  ival: if b { 1 } else { 0 }, fval: 0.0, obj_id: 0 } }
+    fn int_v(v: i64) -> GcVal    { return GcVal { tag: GC_INT,   ival: v, fval: v as f64, obj_id: 0 } }
+    fn float_v(v: f64) -> GcVal  { return GcVal { tag: GC_FLOAT, ival: v as i64, fval: v, obj_id: 0 } }
+    fn obj_v(id: usize) -> GcVal { return GcVal { tag: GC_OBJ,   ival: 0, fval: 0.0, obj_id: id } }
+
+    fn is_truthy(self) -> bool {
+        if self.tag == GC_NIL   { return false }
+        if self.tag == GC_BOOL  { return self.ival != 0 }
+        if self.tag == GC_INT   { return self.ival != 0 }
+        if self.tag == GC_FLOAT { return self.fval != 0.0 }
+        return true
+    }
+
+    fn as_f64(self) -> f64 {
+        if self.tag == GC_FLOAT { return self.fval }
+        if self.tag == GC_INT || self.tag == GC_BOOL { return self.ival as f64 }
+        return 0.0
+    }
+}
+
+struct GcObj {
+    kind: i32
+    marked: bool
+    sbuf: ptr<u8>
+    slen: usize
+    items: ptr<GcVal>
+    llen: usize
+    lcap: usize
+    keys: ptr<usize>
+    vals: ptr<GcVal>
+    mlen: usize
+    mcap: usize
+}
+
+fn gc_empty_obj() -> GcObj {
+    return GcObj {
+        kind: OBJ_FREE, marked: false,
+        sbuf: null, slen: 0,
+        items: null, llen: 0, lcap: 0,
+        keys: null, vals: null, mlen: 0, mcap: 0
+    }
+}
+
+fn gc_release_obj_mem(obj: ptr<GcObj>) {
+    unsafe {
+        if obj.kind == OBJ_STR && obj.sbuf != null {
+            free(obj.sbuf as ptr<void>); obj.sbuf = null; obj.slen = 0
+        } else if obj.kind == OBJ_LIST && obj.items != null {
+            free(obj.items as ptr<void>); obj.items = null; obj.llen = 0; obj.lcap = 0
+        } else if obj.kind == OBJ_MAP {
+            if obj.keys != null { free(obj.keys as ptr<void>); obj.keys = null }
+            if obj.vals != null { free(obj.vals as ptr<void>); obj.vals = null }
+            obj.mlen = 0; obj.mcap = 0
+        }
+        obj.kind = OBJ_FREE
+        obj.marked = false
+    }
+}
+
+struct GcHeap {
+    objs: Vec<GcObj>
+    free_ids: Vec<usize>
+    roots: Vec<GcVal>
+    live_count: usize
+    next_gc: usize
+    collections: usize
+    freed_total: usize
+    alive: bool
+}
+
+impl GcHeap {
+    fn new() -> GcHeap { return GcHeap::new_with_threshold(64) }
+
+    fn new_with_threshold(thresh: usize) -> GcHeap {
+        let mut t: usize = thresh
+        if t < 8 { t = 8 }
+        return GcHeap {
+            objs: Vec<GcObj>::new(64),
+            free_ids: Vec<usize>::new(32),
+            roots: Vec<GcVal>::new(64),
+            live_count: 0, next_gc: t, collections: 0, freed_total: 0, alive: true
+        }
+    }
+
+    fn push_root(mut self, v: GcVal) -> usize {
+        let idx: usize = self.roots.count()
+        self.roots.push(v)
+        return idx
+    }
+    fn set_root(mut self, idx: usize, v: GcVal) { if idx < self.roots.count() { self.roots.set(idx, v) } }
+    fn get_root(self, idx: usize) -> GcVal { return if idx < self.roots.count() { self.roots.get(idx) } else { GcVal::nil() } }
+    fn root_count(self) -> usize { return self.roots.count() }
+    fn pop_roots(mut self, to_len: usize) { while self.roots.count() > to_len { self.roots.pop() } }
+
+    fn mark_obj(mut self, id: usize) {
+        if id >= self.objs.count() { return }
+        let mut obj = self.objs.get(id)
+        if obj.kind == OBJ_FREE || obj.marked { return }
+        obj.marked = true
+        self.objs.set(id, obj)
+
+        if obj.kind == OBJ_LIST {
+            let mut i: usize = 0
+            while i < obj.llen {
+                let mut item = GcVal::nil()
+                unsafe { item = obj.items[i] }
+                if item.tag == GC_OBJ { self.mark_obj(item.obj_id) }
+                i += 1
+            }
+        } else if obj.kind == OBJ_MAP {
+            let mut i: usize = 0
+            while i < obj.mlen {
+                let mut kid: usize = 0
+                let mut val = GcVal::nil()
+                unsafe { kid = obj.keys[i]; val = obj.vals[i] }
+                self.mark_obj(kid)
+                if val.tag == GC_OBJ { self.mark_obj(val.obj_id) }
+                i += 1
+            }
+        }
+    }
+
+    fn collect(mut self) -> usize {
+        self.collections += 1
+        let rc: usize = self.roots.count()
+        let mut r: usize = 0
+        while r < rc {
+            let rv = self.roots.get(r)
+            if rv.tag == GC_OBJ { self.mark_obj(rv.obj_id) }
+            r += 1
+        }
+
+        let mut freed_now: usize = 0
+        let total: usize = self.objs.count()
+        let mut i: usize = 0
+        while i < total {
+            let mut obj = self.objs.get(i)
+            if obj.kind != OBJ_FREE {
+                if obj.marked {
+                    obj.marked = false
+                    self.objs.set(i, obj)
+                } else {
+                    gc_release_obj_mem(&obj)
+                    self.objs.set(i, obj)
+                    self.free_ids.push(i)
+                    if self.live_count > 0 { self.live_count -= 1 }
+                    freed_now += 1
+                    self.freed_total += 1
+                }
+            }
+            i += 1
+        }
+        let mut nt: usize = self.live_count * 2
+        if nt < 32 { nt = 32 }
+        self.next_gc = nt
+        return freed_now
+    }
+
+    fn alloc_slot(mut self, obj: GcObj) -> usize {
+        if self.live_count >= self.next_gc { self.collect() }
+        self.live_count += 1
+        if self.free_ids.count() > 0 {
+            let id: usize = self.free_ids.pop()
+            self.objs.set(id, obj)
+            return id
+        }
+        let id: usize = self.objs.count()
+        self.objs.push(obj)
+        return id
+    }
+
+    fn new_str(mut self, s: Str) -> GcVal {
+        let n: usize = s.len()
+        let mut buf: ptr<u8> = null
+        unsafe {
+            buf = malloc(n + 1) as ptr<u8>
+            let mut i: usize = 0
+            while i < n { buf[i] = s.at(i); i += 1 }
+            buf[n] = 0
+        }
+        let mut obj = gc_empty_obj()
+        obj.kind = OBJ_STR; obj.sbuf = buf; obj.slen = n
+        return GcVal::obj_v(self.alloc_slot(obj))
+    }
+
+    fn new_list(mut self) -> GcVal {
+        let cap: usize = 8
+        let mut items: ptr<GcVal> = null
+        unsafe { items = malloc(cap * sizeof(GcVal)) as ptr<GcVal> }
+        let mut obj = gc_empty_obj()
+        obj.kind = OBJ_LIST; obj.items = items; obj.llen = 0; obj.lcap = cap
+        return GcVal::obj_v(self.alloc_slot(obj))
+    }
+
+    fn new_map(mut self) -> GcVal {
+        let cap: usize = 8
+        let mut ks: ptr<usize> = null
+        let mut vs: ptr<GcVal> = null
+        unsafe {
+            ks = malloc(cap * sizeof(usize)) as ptr<usize>
+            vs = malloc(cap * sizeof(GcVal)) as ptr<GcVal>
+        }
+        let mut obj = gc_empty_obj()
+        obj.kind = OBJ_MAP; obj.keys = ks; obj.vals = vs; obj.mlen = 0; obj.mcap = cap
+        return GcVal::obj_v(self.alloc_slot(obj))
+    }
+
+    fn obj_kind(self, v: GcVal) -> i32 {
+        if v.tag != GC_OBJ || v.obj_id >= self.objs.count() { return OBJ_FREE }
+        return self.objs.get(v.obj_id).kind
+    }
+
+    fn type_name(self, v: GcVal) -> Str {
+        if v.tag == GC_NIL   { return Str::from_cstr("nil") }
+        if v.tag == GC_BOOL  { return Str::from_cstr("bool") }
+        if v.tag == GC_INT   { return Str::from_cstr("int") }
+        if v.tag == GC_FLOAT { return Str::from_cstr("float") }
+        let k: i32 = self.obj_kind(v)
+        if k == OBJ_STR  { return Str::from_cstr("string") }
+        if k == OBJ_LIST { return Str::from_cstr("list") }
+        if k == OBJ_MAP  { return Str::from_cstr("map") }
+        return Str::from_cstr("nil")
+    }
+
+    fn as_str(self, v: GcVal) -> Str {
+        if v.tag != GC_OBJ || v.obj_id >= self.objs.count() { return Str::from_cstr("") }
+        let obj = self.objs.get(v.obj_id)
+        if obj.kind != OBJ_STR || obj.sbuf == null { return Str::from_cstr("") }
+        unsafe { return Str::from_slice(obj.sbuf[0..obj.slen]) }
+    }
+
+    fn list_len(self, v: GcVal) -> usize {
+        if self.obj_kind(v) != OBJ_LIST { return 0 }
+        return self.objs.get(v.obj_id).llen
+    }
+
+    fn list_push(mut self, list_v: GcVal, item: GcVal) {
+        if self.obj_kind(list_v) != OBJ_LIST { return }
+        let mut obj = self.objs.get(list_v.obj_id)
+        unsafe {
+            if obj.llen >= obj.lcap {
+                let ncap: usize = obj.lcap * 2
+                let nbuf = malloc(ncap * sizeof(GcVal)) as ptr<GcVal>
+                let mut i: usize = 0
+                while i < obj.llen { nbuf[i] = obj.items[i]; i += 1 }
+                free(obj.items as ptr<void>)
+                obj.items = nbuf; obj.lcap = ncap
+            }
+            obj.items[obj.llen] = item
+            obj.llen += 1
+        }
+        self.objs.set(list_v.obj_id, obj)
+    }
+
+    fn list_pop(mut self, list_v: GcVal) -> GcVal {
+        if self.obj_kind(list_v) != OBJ_LIST { return GcVal::nil() }
+        let mut obj = self.objs.get(list_v.obj_id)
+        if obj.llen == 0 { return GcVal::nil() }
+        obj.llen -= 1
+        let mut out = GcVal::nil()
+        unsafe { out = obj.items[obj.llen] }
+        self.objs.set(list_v.obj_id, obj)
+        return out
+    }
+
+    fn list_get(self, list_v: GcVal, idx: usize) -> GcVal {
+        if self.obj_kind(list_v) != OBJ_LIST { return GcVal::nil() }
+        let obj = self.objs.get(list_v.obj_id)
+        if idx >= obj.llen { return GcVal::nil() }
+        unsafe { return obj.items[idx] }
+    }
+
+    fn list_set(mut self, list_v: GcVal, idx: usize, val: GcVal) {
+        if self.obj_kind(list_v) != OBJ_LIST { return }
+        let obj = self.objs.get(list_v.obj_id)
+        if idx >= obj.llen { return }
+        unsafe { obj.items[idx] = val }
+    }
+
+    fn map_set(mut self, map_v: GcVal, key: Str, val: GcVal) {
+        if self.obj_kind(map_v) != OBJ_MAP { return }
+        let saved: usize = self.roots.count()
+        self.push_root(map_v); self.push_root(val)
+
+        let cur_obj = self.objs.get(map_v.obj_id)
+        let mut i: usize = 0
+        while i < cur_obj.mlen {
+            let mut kid: usize = 0
+            unsafe { kid = cur_obj.keys[i] }
+            if self.as_str(GcVal::obj_v(kid)).eq(key) {
+                unsafe { cur_obj.vals[i] = val }
+                self.pop_roots(saved)
+                return
+            }
+            i += 1
+        }
+
+        let kv = self.new_str(key)
+        let mut obj = self.objs.get(map_v.obj_id)
+        unsafe {
+            if obj.mlen >= obj.mcap {
+                let ncap: usize = obj.mcap * 2
+                let nks = malloc(ncap * sizeof(usize)) as ptr<usize>
+                let nvs = malloc(ncap * sizeof(GcVal)) as ptr<GcVal>
+                let mut k: usize = 0
+                while k < obj.mlen { nks[k] = obj.keys[k]; nvs[k] = obj.vals[k]; k += 1 }
+                free(obj.keys as ptr<void>); free(obj.vals as ptr<void>)
+                obj.keys = nks; obj.vals = nvs; obj.mcap = ncap
+            }
+            obj.keys[obj.mlen] = kv.obj_id
+            obj.vals[obj.mlen] = val
+            obj.mlen += 1
+        }
+        self.objs.set(map_v.obj_id, obj)
+        self.pop_roots(saved)
+    }
+
+    fn map_get(self, map_v: GcVal, key: Str) -> GcVal {
+        if self.obj_kind(map_v) != OBJ_MAP { return GcVal::nil() }
+        let obj = self.objs.get(map_v.obj_id)
+        let mut i: usize = 0
+        while i < obj.mlen {
+            let mut kid: usize = 0
+            unsafe { kid = obj.keys[i] }
+            if self.as_str(GcVal::obj_v(kid)).eq(key) { unsafe { return obj.vals[i] } }
+            i += 1
+        }
+        return GcVal::nil()
+    }
+
+    fn map_keys(mut self, map_v: GcVal) -> GcVal {
+        let saved: usize = self.roots.count()
+        self.push_root(map_v)
+        let out = self.new_list()
+        self.push_root(out)
+        if self.obj_kind(map_v) == OBJ_MAP {
+            let obj = self.objs.get(map_v.obj_id)
+            let mut i: usize = 0
+            while i < obj.mlen {
+                let mut kid: usize = 0
+                unsafe { kid = obj.keys[i] }
+                self.list_push(out, GcVal::obj_v(kid))
+                i += 1
+            }
+        }
+        self.pop_roots(saved)
+        return out
+    }
+
+    fn val_len(self, v: GcVal) -> usize {
+        if v.tag != GC_OBJ { return 0 }
+        let k: i32 = self.obj_kind(v)
+        if k == OBJ_STR  { return self.objs.get(v.obj_id).slen }
+        if k == OBJ_LIST { return self.objs.get(v.obj_id).llen }
+        if k == OBJ_MAP  { return self.objs.get(v.obj_id).mlen }
+        return 0
+    }
+
+    fn fmt_val(self, sb: ptr<StrBuilder>, v: GcVal, depth: i32) {
+        unsafe {
+            if depth > 6 { sb.push_cstr("..."); return }
+            if v.tag == GC_NIL  { sb.push_cstr("nil"); return }
+            if v.tag == GC_BOOL { sb.push_cstr(if v.ival != 0 { "true" } else { "false" }); return }
+            if v.tag == GC_INT  { sb.push_i64(v.ival); return }
+            if v.tag == GC_FLOAT {
+                let mut f: f64 = v.fval
+                if f < 0.0 { sb.push_cstr("-"); f = -f }
+                let whole: i64 = f as i64
+                let frac: i64 = ((f - (whole as f64)) * 10000.0 + 0.5) as i64
+                sb.push_i64(whole); sb.push_cstr(".")
+                if frac < 1000 { sb.push_cstr("0") }
+                if frac < 100  { sb.push_cstr("0") }
+                if frac < 10   { sb.push_cstr("0") }
+                sb.push_i64(frac)
+                return
+            }
+            let k: i32 = self.obj_kind(v)
+            if k == OBJ_STR { sb.push_str(self.as_str(v)); return }
+            if k == OBJ_LIST {
+                let obj = self.objs.get(v.obj_id)
+                sb.push_cstr("[")
+                let mut i: usize = 0
+                while i < obj.llen {
+                    if i > 0 { sb.push_cstr(", ") }
+                    self.fmt_val(sb, obj.items[i], depth + 1)
+                    i += 1
+                }
+                sb.push_cstr("]")
+                return
+            }
+            if k == OBJ_MAP {
+                let obj = self.objs.get(v.obj_id)
+                sb.push_cstr("{")
+                let mut i: usize = 0
+                while i < obj.mlen {
+                    if i > 0 { sb.push_cstr(", ") }
+                    sb.push_cstr("\"")
+                    sb.push_str(self.as_str(GcVal::obj_v(obj.keys[i])))
+                    sb.push_cstr("\": ")
+                    self.fmt_val(sb, obj.vals[i], depth + 1)
+                    i += 1
+                }
+                sb.push_cstr("}")
+                return
+            }
+        }
+    }
+
+    fn to_str(self, arena: ptr<Arena>, v: GcVal) -> Str {
+        let mut sb = StrBuilder::in_arena(arena, 512)
+        self.fmt_val(&sb, v, 0)
+        return sb.as_str()
+    }
+
+    fn dyn_add(mut self, a: GcVal, b: GcVal) -> GcVal {
+        if a.tag == GC_INT && b.tag == GC_INT { return GcVal::int_v(a.ival + b.ival) }
+        if (a.tag == GC_FLOAT || a.tag == GC_INT) && (b.tag == GC_FLOAT || b.tag == GC_INT) {
+            return GcVal::float_v(a.as_f64() + b.as_f64())
+        }
+        let saved: usize = self.roots.count()
+        self.push_root(a); self.push_root(b)
+        if self.obj_kind(a) == OBJ_STR || self.obj_kind(b) == OBJ_STR {
+            let mut arena = arena_new(8192); defer arena_free(&arena)
+            let mut sb = StrBuilder::in_arena(&arena, 2048)
+            self.fmt_val(&sb, a, 0); self.fmt_val(&sb, b, 0)
+            let res = self.new_str(sb.as_str())
+            self.pop_roots(saved)
+            return res
+        }
+        if self.obj_kind(a) == OBJ_LIST && self.obj_kind(b) == OBJ_LIST {
+            let out = self.new_list(); self.push_root(out)
+            let mut i: usize = 0
+            while i < self.list_len(a) { self.list_push(out, self.list_get(a, i)); i += 1 }
+            i = 0
+            while i < self.list_len(b) { self.list_push(out, self.list_get(b, i)); i += 1 }
+            self.pop_roots(saved)
+            return out
+        }
+        self.pop_roots(saved)
+        return GcVal::nil()
+    }
+
+    fn dyn_eq(self, a: GcVal, b: GcVal) -> bool {
+        if a.tag == GC_INT && b.tag == GC_INT { return a.ival == b.ival }
+        if (a.tag == GC_FLOAT || a.tag == GC_INT) && (b.tag == GC_FLOAT || b.tag == GC_INT) {
+            return a.as_f64() == b.as_f64()
+        }
+        if a.tag != b.tag { return false }
+        if a.tag == GC_NIL  { return true }
+        if a.tag == GC_BOOL { return a.ival == b.ival }
+        if a.tag == GC_OBJ {
+            if a.obj_id == b.obj_id { return true }
+            if self.obj_kind(a) == OBJ_STR && self.obj_kind(b) == OBJ_STR {
+                return self.as_str(a).eq(self.as_str(b))
+            }
+        }
+        return false
+    }
+
+    fn drop(mut self) {
+        if !self.alive { return }
+        self.alive = false
+        let mut i: usize = 0
+        while i < self.objs.count() {
+            let mut obj = self.objs.get(i)
+            if obj.kind != OBJ_FREE { gc_release_obj_mem(&obj) }
+            i += 1
+        }
+        self.objs.free(); self.free_ids.free(); self.roots.free()
+    }
+}

@@ -1,0 +1,433 @@
+// NEXUS Developer Tool: nexus typecheck -- Static Type-Contract & Arity Checker for .nxd Source Files
+
+fn _is_valid_type(t) {
+    return t == "num" or t == "int" or t == "float" or t == "str" or t == "bool" or t == "list" or t == "map" or t == "nil" or t == "any"
+}
+
+fn _norm_type(t) {
+    if t == "int" or t == "float" { return "num" }
+    return t
+}
+
+fn _is_ident(s) {
+    n = len(s)
+    if n == 0 { return false }
+    i = 0
+    while i < n {
+        ch = str_sub(s, i, i + 1)
+        ok = (str_index_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_", ch) >= 0) or (i > 0 and str_index_of("0123456789", ch) >= 0)
+        if !ok { return false }
+        i += 1
+    }
+    return true
+}
+
+fn _is_num_lit(s) {
+    t = str_trim(s)
+    n = len(t)
+    if n == 0 { return false }
+    i = 0
+    if str_sub(t, 0, 1) == "-" {
+        i = 1
+        if n == 1 { return false }
+    }
+    dots = 0
+    digits = 0
+    while i < n {
+        ch = str_sub(t, i, i + 1)
+        if ch == "." { dots += 1; if dots > 1 { return false } }
+        else if str_index_of("0123456789", ch) >= 0 { digits += 1 }
+        else { return false }
+        i += 1
+    }
+    return digits > 0
+}
+
+fn _split_top_args(arg_str) {
+    s = str_trim(arg_str)
+    if len(s) == 0 { return [] }
+    out = []
+    cur = ""
+    depth = 0
+    in_str = false
+    esc = false
+    n = len(s)
+    i = 0
+    while i < n {
+        ch = str_sub(s, i, i + 1)
+        if in_str {
+            cur += ch
+            if esc { esc = false }
+            else if ch == "\\" { esc = true }
+            else if ch == "\"" { in_str = false }
+        } else {
+            if ch == "\"" { in_str = true; cur += ch }
+            else if ch == "(" or ch == "[" or ch == "{" { depth += 1; cur += ch }
+            else if ch == ")" or ch == "]" or ch == "}" { depth -= 1; cur += ch }
+            else if ch == "," and depth == 0 {
+                list_push(out, str_trim(cur))
+                cur = ""
+            } else {
+                cur += ch
+            }
+        }
+        i += 1
+    }
+    list_push(out, str_trim(cur))
+    return out
+}
+
+fn _strip_comment(line) {
+    in_str = false
+    esc = false
+    n = len(line)
+    i = 0
+    while i < n {
+        ch = str_sub(line, i, i + 1)
+        if in_str {
+            if esc { esc = false }
+            else if ch == "\\" { esc = true }
+            else if ch == "\"" { in_str = false }
+        } else {
+            if ch == "\"" { in_str = true }
+            else if ch == "/" and i + 1 < n and str_sub(line, i + 1, i + 2) == "/" {
+                return str_trim(str_sub(line, 0, i))
+            }
+        }
+        i += 1
+    }
+    return str_trim(line)
+}
+
+fn _infer_expr(expr, env, fns) {
+    e = str_trim(expr)
+    n = len(e)
+    if n == 0 { return "any" }
+    if e == "true" or e == "false" { return "bool" }
+    if e == "nil" { return "nil" }
+    if str_starts_with(e, "\"") and str_sub(e, n - 1, n) == "\"" { return "str" }
+    if str_starts_with(e, "[") and str_sub(e, n - 1, n) == "]" { return "list" }
+    if str_starts_with(e, "{") and str_sub(e, n - 1, n) == "}" { return "map" }
+    if _is_num_lit(e) { return "num" }
+    if _is_ident(e) and map_has(env, e) { return env[e] }
+
+    // Boolean comparisons
+    if str_contains(e, "==") or str_contains(e, "!=") or str_contains(e, "<=") or str_contains(e, ">=") or str_starts_with(e, "!") {
+        return "bool"
+    }
+
+    // Function call: fname(...)
+    lp = str_index_of(e, "(")
+    if lp > 0 and str_sub(e, n - 1, n) == ")" {
+        callee = str_trim(str_sub(e, 0, lp))
+        if callee == "len" or callee == "int" or callee == "float" or callee == "time_ms" { return "num" }
+        if callee == "str" or callee == "str_trim" or callee == "str_upper" or callee == "str_lower" or callee == "json_stringify" { return "str" }
+        if callee == "str_contains" or callee == "str_starts_with" or callee == "map_has" { return "bool" }
+        if callee == "str_split" or callee == "map_keys" { return "list" }
+        if map_has(fns, callee) { return fns[callee].ret }
+    }
+
+    // Simple binary expression inference (+, -, *, /)
+    plus_i = str_index_of(e, " + ")
+    if plus_i > 0 {
+        lt = _infer_expr(str_sub(e, 0, plus_i), env, fns)
+        rt = _infer_expr(str_sub(e, plus_i + 3, n), env, fns)
+        if lt == "str" or rt == "str" { return "str" }
+        if lt == "num" and rt == "num" { return "num" }
+    }
+    if str_contains(e, " - ") or str_contains(e, " * ") or str_contains(e, " / ") {
+        return "num"
+    }
+    return "any"
+}
+
+fn _parse_type_fn(ann, lno, diags) {
+    // Format: @type fn name(a: num, b: str) -> bool
+    rest = str_trim(str_sub(ann, 5, len(ann)))
+    if !str_starts_with(rest, "fn ") { return nil }
+    rest = str_trim(str_sub(rest, 3, len(rest)))
+    lp = str_index_of(rest, "(")
+    rp = str_index_of(rest, ")")
+    if lp <= 0 or rp <= lp { return nil }
+    name = str_trim(str_sub(rest, 0, lp))
+    pstr = str_trim(str_sub(rest, lp + 1, rp))
+    after = str_trim(str_sub(rest, rp + 1, len(rest)))
+
+    ret_t = "any"
+    arr = str_index_of(after, "->")
+    if arr >= 0 {
+        rt = str_trim(str_sub(after, arr + 2, len(after)))
+        if !_is_valid_type(rt) {
+            list_push(diags, { line: lno, level: "ERROR", code: "TC001", msg: "Unknown return type '${rt}' in @type fn ${name}" })
+        } else {
+            ret_t = _norm_type(rt)
+        }
+    }
+
+    pnames = []
+    ptypes = []
+    if len(pstr) > 0 {
+        parts = _split_top_args(pstr)
+        i = 0
+        while i < len(parts) {
+            seg = parts[i]
+            col = str_index_of(seg, ":")
+            if col > 0 {
+                pn = str_trim(str_sub(seg, 0, col))
+                pt = str_trim(str_sub(seg, col + 1, len(seg)))
+                if !_is_valid_type(pt) {
+                    list_push(diags, { line: lno, level: "ERROR", code: "TC001", msg: "Unknown parameter type '${pt}' for '${pn}' in ${name}" })
+                    pt = "any"
+                } else {
+                    pt = _norm_type(pt)
+                }
+                list_push(pnames, pn)
+                list_push(ptypes, pt)
+            } else {
+                list_push(pnames, seg)
+                list_push(ptypes, "any")
+            }
+            i += 1
+        }
+    }
+    return { name: name, params: pnames, types: ptypes, ret: ret_t, min_args: len(pnames), max_args: len(pnames) }
+}
+
+fn _check_call(call_expr, lno, env, fns, diags) {
+    e = str_trim(call_expr)
+    lp = str_index_of(e, "(")
+    if lp <= 0 or str_sub(e, len(e) - 1, len(e)) != ")" { return }
+    callee = str_trim(str_sub(e, 0, lp))
+    if !_is_ident(callee) or !map_has(fns, callee) { return }
+    sig = fns[callee]
+    args = _split_top_args(str_sub(e, lp + 1, len(e) - 1))
+    argc = len(args)
+    if argc < sig.min_args or argc > sig.max_args {
+        list_push(diags, { line: lno, level: "ERROR", code: "TC003", msg: "Call '${callee}' expects ${sig.min_args}..${sig.max_args} arg(s), got ${argc}" })
+        return
+    }
+    i = 0
+    while i < argc and i < len(sig.types) {
+        exp_t = sig.types[i]
+        if exp_t != "any" {
+            got_t = _infer_expr(args[i], env, fns)
+            if got_t != "any" and got_t != exp_t {
+                list_push(diags, { line: lno, level: "ERROR", code: "TC004", msg: "Call '${callee}' arg #${i + 1} ('${sig.params[i]}'): expected ${exp_t}, got ${got_t}" })
+            }
+        }
+        i += 1
+    }
+}
+
+// Statically typecheck a NEXUS source string and return { errors, diagnostics, functions_checked }
+fn typecheck_source(src) {
+    clean = str_replace(str_replace(src, "\r\n", "\n"), "\r", "\n")
+    lines = str_split(clean, "\n")
+    diags = []
+    fns = {}
+    pending_fn_ann = nil
+
+    // Pass 1: Collect all top-level function definitions and @type fn contracts
+    depth = 0
+    i = 0
+    while i < len(lines) {
+        raw = str_trim(lines[i])
+        lno = i + 1
+        if str_starts_with(raw, "//") {
+            body = str_trim(str_sub(raw, 2, len(raw)))
+            if str_starts_with(body, "@type ") {
+                pending_fn_ann = _parse_type_fn(body, lno, diags)
+            }
+            i += 1
+            continue
+        }
+        code = _strip_comment(raw)
+        if depth == 0 and str_starts_with(code, "fn ") {
+            rest = str_trim(str_sub(code, 3, len(code)))
+            lp = str_index_of(rest, "(")
+            rp = str_index_of(rest, ")")
+            if lp > 0 and rp > lp {
+                fname = str_trim(str_sub(rest, 0, lp))
+                pstr = str_trim(str_sub(rest, lp + 1, rp))
+                pnames = []
+                ptypes = []
+                min_a = 0
+                if len(pstr) > 0 {
+                    ps = _split_top_args(pstr)
+                    k = 0
+                    while k < len(ps) {
+                        seg = ps[k]
+                        eq = str_index_of(seg, "=")
+                        if eq > 0 {
+                            list_push(pnames, str_trim(str_sub(seg, 0, eq)))
+                        } else {
+                            list_push(pnames, seg)
+                            min_a += 1
+                        }
+                        list_push(ptypes, "any")
+                        k += 1
+                    }
+                }
+                if pending_fn_ann != nil and pending_fn_ann.name == fname {
+                    pending_fn_ann["min_args"] = min_a
+                    pending_fn_ann["max_args"] = len(pnames)
+                    fns[fname] = pending_fn_ann
+                } else {
+                    fns[fname] = { name: fname, params: pnames, types: ptypes, ret: "any", min_args: min_a, max_args: len(pnames) }
+                }
+            }
+            pending_fn_ann = nil
+        } else if len(code) > 0 {
+            pending_fn_ann = nil
+        }
+
+        // Update brace depth
+        in_str = false; esc = false; k = 0
+        while k < len(code) {
+            ch = str_sub(code, k, k + 1)
+            if in_str {
+                if esc { esc = false } else if ch == "\\" { esc = true } else if ch == "\"" { in_str = false }
+            } else {
+                if ch == "\"" { in_str = true }
+                else if ch == "{" { depth += 1 }
+                else if ch == "}" and depth > 0 { depth -= 1 }
+            }
+            k += 1
+        }
+        i += 1
+    }
+
+    // Pass 2: Validate @var annotations, assignments, calls, and return types
+    global_env = {}
+    locked_vars = {}
+    cur_env = global_env
+    cur_fn = nil
+    pending_var_name = nil
+    pending_var_type = nil
+    depth = 0
+    i = 0
+    while i < len(lines) {
+        raw = str_trim(lines[i])
+        lno = i + 1
+        if str_starts_with(raw, "//") {
+            body = str_trim(str_sub(raw, 2, len(raw)))
+            if str_starts_with(body, "@var ") {
+                vr = str_trim(str_sub(body, 5, len(body)))
+                col = str_index_of(vr, ":")
+                if col > 0 {
+                    vn = str_trim(str_sub(vr, 0, col))
+                    vt = str_trim(str_sub(vr, col + 1, len(vr)))
+                    if !_is_valid_type(vt) {
+                        list_push(diags, { line: lno, level: "ERROR", code: "TC001", msg: "Unknown variable type '${vt}' for '${vn}'" })
+                    } else {
+                        pending_var_name = vn
+                        pending_var_type = _norm_type(vt)
+                    }
+                }
+            }
+            i += 1
+            continue
+        }
+
+        code = _strip_comment(raw)
+        if len(code) == 0 { i += 1; continue }
+
+        if depth == 0 and str_starts_with(code, "fn ") {
+            rest = str_trim(str_sub(code, 3, len(code)))
+            lp = str_index_of(rest, "(")
+            if lp > 0 {
+                fname = str_trim(str_sub(rest, 0, lp))
+                if map_has(fns, fname) {
+                    cur_fn = fns[fname]
+                    cur_env = {}
+                    gk = map_keys(global_env)
+                    g = 0
+                    while g < len(gk) { cur_env[gk[g]] = global_env[gk[g]]; g += 1 }
+                    p = 0
+                    while p < len(cur_fn.params) {
+                        cur_env[cur_fn.params[p]] = cur_fn.types[p]
+                        p += 1
+                    }
+                }
+            }
+        } else if str_starts_with(code, "return ") {
+            rhs = str_trim(str_sub(code, 7, len(code)))
+            _check_call(rhs, lno, cur_env, fns, diags)
+            if cur_fn != nil and cur_fn.ret != "any" {
+                rt = _infer_expr(rhs, cur_env, fns)
+                if rt != "any" and rt != cur_fn.ret {
+                    list_push(diags, { line: lno, level: "ERROR", code: "TC005", msg: "Function '${cur_fn.name}' must return ${cur_fn.ret}, got ${rt}" })
+                }
+            }
+        } else {
+            eq = str_index_of(code, " = ")
+            if eq > 0 {
+                lhs = str_trim(str_sub(code, 0, eq))
+                rhs = str_trim(str_sub(code, eq + 3, len(code)))
+                _check_call(rhs, lno, cur_env, fns, diags)
+                if _is_ident(lhs) {
+                    inferred = _infer_expr(rhs, cur_env, fns)
+                    if pending_var_name == lhs and pending_var_type != nil {
+                        locked_vars[lhs] = pending_var_type
+                        cur_env[lhs] = pending_var_type
+                        if inferred != "any" and inferred != pending_var_type {
+                            list_push(diags, { line: lno, level: "ERROR", code: "TC002", msg: "Variable '${lhs}' declared as ${pending_var_type}, assigned ${inferred}" })
+                        }
+                        pending_var_name = nil; pending_var_type = nil
+                    } else if map_has(locked_vars, lhs) {
+                        exp_v = locked_vars[lhs]
+                        if inferred != "any" and inferred != exp_v {
+                            list_push(diags, { line: lno, level: "ERROR", code: "TC002", msg: "Variable '${lhs}' is typed ${exp_v}, cannot assign ${inferred}" })
+                        }
+                    } else {
+                        cur_env[lhs] = inferred
+                        if depth == 0 { global_env[lhs] = inferred }
+                    }
+                }
+            } else {
+                _check_call(code, lno, cur_env, fns, diags)
+            }
+        }
+
+        // Update brace depth and close function scope
+        in_str = false; esc = false; k = 0
+        while k < len(code) {
+            ch = str_sub(code, k, k + 1)
+            if in_str {
+                if esc { esc = false } else if ch == "\\" { esc = true } else if ch == "\"" { in_str = false }
+            } else {
+                if ch == "\"" { in_str = true }
+                else if ch == "{" { depth += 1 }
+                else if ch == "}" {
+                    if depth > 0 { depth -= 1 }
+                    if depth == 0 { cur_fn = nil; cur_env = global_env }
+                }
+            }
+            k += 1
+        }
+        i += 1
+    }
+
+    return { errors: len(diags), diagnostics: diags, functions_checked: len(map_keys(fns)) }
+}
+
+fn _run_cli(args) {
+    assert(len(args) >= 1, "Usage: nexus typecheck <file.nxd>")
+    target = args[0]
+    res = typecheck_source(read_file(target))
+    k = 0
+    while k < len(res.diagnostics) {
+        d = res.diagnostics[k]
+        print("  ${target}:${d.line}: [${d.level} ${d.code}] ${d.msg}")
+        k += 1
+    }
+    print("[TYPECHECK] ${target}: ${res.errors} error(s), ${res.functions_checked} function(s) checked")
+    if res.errors > 0 {
+        assert(false, "Typecheck failed for ${target}")
+    }
+}
+
+_cli = cli_args()
+if len(_cli) > 0 and _cli[0] != "--import-mode" {
+    _run_cli(_cli)
+}

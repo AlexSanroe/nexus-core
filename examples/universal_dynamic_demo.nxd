@@ -1,0 +1,40 @@
+print("=== NEXUS v10.0.0 Unified Dynamic GC Platform ===")
+app = { name: "NEXUS", version: 10, domains: ["Apps", "Web", "Games", "AI/ML", "DB", "OS"] }
+app.status = "LIVE"
+push(app.domains, "Robotics")
+print("Platform:", app.name, "v" + app.version, "[" + app.status + "] Domains:", len(app.domains))
+
+sum = 0
+for n in range(11) { sum += n }
+assert(sum == 55, "for-in sum == 55")
+
+// 1. Dynamic AI Neural Network (XOR backprop)
+X = [[0, 0], [0, 1], [1, 0], [1, 1]]
+Y = [[0], [1], [1], [0]]
+model = ai_train_mlp(X, Y, 4, 2500, 0.8)
+p00 = ai_predict_mlp(model, [0, 0])[0]
+p01 = ai_predict_mlp(model, [0, 1])[0]
+p10 = ai_predict_mlp(model, [1, 0])[0]
+p11 = ai_predict_mlp(model, [1, 1])[0]
+print("AI XOR Trained! loss =", model.loss, "| preds:", p00, p01, p10, p11)
+assert(model.loss < 0.02 and p00 < 0.2 and p01 > 0.8 and p10 > 0.8 and p11 < 0.2, "Dynamic AI XOR converged")
+
+// 2. Dynamic Relational Database
+users = db_new()
+db_insert(users, { id: 1, name: "Alex", role: "Creator" })
+db_insert(users, { id: 2, name: "Maya", role: "AI Lead" })
+db_insert(users, { id: 3, name: "Sam",  role: "Creator" })
+creators = db_where(users, "role", "Creator")
+assert(len(creators) == 2, "DB where returned 2 rows")
+
+// 3. Dynamic 3D Graphics & Web App
+gfx_init(400, 260); gfx_clear(11, 17, 32); gfx_cube(0.62, 0.40, 3.8); gfx_rect(14, 14, 110, 18, 56, 189, 248)
+assert(gfx_save("build/v10_dyn_3d.bmp"), "3D render saved")
+assert(web_save("build/v10_dyn_web.html", "NEXUS Dynamic Web App", "<h1>NEXUS v10.0 Web App</h1><div class='card'>AI XOR Loss: " + model.loss + "</div>"), "Web app saved")
+
+// 4. Crypto + Automatic Mark-and-Sweep GC
+assert(base64_decode(base64_encode("NEXUS v10")) == "NEXUS v10", "Base64 round-trip")
+print("SHA-256('NEXUS') =", sha256("NEXUS"))
+for k in range(120) { garbage = { idx: k, payload: "temp-" + k } }
+print("Final GC sweep freed:", gc_collect())
+gc_stats()

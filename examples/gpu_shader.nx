@@ -1,0 +1,361 @@
+// NEXUS 0.7.2 -- Real-Time GPU Raymarched 3D Engine (OpenGL 3.3 Core GLSL via NEXUS Function Pointers)
+import "std/time"
+import "std/win32"
+import "std/gl"
+import "std/gl_shader"
+
+const VK_1: i32 = 0x31
+const VK_2: i32 = 0x32
+const VK_3: i32 = 0x33
+
+extern "C" {
+    fn snprintf(buf: ptr<u8>, n: usize, fmt: ptr<u8>, ...) -> i32
+}
+
+fn main() -> i32 {
+    let mut win = gl_window_create("NEXUS 0.7.2 Programmable GPU Shader Engine (GLSL 330)", 1024, 620)
+    if !win.ok {
+        unsafe { printf("Failed to create OpenGL window\n") }
+        return 1
+    }
+    defer gl_window_destroy(&win)
+
+    unsafe {
+        let renderer = glGetString(GL_RENDERER)
+        let version  = glGetString(GL_VERSION)
+        let glsl_ver = glGetString(GL_SHADING_LANGUAGE_VERSION)
+        printf("[NEXUS GPU] Renderer : %s\n", renderer)
+        printf("[NEXUS GPU] OpenGL   : %s\n", version)
+        printf("[NEXUS GPU] GLSL     : %s\n", glsl_ver)
+    }
+
+    let mut glp = gl_procs_load()
+    if !glp.ok {
+        unsafe { printf("GPU driver does not expose OpenGL 3.3+ shader entry points\n") }
+        return 1
+    }
+
+    let vs_src = """
+#version 330 core
+layout(location = 0) in vec2 a_pos;
+out vec2 v_uv;
+void main() {
+    v_uv = a_pos * 0.5 + 0.5;
+    gl_Position = vec4(a_pos, 0.0, 1.0);
+}
+"""
+
+    let fs_src = """
+#version 330 core
+in vec2 v_uv;
+out vec4 fragColor;
+
+uniform float u_time;
+uniform vec2  u_res;
+uniform vec3  u_cam;
+uniform float u_mode;
+
+mat2 rot2(float a) {
+    float c = cos(a), s = sin(a);
+    return mat2(c, -s, s, c);
+}
+
+float smin(float a, float b, float k) {
+    float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
+    return mix(b, a, h) - k * h * (1.0 - h);
+}
+
+float sdTorus(vec3 p, vec2 t) {
+    vec2 q = vec2(length(p.xz) - t.x, p.y);
+    return length(q) - t.y;
+}
+
+float sdOcta(vec3 p, float s) {
+    p = abs(p);
+    return (p.x + p.y + p.z - s) * 0.57735027;
+}
+
+// Returns vec2(distance, material_id)
+vec2 mapScene(vec3 p) {
+    float floorD = p.y + 1.55;
+    vec2 res = vec2(floorD, 1.0);
+
+    // Central morphing liquid-metal octahedron/sphere core
+    vec3 q = p - vec3(0.0, 0.15 + 0.15 * sin(u_time * 1.4), 0.0);
+    q.xz *= rot2(u_time * 0.7);
+    q.xy *= rot2(u_time * 0.45);
+    float core = mix(length(q) - 0.85, sdOcta(q, 1.25), 0.5 + 0.5 * sin(u_time * 0.9));
+
+    // Orbiting fused metaballs
+    for (int i = 0; i < 3; i++) {
+        float fi = float(i);
+        float ang = u_time * (1.1 + fi * 0.25) + fi * 2.094395;
+        vec3 orb = vec3(cos(ang) * 1.65, sin(u_time * 1.3 + fi * 2.0) * 0.55 + 0.15, sin(ang) * 1.65);
+        core = smin(core, length(p - orb) - 0.36, 0.48);
+    }
+    if (core < res.x) res = vec2(core, 2.0);
+
+    // Tilted energy ring
+    vec3 r = p - vec3(0.0, 0.15, 0.0);
+    r.yz *= rot2(0.55 + 0.25 * sin(u_time * 0.6));
+    r.xz *= rot2(-u_time * 0.8);
+    float ring = sdTorus(r, vec2(2.35, 0.09));
+    if (ring < res.x) res = vec2(ring, 3.0);
+
+    return res;
+}
+
+vec3 calcNormal(vec3 p) {
+    vec2 e = vec2(0.0015, -0.0015);
+    return normalize(
+        e.xyy * mapScene(p + e.xyy).x +
+        e.yyx * mapScene(p + e.yyx).x +
+        e.yxy * mapScene(p + e.yxy).x +
+        e.xxx * mapScene(p + e.xxx).x
+    );
+}
+
+float softShadow(vec3 ro, vec3 rd) {
+    float res = 1.0;
+    float t = 0.04;
+    for (int i = 0; i < 28; i++) {
+        float h = mapScene(ro + rd * t).x;
+        res = min(res, 10.0 * h / t);
+        t += clamp(h, 0.03, 0.35);
+        if (res < 0.005 || t > 14.0) break;
+    }
+    return clamp(res, 0.0, 1.0);
+}
+
+float calcAO(vec3 p, vec3 n) {
+    float occ = 0.0, sca = 1.0;
+    for (int i = 0; i < 5; i++) {
+        float h = 0.03 + 0.14 * float(i);
+        float d = mapScene(p + h * n).x;
+        occ += (h - d) * sca;
+        sca *= 0.72;
+    }
+    return clamp(1.0 - 2.4 * occ, 0.0, 1.0);
+}
+
+vec3 getPalette(float mode, float idx) {
+    if (mode < 0.5) {
+        if (idx < 1.5) return vec3(0.08, 0.78, 1.00); // Cyan Cyber
+        return vec3(0.15, 0.96, 0.62);
+    } else if (mode < 1.5) {
+        if (idx < 1.5) return vec3(1.00, 0.42, 0.14); // Solar Forge
+        return vec3(1.00, 0.82, 0.22);
+    } else {
+        if (idx < 1.5) return vec3(0.76, 0.32, 1.00); // Nebula Violet
+        return vec3(0.22, 0.85, 1.00);
+    }
+}
+
+vec3 shadeBg(vec3 rd) {
+    float g = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
+    vec3 lo = vec3(0.02, 0.03, 0.06);
+    vec3 hi = vec3(0.06, 0.10, 0.18) + 0.04 * getPalette(u_mode, 1.0);
+    return mix(lo, hi, pow(g, 0.85));
+}
+
+vec3 shadeSurface(vec3 p, vec3 n, vec3 rd, float matId) {
+    vec3 lightPos = vec3(4.5 * cos(u_time * 0.5), 5.2, 4.5 * sin(u_time * 0.5));
+    vec3 ldir = normalize(lightPos - p);
+    float diff = max(dot(n, ldir), 0.0);
+    float sh = softShadow(p + n * 0.01, ldir);
+    float ao = calcAO(p, n);
+    float fres = pow(1.0 - max(dot(n, -rd), 0.0), 4.0);
+    vec3 hvec = normalize(ldir - rd);
+    float spec = pow(max(dot(n, hvec), 0.0), 64.0);
+
+    vec3 c1 = getPalette(u_mode, 1.0);
+    vec3 c2 = getPalette(u_mode, 2.0);
+    vec3 baseCol = vec3(0.10);
+
+    if (matId < 1.5) {
+        vec2 grid = abs(fract(p.xz * 0.8 - 0.5) - 0.5) / fwidth(p.xz * 0.8);
+        float line = 1.0 - min(min(grid.x, grid.y), 1.0);
+        float radial = exp(-0.07 * dot(p.xz, p.xz));
+        baseCol = mix(vec3(0.04, 0.05, 0.08), c1 * 0.85, line * radial);
+    } else if (matId < 2.5) {
+        baseCol = mix(c1 * 0.55, c2 * 0.95, 0.5 + 0.5 * n.y);
+    } else {
+        baseCol = c2 * 1.4;
+    }
+
+    vec3 col = baseCol * (0.16 * ao + 0.95 * diff * sh) + vec3(1.0) * spec * sh * 0.9 + c1 * fres * 0.65;
+    if (matId > 2.5) col += c2 * 0.65;
+    return col;
+}
+
+void main() {
+    vec2 uv = (gl_FragCoord.xy - 0.5 * u_res) / u_res.y;
+
+    float yaw = u_cam.x;
+    float pitch = u_cam.y;
+    float dist = u_cam.z;
+
+    vec3 ro = vec3(
+        dist * cos(pitch) * sin(yaw),
+        dist * sin(pitch) + 0.15,
+        dist * cos(pitch) * cos(yaw)
+    );
+    vec3 target = vec3(0.0, 0.05, 0.0);
+    vec3 fw = normalize(target - ro);
+    vec3 ri = normalize(cross(fw, vec3(0.0, 1.0, 0.0)));
+    vec3 up = cross(ri, fw);
+    vec3 rd = normalize(fw * 1.45 + uv.x * ri + uv.y * up);
+
+    float t = 0.0;
+    float matId = -1.0;
+    for (int i = 0; i < 88; i++) {
+        vec2 h = mapScene(ro + rd * t);
+        if (h.x < 0.002) { matId = h.y; break; }
+        t += h.x;
+        if (t > 28.0) break;
+    }
+
+    vec3 col = shadeBg(rd);
+    if (matId > 0.0) {
+        vec3 p = ro + rd * t;
+        vec3 n = calcNormal(p);
+        col = shadeSurface(p, n, rd, matId);
+
+        // 1-bounce glossy reflection
+        vec3 rrd = reflect(rd, n);
+        float rt = 0.03;
+        float rmat = -1.0;
+        for (int i = 0; i < 40; i++) {
+            vec2 rh = mapScene(p + rrd * rt);
+            if (rh.x < 0.004) { rmat = rh.y; break; }
+            rt += rh.x;
+            if (rt > 16.0) break;
+        }
+        vec3 reflCol = (rmat > 0.0)
+            ? shadeSurface(p + rrd * rt, calcNormal(p + rrd * rt), rrd, rmat)
+            : shadeBg(rrd);
+        float reflStrength = (matId < 1.5) ? 0.35 : 0.42;
+        col = mix(col, reflCol, reflStrength);
+
+        // Exponential depth fog
+        col = mix(col, shadeBg(rd), 1.0 - exp(-0.0065 * t * t));
+    }
+
+    // ACES-like filmic tone mapping + gamma
+    col = (col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14);
+    col = pow(clamp(col, 0.0, 1.0), vec3(0.4545));
+    fragColor = vec4(col, 1.0);
+}
+"""
+
+    let prog: u32 = gl_build_program(&glp, vs_src, fs_src)
+    if prog == 0 { return 1 }
+
+    // Upload fullscreen triangle pair into GPU VAO + VBO
+    let mut vao: u32 = 0
+    let mut vbo: u32 = 0
+    let mut quad: [f32; 12] = [
+        -1.0, -1.0,  1.0, -1.0,  1.0,  1.0,
+        -1.0, -1.0,  1.0,  1.0, -1.0,  1.0
+    ]
+
+    let mut loc_time: i32 = -1
+    let mut loc_res: i32  = -1
+    let mut loc_cam: i32  = -1
+    let mut loc_mode: i32 = -1
+
+    unsafe {
+        glp.GenVertexArrays(1, &vao)
+        glp.BindVertexArray(vao)
+        glp.GenBuffers(1, &vbo)
+        glp.BindBuffer(GL_ARRAY_BUFFER, vbo)
+        glp.BufferData(GL_ARRAY_BUFFER, (12 * sizeof(f32)) as isize, (&quad[0]) as ptr<void>, GL_STATIC_DRAW)
+        glp.EnableVertexAttribArray(0)
+        glp.VertexAttribPointer(0, 2, GL_FLOAT, 0, (2 * sizeof(f32)) as i32, null)
+
+        glp.UseProgram(prog)
+        loc_time = glp.GetUniformLocation(prog, "u_time")
+        loc_res  = glp.GetUniformLocation(prog, "u_res")
+        loc_cam  = glp.GetUniformLocation(prog, "u_cam")
+        loc_mode = glp.GetUniformLocation(prog, "u_mode")
+    }
+
+    let mut cam_yaw: f32   = 0.45
+    let mut cam_pitch: f32 = 0.28
+    let mut cam_dist: f32  = 5.6
+    let mut mode: f32      = 0.0
+    let mut sim_time: f64  = 0.0
+    let mut paused: bool   = false
+    let mut prev_space: bool = false
+
+    let mut prev_sec: f64 = time_sec()
+    let mut fps_sec: f64  = prev_sec
+    let mut frames: u64   = 0
+    let mut title_buf: [u8; 180] = []
+    let mut rc = WinRect {}
+
+    while true {
+        win32_pump_events()
+        unsafe { if IsWindow(win.hwnd) == 0 { break } }
+        if key_down(VK_ESCAPE) { break }
+
+        let now_sec: f64 = time_sec()
+        let dt: f64 = now_sec - prev_sec
+        prev_sec = now_sec
+        if !paused { sim_time += dt }
+
+        if key_down(VK_LEFT)  || key_down(VK_A) { cam_yaw -= (1.7 * dt) as f32 }
+        if key_down(VK_RIGHT) || key_down(VK_D) { cam_yaw += (1.7 * dt) as f32 }
+        if key_down(VK_UP)    || key_down(VK_W) { cam_pitch += (1.2 * dt) as f32 }
+        if key_down(VK_DOWN)  || key_down(VK_S) { cam_pitch -= (1.2 * dt) as f32 }
+        if key_down(VK_Q) { cam_dist -= (3.5 * dt) as f32 }
+        if key_down(VK_E) { cam_dist += (3.5 * dt) as f32 }
+        if key_down(VK_1) { mode = 0.0 }
+        if key_down(VK_2) { mode = 1.0 }
+        if key_down(VK_3) { mode = 2.0 }
+
+        if cam_dist < 2.8 { cam_dist = 2.8 }
+        if cam_dist > 12.0 { cam_dist = 12.0 }
+        if cam_pitch > 1.25 { cam_pitch = 1.25 }
+        if cam_pitch < -0.15 { cam_pitch = -0.15 }
+
+        let sp = key_down(VK_SPACE)
+        if sp && !prev_space { paused = !paused }
+        prev_space = sp
+
+        unsafe {
+            GetClientRect(win.hwnd, &rc)
+            let mut w: i32 = rc.right - rc.left
+            let mut h: i32 = rc.bottom - rc.top
+            if w < 1 { w = 1 }
+            if h < 1 { h = 1 }
+            glViewport(0, 0, w, h)
+
+            glp.UseProgram(prog)
+            glp.Uniform1f(loc_time, sim_time as f32)
+            glp.Uniform2f(loc_res, w as f32, h as f32)
+            glp.Uniform3f(loc_cam, cam_yaw, cam_pitch, cam_dist)
+            glp.Uniform1f(loc_mode, mode)
+
+            glp.BindVertexArray(vao)
+            glDrawArrays(GL_TRIANGLES, 0, 6)
+            SwapBuffers(win.hdc)
+        }
+
+        frames += 1
+        if now_sec - fps_sec >= 0.4 {
+            let fps: f64 = (frames as f64) / (now_sec - fps_sec)
+            unsafe {
+                snprintf(&title_buf[0], 180,
+                         "NEXUS 0.7.2 GPU Raymarched Shader (GLSL 330) | %.1f FPS | WASD: Orbit | Q/E: Zoom | 1/2/3: Theme | ESC: Exit",
+                         fps)
+                SetWindowTextA(win.hwnd, &title_buf[0])
+            }
+            frames = 0
+            fps_sec = now_sec
+        }
+    }
+
+    unsafe { glp.DeleteProgram(prog) }
+    return 0
+}

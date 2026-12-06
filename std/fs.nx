@@ -1,0 +1,59 @@
+// NEXUS Standard Library: Native File System I/O (Direct C ABI, Zero GC)
+import "std/mem"
+import "std/str"
+
+const SEEK_SET: i32 = 0
+const SEEK_END: i32 = 2
+
+extern "C" {
+    fn fopen(path: ptr<u8>, mode: ptr<u8>) -> ptr<void>
+    fn fclose(f: ptr<void>) -> i32
+    fn fseek(f: ptr<void>, offset: i32, origin: i32) -> i32
+    fn ftell(f: ptr<void>) -> i32
+    fn fread(buf: ptr<void>, size: usize, count: usize, f: ptr<void>) -> usize
+    fn fwrite(buf: ptr<void>, size: usize, count: usize, f: ptr<void>) -> usize
+}
+
+fn fs_exists(path: ptr<u8>) -> bool {
+    unsafe {
+        let f = fopen(path, "rb")
+        if f == null { return false }
+        fclose(f)
+        return true
+    }
+}
+
+fn fs_write_file(path: ptr<u8>, data: Str) -> bool {
+    unsafe {
+        let f = fopen(path, "wb")
+        if f == null { return false }
+        let written = fwrite(data.bytes.ptr as ptr<void>, 1, data.bytes.len, f)
+        fclose(f)
+        return written == data.bytes.len
+    }
+}
+
+fn fs_read_file(arena: ptr<Arena>, path: ptr<u8>) -> Str {
+    unsafe {
+        let f = fopen(path, "rb")
+        if f == null { return Str::from_cstr("") }
+        fseek(f, 0, SEEK_END)
+        let sz_i32 = ftell(f)
+        fseek(f, 0, SEEK_SET)
+        if sz_i32 <= 0 {
+            fclose(f)
+            return Str::from_cstr("")
+        }
+        let sz: usize = sz_i32 as usize
+        let raw = arena_alloc(arena, sz + 1, 8)
+        if raw == null {
+            fclose(f)
+            return Str::from_cstr("")
+        }
+        let buf = raw as ptr<u8>
+        let got = fread(raw, 1, sz, f)
+        buf[got] = 0
+        fclose(f)
+        return Str { bytes: buf[0..got] }
+    }
+}

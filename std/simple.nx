@@ -1,0 +1,26 @@
+// NEXUS v4.0.0 -- NEXUS Simple (Zero-Boilerplate Beginner Helpers)
+import "std/str"
+
+fn show(msg: ptr<u8>) {
+    unsafe { printf("%s\n", msg) }
+}
+
+fn show_str(s: Str) {
+    s.println()
+}
+
+fn show_int(v: i64) {
+    unsafe { printf("%lld\n", v) }
+}
+
+fn show_float(v: f64) {
+    unsafe { printf("%.6f\n", v) }
+}
+
+fn show_bool(v: bool) {
+    if v {
+        unsafe { printf("true\n") }
+    } else {
+        unsafe { printf("false\n") }
+    }
+}

@@ -1,0 +1,128 @@
+// NEXUS Developer Tool: nexus fmt -- Native String/Comment-Aware Source Formatter
+
+fn _spaces(n) {
+    out = ""
+    i = 0
+    while i < n { out += " "; i += 1 }
+    return out
+}
+
+fn _count_braces(line) {
+    in_str = false
+    esc = false
+    opens = 0
+    closes = 0
+    leading_closes = 0
+    saw_code = false
+    n = len(line)
+    i = 0
+    while i < n {
+        ch = str_sub(line, i, i + 1)
+        if in_str {
+            if esc {
+                esc = false
+            } else if ch == "\\" {
+                esc = true
+            } else if ch == "\"" {
+                in_str = false
+            }
+        } else {
+            if ch == "/" and i + 1 < n and str_sub(line, i + 1, i + 2) == "/" {
+                break
+            }
+            if ch == "\"" {
+                in_str = true
+                saw_code = true
+            } else if ch == "{" {
+                opens += 1
+                saw_code = true
+            } else if ch == "}" {
+                closes += 1
+                if !saw_code { leading_closes += 1 }
+                saw_code = true
+            } else if ch != " " and ch != "\t" {
+                saw_code = true
+            }
+        }
+        i += 1
+    }
+    return { opens: opens, closes: closes, leading: leading_closes }
+}
+
+fn format_source(src) {
+    clean = str_replace(src, "\r\n", "\n")
+    clean = str_replace(clean, "\r", "\n")
+    lines = str_split(clean, "\n")
+    out = []
+    indent = 0
+    prev_blank = false
+    last_opened = false
+
+    i = 0
+    while i < len(lines) {
+        trimmed = str_trim(lines[i])
+        if len(trimmed) == 0 {
+            if !prev_blank and len(out) > 0 and !last_opened {
+                list_push(out, "")
+                prev_blank = true
+            }
+            i += 1
+            continue
+        }
+        if str_starts_with(trimmed, "}") and len(out) > 0 and len(out[len(out) - 1]) == 0 {
+            list_pop(out)
+        }
+        prev_blank = false
+        b = _count_braces(trimmed)
+        line_indent = indent - b.leading
+        if line_indent < 0 { line_indent = 0 }
+        list_push(out, _spaces(line_indent * 4) + trimmed)
+        indent = indent + b.opens - b.closes
+        if indent < 0 { indent = 0 }
+        last_opened = (len(trimmed) > 0 and str_sub(trimmed, len(trimmed) - 1, len(trimmed)) == "{")
+        i += 1
+    }
+
+    while len(out) > 0 and len(out[len(out) - 1]) == 0 {
+        list_pop(out)
+    }
+
+    res = ""
+    j = 0
+    while j < len(out) {
+        res += out[j] + "\n"
+        j += 1
+    }
+    return res
+}
+
+fn _run_cli(args) {
+    check_only = false
+    target = nil
+    i = 0
+    while i < len(args) {
+        if args[i] == "--check" { check_only = true }
+        else if target == nil { target = args[i] }
+        i += 1
+    }
+    assert(target != nil, "Usage: nexus fmt [--check] <file.nxd>")
+    orig = read_file(target)
+    norm_orig = str_replace(str_replace(orig, "\r\n", "\n"), "\r", "\n")
+    formatted = format_source(orig)
+    if check_only {
+        if norm_orig == formatted {
+            print("[FMT OK] ${target} is properly formatted")
+        } else {
+            print("[FMT DIFF] ${target} requires formatting")
+            assert(false, "Formatting check failed for ${target}")
+        }
+    } else {
+        write_file(target, formatted)
+        print("[FMT] Formatted ${target} (${len(formatted)} bytes)")
+    }
+}
+
+_cli = cli_args()
+if len(_cli) > 0 and _cli[0] != "--import-mode" {
+    _run_cli(_cli)
+}

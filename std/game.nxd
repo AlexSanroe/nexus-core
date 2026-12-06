@@ -1,0 +1,104 @@
+// NEXUS 1.0 Standard Library: std/game -- 2D Framebuffer Engine, Entities, Collisions & 5x7 Pixel HUD Font
+
+_DIGITS = [
+    ["111", "101", "101", "101", "111"],
+    ["010", "110", "010", "010", "111"],
+    ["111", "001", "111", "100", "111"],
+    ["111", "001", "111", "001", "111"],
+    ["101", "101", "111", "001", "001"],
+    ["111", "100", "111", "001", "111"],
+    ["111", "100", "111", "101", "111"],
+    ["111", "001", "010", "010", "010"],
+    ["111", "101", "111", "101", "111"],
+    ["111", "101", "111", "001", "111"]
+]
+
+fn clamp(v, lo, hi) {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+fn rects_overlap(ax, ay, aw, ah, bx, by, bw, bh) {
+    return ax < bx + bw and ax + aw > bx and ay < by + bh and ay + ah > by
+}
+
+fn circles_overlap(ax, ay, ar, bx, by, br) {
+    dx = ax - bx
+    dy = ay - by
+    r = ar + br
+    return (dx * dx + dy * dy) <= (r * r)
+}
+
+class Entity {
+    fn init(x, y, w, h, color) {
+        this.x = x; this.y = y; this.w = w; this.h = h
+        this.vx = 0; this.vy = 0
+        this.color = color
+        this.alive = true
+    }
+
+    fn step(dt) {
+        this.x += this.vx * dt
+        this.y += this.vy * dt
+    }
+
+    fn hits(other) {
+        return this.alive and other.alive and rects_overlap(this.x, this.y, this.w, this.h, other.x, other.y, other.w, other.h)
+    }
+
+    fn draw(win_id) {
+        if this.alive { win_rect(win_id, this.x, this.y, this.w, this.h, this.color) }
+    }
+}
+
+class Game {
+    fn init(w, h, title, headless) {
+        this.w = w; this.h = h
+        this.win = win_open(w, h, title, headless)
+    }
+
+    fn clear(col)              { win_clear(this.win, col) }
+    fn rect(x, y, w, h, col)   { win_rect(this.win, x, y, w, h, col) }
+    fn circle(x, y, r, col)    { win_circle(this.win, x, y, r, col) }
+    fn line(x0, y0, x1, y1, c) { win_line(this.win, x0, y0, x1, y1, c) }
+    fn pixel(x, y)             { return win_get_pixel(this.win, x, y) }
+    fn key(k)                  { return win_key(this.win, k) }
+    fn mouse()                 { return win_mouse(this.win) }
+    fn poll()                  { return win_poll(this.win) }
+    fn present()               { win_present(this.win) }
+    fn save_bmp(p)             { return win_save_bmp(this.win, p) }
+    fn close()                 { win_close(this.win) }
+
+    fn draw_digit(x, y, d, scale, col) {
+        if d < 0 or d > 9 { return }
+        rows = _DIGITS[d]
+        ry = 0
+        while ry < 5 {
+            row = rows[ry]
+            rx = 0
+            while rx < 3 {
+                if str_sub(row, rx, rx + 1) == "1" {
+                    win_rect(this.win, x + rx * scale, y + ry * scale, scale, scale, col)
+                }
+                rx += 1
+            }
+            ry += 1
+        }
+    }
+
+    fn draw_number(x, y, num_val, scale, col) {
+        s = str(num_val)
+        cx = x
+        i = 0
+        while i < len(s) {
+            ch = str_sub(s, i, i + 1)
+            d = str_index_of("0123456789", ch)
+            if d >= 0 {
+                this.draw_digit(cx, y, d, scale, col)
+                cx += scale * 4
+            }
+            i += 1
+        }
+    }
+}

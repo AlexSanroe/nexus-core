@@ -1,0 +1,15 @@
+extern "C" {
+    fn printf(fmt: ptr<u8>, ...) -> i32
+}
+
+fn demo_opt(x: i64) -> i64 {
+    defer {
+        unsafe { printf("cleanup running in LIFO order\n") }
+    }
+    // Constant expression + dead branch (optimizer folds & prunes bb!)
+    let dead_val = (10 + 20) * 3 - 5
+    if 2 + 2 == 5 {
+        return 9999
+    }
+    return x + (6 * 7)
+}

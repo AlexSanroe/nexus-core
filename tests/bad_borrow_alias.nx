@@ -1,0 +1,10 @@
+fn use_two(a: &mut i64, b: &i64) -> i64 {
+    return *a + *b
+}
+
+fn main() -> i32 {
+    let mut x: i64 = 10
+    let r = &mut x
+    let s = &x
+    return use_two(r, s) as i32
+}

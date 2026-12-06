@@ -1,0 +1,49 @@
+import "std/vec"
+import "std/str"
+
+let mut X64_BONUS: i64 = 100
+
+enum Action {
+    Noop
+    Add(i64)
+    Scale(f64)
+}
+
+fn triple(x: i64) -> i64 { return x * 3 }
+fn apply(f: fn(i64) -> i64, v: i64) -> i64 { return f(v) }
+fn pick_hi<T>(a: T, b: T) -> T { if a > b { return a } return b }
+
+fn main() -> i32 {
+    // Generics + Vec<i64> (malloc/realloc/free directly from msvcrt.dll)
+    let mut v = Vec<i64>::new(2)
+    defer v.free()
+    for i in 1..11 { v.push(i) }
+    let mut sum: i64 = 0
+    for i in 0..v.count() { sum += v.get(i) }  // 55
+
+    // Function pointer + generic function
+    let t = apply(triple, 15)                  // 45
+    let hi = pick_hi<i64>(sum, t)              // 55
+
+    // Tagged union + global mut + SSE2 float
+    let a1 = Action::Add(25)
+    match a1 {
+        Action::Add(d) => { X64_BONUS += d }
+        _ => {}
+    }
+    let a2 = Action::Scale(2.5)
+    let mut sc: f64 = 1.0
+    match a2 {
+        Action::Scale(f) => { sc = f * 4.0 }   // 10.0
+        _ => {}
+    }
+
+    let total: i64 = sum + t + hi + X64_BONUS  // 55 + 45 + 55 + 125 = 280
+    unsafe {
+        printf("=== NEXUS v2.0.0 DIRECT x86_64 PE32+ .EXE (ZERO GCC!) ===\n")
+        printf("  Vec<i64> sum=%lld | fn_ptr=%lld | generic=%lld | global=%lld | scale=%.1f | total=%lld\n",
+               sum, t, hi, X64_BONUS, sc, total)
+    }
+    if total == 280 && sc > 9.9 && sc < 10.1 { return 0 }
+    return 1
+}

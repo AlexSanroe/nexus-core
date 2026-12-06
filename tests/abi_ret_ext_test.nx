@@ -1,0 +1,62 @@
+import "std/test"
+
+extern "C" {
+    fn atoi(s: ptr<u8>) -> i32
+}
+
+fn ret_neg_i8() -> i8 {
+    let v: i8 = -7
+    return v
+}
+
+fn ret_neg_i16() -> i16 {
+    let v: i16 = -321
+    return v
+}
+
+fn ret_neg_i32() -> i32 {
+    let v: i32 = -1
+    return v
+}
+
+fn ret_u32_high() -> u32 {
+    let v: u32 = 4294967295
+    return v
+}
+
+fn ret_bool_val(x: i32) -> bool {
+    return x < 0
+}
+
+fn main() -> i32 {
+    let a: i8 = ret_neg_i8()
+    let b: i16 = ret_neg_i16()
+    let c: i32 = ret_neg_i32()
+    let u: u32 = ret_u32_high()
+
+    assert_true(a < 0, "i8 negative return compares < 0")
+    assert_eq_i64(a as i64, -7, "i8 negative return sign-extends to -7")
+
+    assert_true(b < 0, "i16 negative return compares < 0")
+    assert_eq_i64(b as i64, -321, "i16 negative return sign-extends to -321")
+
+    assert_true(c < 0, "i32 negative return compares < 0")
+    assert_eq_i64(c as i64, -1, "i32 negative return sign-extends to -1")
+
+    assert_eq_u64(u as u64, 4294967295, "u32 max return zero-extends cleanly")
+    assert_true(ret_bool_val(c), "bool true return preserved")
+    assert_true(!ret_bool_val(5), "bool false return preserved")
+
+    unsafe {
+        let e1: i32 = atoi("-1")
+        let e2: i32 = atoi("-42")
+        let e3: i32 = atoi("123")
+        assert_true(e1 < 0, "C extern atoi(-1) < 0")
+        assert_eq_i64(e1 as i64, -1, "C extern atoi(-1) == -1")
+        assert_true(e2 < 0, "C extern atoi(-42) < 0")
+        assert_eq_i64(e2 as i64, -42, "C extern atoi(-42) == -42")
+        assert_true(e3 > 0, "C extern atoi(123) > 0")
+        assert_eq_i64(e3 as i64, 123, "C extern atoi(123) == 123")
+    }
+    return 0
+}

@@ -1,0 +1,56 @@
+import "std/mem"
+import "std/math"
+import "std/time"
+import "std/tensor"
+import "std/thread"
+import "std/test"
+
+struct SumJob {
+    start: i64
+    end: i64
+    result: i64
+}
+
+fn sum_worker(arg: ptr<void>) -> u32 {
+    unsafe {
+        let job = arg as ptr<SumJob>
+        let mut s: i64 = 0
+        for i in job.start..job.end { s += i }
+        job.result = s
+    }
+    return 0
+}
+
+fn main() -> i32 {
+    // 1. Deterministic Arena + Tensor MatMul + ReLU
+    let mut arena = arena_new(1024 * 1024)
+    defer arena_free(&arena)
+
+    let a = tensor_alloc(&arena, 16, 16)
+    let b = tensor_alloc(&arena, 16, 16)
+    let c = tensor_alloc(&arena, 16, 16)
+    tensor_fill_pattern(a, 0.25, -0.5)
+    tensor_fill_pattern(b, 0.125, -0.25)
+
+    let t0: u64 = time_us()
+    tensor_matmul(a, b, c)
+    tensor_relu(c)
+    let t1: u64 = time_us()
+    assert_true(t1 >= t0, "QPC microsecond timer monotonic")
+    assert_true(tensor_checksum(c) > 0.0, "MatMul + ReLU positive checksum")
+
+    // 2. Multi-core OS thread spawn + join
+    let mut j1 = SumJob { start: 1, end: 5001, result: 0 }
+    let mut j2 = SumJob { start: 5001, end: 10001, result: 0 }
+    let mut h1: ptr<void> = null
+    let mut h2: ptr<void> = null
+    unsafe {
+        h1 = thread_spawn(sum_worker, (&j1) as ptr<void>)
+        h2 = thread_spawn(sum_worker, (&j2) as ptr<void>)
+    }
+    thread_join(h1)
+    thread_join(h2)
+    assert_eq_i64(j1.result + j2.result, 50005000, "2-thread parallel sum 1..10000")
+    assert_near_f64(math_sqrt(81.0), 9.0, 0.0001, "math_sqrt(81)")
+    return 0
+}

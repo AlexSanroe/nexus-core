@@ -1,0 +1,135 @@
+// NEXUS v7.4.0 -- Subsystem 9: Backtracking NFA Regular Expression Engine (^ $ . * + ? [a-z] [^...] \d \w \s)
+import "std/str"
+
+struct RegexMatch {
+    found: bool
+    start: usize
+    end: usize
+}
+
+fn rx_is_digit(c: u8) -> bool { return c >= '0' && c <= '9' }
+fn rx_is_word(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || rx_is_digit(c) || c == '_'
+}
+fn rx_is_space(c: u8) -> bool { return c == 32 || c == 9 || c == 10 || c == 13 }
+
+fn rx_atom_len(pat: Str, pi: usize) -> usize {
+    let n: usize = pat.len()
+    if pi >= n { return 0 }
+    let c: u8 = pat.at(pi)
+    if c == 92 && pi + 1 < n { return 2 } // escaped atom
+    if c == '[' {
+        let mut j: usize = pi + 1
+        if j < n && pat.at(j) == '^' { j += 1 }
+        if j < n && pat.at(j) == ']' { j += 1 }
+        while j < n && pat.at(j) != ']' {
+            if pat.at(j) == 92 && j + 1 < n { j += 2 } else { j += 1 }
+        }
+        return if j < n { (j - pi) + 1 } else { 1 }
+    }
+    return 1
+}
+
+fn rx_atom_matches(pat: Str, pi: usize, alen: usize, ch: u8) -> bool {
+    let c: u8 = pat.at(pi)
+    if alen == 1 && c == '.' { return ch != 10 }
+    if alen == 2 && c == 92 {
+        let nx: u8 = pat.at(pi + 1)
+        if nx == 'd' { return rx_is_digit(ch) }
+        if nx == 'w' { return rx_is_word(ch) }
+        if nx == 's' { return rx_is_space(ch) }
+        return ch == nx
+    }
+    if alen >= 2 && c == '[' && pat.at(pi + alen - 1) == ']' {
+        let mut j: usize = pi + 1
+        let end: usize = pi + alen - 1
+        let mut neg: bool = false
+        if j < end && pat.at(j) == '^' { neg = true; j += 1 }
+        let mut hit: bool = false
+        while j < end {
+            if j + 2 < end && pat.at(j + 1) == '-' {
+                if ch >= pat.at(j) && ch <= pat.at(j + 2) { hit = true }
+                j += 3
+            } else {
+                if ch == pat.at(j) { hit = true }
+                j += 1
+            }
+        }
+        return if neg { !hit } else { hit }
+    }
+    return ch == c
+}
+
+fn rx_match_here(pat: Str, pi: usize, text: Str, ti: usize) -> i64 {
+    let pn: usize = pat.len()
+    let tn: usize = text.len()
+    if pi >= pn { return ti as i64 }
+    if pat.at(pi) == '$' && pi + 1 == pn {
+        return if ti == tn { ti as i64 } else { -1 }
+    }
+
+    let alen: usize = rx_atom_len(pat, pi)
+    let next_p: usize = pi + alen
+    let q: u8 = if next_p < pn { pat.at(next_p) } else { 0 }
+
+    if q == '*' || q == '+' {
+        let mut max_t: usize = ti
+        while max_t < tn && rx_atom_matches(pat, pi, alen, text.at(max_t)) {
+            max_t += 1
+        }
+        let min_t: usize = if q == '+' { ti + 1 } else { ti }
+        if max_t < min_t { return -1 }
+        let mut cur: i64 = max_t as i64
+        let min_i: i64 = min_t as i64
+        while cur >= min_i {
+            let r: i64 = rx_match_here(pat, next_p + 1, text, cur as usize)
+            if r >= 0 { return r }
+            cur -= 1
+        }
+        return -1
+    }
+
+    if q == '?' {
+        if ti < tn && rx_atom_matches(pat, pi, alen, text.at(ti)) {
+            let r1: i64 = rx_match_here(pat, next_p + 1, text, ti + 1)
+            if r1 >= 0 { return r1 }
+        }
+        return rx_match_here(pat, next_p + 1, text, ti)
+    }
+
+    if ti < tn && rx_atom_matches(pat, pi, alen, text.at(ti)) {
+        return rx_match_here(pat, next_p, text, ti + 1)
+    }
+    return -1
+}
+
+fn regex_find_span(pat: Str, text: Str) -> RegexMatch {
+    if pat.len() > 0 && pat.at(0) == '^' {
+        let end: i64 = rx_match_here(pat, 1, text, 0)
+        if end >= 0 { return RegexMatch { found: true, start: 0, end: end as usize } }
+        return RegexMatch { found: false, start: 0, end: 0 }
+    }
+    let tn: usize = text.len()
+    let mut st: usize = 0
+    while st <= tn {
+        let end: i64 = rx_match_here(pat, 0, text, st)
+        if end >= 0 { return RegexMatch { found: true, start: st, end: end as usize } }
+        st += 1
+    }
+    return RegexMatch { found: false, start: 0, end: 0 }
+}
+
+fn regex_find(pat: Str, text: Str) -> i64 {
+    let m = regex_find_span(pat, text)
+    return if m.found { m.start as i64 } else { -1 }
+}
+
+fn regex_match(pat: Str, text: Str) -> bool {
+    return regex_find_span(pat, text).found
+}
+
+fn regex_full_match(pat: Str, text: Str) -> bool {
+    let pi: usize = if pat.len() > 0 && pat.at(0) == '^' { 1 } else { 0 }
+    let end: i64 = rx_match_here(pat, pi, text, 0)
+    return end >= 0 && (end as usize) == text.len()
+}

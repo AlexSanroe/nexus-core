@@ -1,0 +1,16 @@
+// NEXUS 1.0 Flagship App 3: Native 32-bit Framebuffer Dashboard + WebGPU WGSL Export
+w = win_open(400, 240, "NEXUS 1.0 Telemetry Frame", true)
+win_clear(w, 0x09090B)
+win_rect(w, 16, 16, 368, 208, 0x141418)
+win_rect(w, 32, 160, 72, 48, 0xFF5500)
+win_rect(w, 120, 110, 72, 98, 0xFF5500)
+win_rect(w, 208, 60, 72, 148, 0xFFFFFF)
+win_circle(w, 330, 80, 26, 0xFF5500)
+win_present(w)
+assert(win_get_pixel(w, 240, 100) == 0xFFFFFF and win_get_pixel(w, 330, 80) == 0xFF5500, "Framebuffer pixels exact")
+assert(win_save_bmp(w, "build/v26_dashboard.bmp"), "Dashboard BMP exported")
+win_close(w)
+
+wgsl = "@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3<u32>) {}"
+assert(gpu_export_webgpu("build/v26_shader.html", "NEXUS 1.0 Compute", wgsl), "WebGPU shader exported")
+print("[PASS] App 3 (nexus_gfx_studio): 400x240 Obsidian/Orange/White BMP + WebGPU WGSL Export OK")

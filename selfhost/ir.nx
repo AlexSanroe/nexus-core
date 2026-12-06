@@ -1,0 +1,1539 @@
+// NEXUS Self-Hosted Compiler -- NX-IR Builder, Closure/RAII Lowering & Optimizer
+import "sema.nx"
+
+// IR Opcodes (matches src/ir.h semantics)
+const IR_CONST_INT: i32     = 0
+const IR_CONST_FLOAT: i32   = 1
+const IR_CONST_BOOL: i32    = 2
+const IR_CONST_NULL: i32    = 3
+const IR_CONST_STR: i32     = 4
+const IR_GLOBAL_ADDR: i32   = 5
+const IR_FN_ADDR: i32       = 6
+const IR_ALLOCA: i32        = 7
+const IR_LOAD: i32          = 8
+const IR_STORE: i32         = 9
+const IR_ZERO: i32          = 10
+const IR_FIELD_PTR: i32     = 11
+const IR_INDEX_PTR: i32     = 12
+const IR_BOUNDS_CHECK: i32  = 13
+const IR_ADD: i32           = 14
+const IR_SUB: i32           = 15
+const IR_MUL: i32           = 16
+const IR_DIV: i32           = 17
+const IR_MOD: i32           = 18
+const IR_BIT_AND: i32       = 19
+const IR_BIT_OR: i32        = 20
+const IR_BIT_XOR: i32       = 21
+const IR_BIT_NOT: i32       = 22
+const IR_SHL: i32           = 23
+const IR_SHR: i32           = 24
+const IR_EQ: i32            = 25
+const IR_NEQ: i32           = 26
+const IR_LT: i32            = 27
+const IR_LTE: i32           = 28
+const IR_GT: i32            = 29
+const IR_GTE: i32           = 30
+const IR_NEG: i32           = 31
+const IR_NOT: i32           = 32
+const IR_CAST: i32          = 33
+const IR_CALL: i32          = 34
+const IR_CALL_INDIRECT: i32 = 35
+const IR_BR: i32            = 36
+const IR_CONDBR: i32        = 37
+const IR_RET: i32           = 38
+const IR_COPY: i32          = 39
+
+struct IrInst {
+    op: i32
+    dst: i32
+    ty: i32          // SemaType id
+    src1: i32
+    src2: i32
+    ival: i64
+    fval: f64
+    bval: bool
+    callee: Str
+    arg_start: i32   // into im.call_args
+    arg_count: i32
+    true_bb: i32     // local block idx inside IrFunc
+    false_bb: i32
+    line: i32
+    dead: bool
+    next_in_blk: i32 // linked index in im.insts (-1 = end)
+}
+
+struct IrBlock {
+    id: i32
+    head: i32
+    tail: i32
+    count: i32
+    dead: bool
+}
+
+struct IrFunc {
+    name: Str
+    p_start: i32     // into im.param_regs / im.param_types
+    param_count: i32
+    ret_ty: i32
+    is_extern: bool
+    is_variadic: bool
+    extern_abi: Str
+    bb_start: i32    // into im.blocks
+    bb_count: i32
+    reg_start: i32   // into im.reg_types
+    reg_count: i32
+    dead: bool
+}
+
+struct IrGlobal {
+    name: Str
+    ty: i32
+    is_mut: bool
+    iv: i64
+    fv: f64
+    bv: bool
+    is_null: bool
+}
+
+struct IrModule {
+    pool: ptr<MemPool>
+    ast: ptr<AstArena>
+    sema: ptr<SemaCtx>
+    funcs: Vec<IrFunc>
+    blocks: Vec<IrBlock>
+    insts: Vec<IrInst>
+    call_args: Vec<i32>
+    reg_types: Vec<i32>
+    param_regs: Vec<i32>
+    param_types: Vec<i32>
+    strings: Vec<Str>
+    globals: Vec<IrGlobal>
+}
+
+// Lowering frame state for one function
+struct IrLocalBind {
+    name: Str
+    slot_reg: i32    // pointer alloca reg (-1 if captured in __env)
+    ty: i32
+    depth: i32
+    guard_name: Str
+    guard_reg: i32   // pointer to i64 guard flag (-1 if unconditional)
+    is_cap: bool
+    cap_idx: i32
+    cap_off: usize
+    env_ptr_reg: i32
+}
+
+struct IrDropEntry {
+    depth: i32
+    slot_reg: i32
+    guard_reg: i32
+    drop_fn: Str
+    is_defer: bool
+    defer_stmt: i32
+}
+
+struct IrLoopTarget {
+    cont_bb: i32
+    break_bb: i32
+    scope_depth: i32
+}
+
+struct IrBuilder {
+    im: ptr<IrModule>
+    fn_idx: i32
+    cur_bb: i32
+    fn_ret_ty: i32
+    fn_bb_start: i32
+    fn_bb_cnt: i32
+    fn_reg_start: i32
+    fn_reg_cnt: i32
+    binds: Vec<IrLocalBind>
+    drops: Vec<IrDropEntry>
+    loops: Vec<IrLoopTarget>
+    depth: i32
+    env_ptr_reg: i32
+    env_struct_ty: i32
+    try_seq: i32
+    in_str_retain: bool
+    cur_line: i32
+}
+
+fn ir_mod_new(pool: ptr<MemPool>, ast: ptr<AstArena>, sema: ptr<SemaCtx>) -> IrModule {
+    return IrModule {
+        pool: pool, ast: ast, sema: sema,
+        funcs: Vec<IrFunc>::new(128),
+        blocks: Vec<IrBlock>::new(1024),
+        insts: Vec<IrInst>::new(8192),
+        call_args: Vec<i32>::new(2048),
+        reg_types: Vec<i32>::new(8192),
+        param_regs: Vec<i32>::new(256),
+        param_types: Vec<i32>::new(256),
+        strings: Vec<Str>::new(256),
+        globals: Vec<IrGlobal>::new(32)
+    }
+}
+
+fn ir_mod_free(im: ptr<IrModule>) {
+    unsafe {
+        im.funcs.free(); im.blocks.free(); im.insts.free()
+        im.call_args.free(); im.reg_types.free()
+        im.param_regs.free(); im.param_types.free()
+        im.strings.free(); im.globals.free()
+    }
+}
+
+fn ir_intern_str(im: ptr<IrModule>, s: Str) -> i64 {
+    unsafe {
+        let n: usize = im.strings.count()
+        let mut i: usize = 0
+        while i < n {
+            if im.strings.get(i).eq(s) { return i as i64 }
+            i += 1
+        }
+        let idx: i64 = im.strings.count() as i64
+        im.strings.push(s)
+        return idx
+    }
+}
+
+fn irb_new_reg(b: ptr<IrBuilder>, ty: i32) -> i32 {
+    unsafe {
+        let r: i32 = b.fn_reg_cnt
+        b.fn_reg_cnt += 1
+        b.im.reg_types.push(ty)
+        return r
+    }
+}
+
+fn irb_reg_ty(b: ptr<IrBuilder>, r: i32) -> i32 {
+    unsafe { return b.im.reg_types.get((b.fn_reg_start + r) as usize) }
+}
+
+fn irb_new_bb(b: ptr<IrBuilder>) -> i32 {
+    unsafe {
+        let local_id: i32 = b.fn_bb_cnt
+        b.fn_bb_cnt += 1
+        b.im.blocks.push(IrBlock { id: local_id, head: -1, tail: -1, count: 0, dead: false })
+        return local_id
+    }
+}
+
+fn irb_cur_blk_ended(b: ptr<IrBuilder>) -> bool {
+    unsafe {
+        if b.cur_bb < 0 { return true }
+        let blk = b.im.blocks.get((b.fn_bb_start + b.cur_bb) as usize)
+        if blk.tail < 0 { return false }
+        let last = b.im.insts.get(blk.tail as usize)
+        return !last.dead && (last.op == IR_BR || last.op == IR_CONDBR || last.op == IR_RET)
+    }
+}
+
+fn irb_emit_raw(b: ptr<IrBuilder>, inst: IrInst) {
+    unsafe {
+        if b.cur_bb < 0 { return }
+        let mut st_inst = inst
+        if st_inst.line <= 0 { st_inst.line = b.cur_line }
+        let idx: i32 = b.im.insts.count() as i32
+        b.im.insts.push(st_inst)
+        let gi = (b.fn_bb_start + b.cur_bb) as usize
+        let blk = b.im.blocks.get(gi)
+        if blk.head < 0 {
+            b.im.blocks.data[gi].head = idx
+            b.im.blocks.data[gi].tail = idx
+        } else {
+            b.im.insts.data[blk.tail as usize].next_in_blk = idx
+            b.im.blocks.data[gi].tail = idx
+        }
+        b.im.blocks.data[gi].count += 1
+    }
+}
+
+fn irb_blank(op: i32, dst: i32, ty: i32) -> IrInst {
+    return IrInst {
+        op: op, dst: dst, ty: ty, src1: -1, src2: -1, ival: 0, fval: 0.0, bval: false,
+        callee: Str::from_cstr(""), arg_start: 0, arg_count: 0, true_bb: -1, false_bb: -1,
+        line: 0, dead: false, next_in_blk: -1
+    }
+}
+
+fn irb_const_int(b: ptr<IrBuilder>, v: i64, ty: i32) -> i32 {
+    let r = irb_new_reg(b, ty)
+    let mut i = irb_blank(IR_CONST_INT, r, ty); i.ival = v
+    irb_emit_raw(b, i)
+    return r
+}
+fn irb_const_float(b: ptr<IrBuilder>, v: f64, ty: i32) -> i32 {
+    let r = irb_new_reg(b, ty)
+    let mut i = irb_blank(IR_CONST_FLOAT, r, ty); i.fval = v
+    irb_emit_raw(b, i)
+    return r
+}
+fn irb_const_bool(b: ptr<IrBuilder>, bv: bool) -> i32 {
+    let r = irb_new_reg(b, TY_BOOL)
+    let mut i = irb_blank(IR_CONST_BOOL, r, TY_BOOL); i.bval = bv
+    irb_emit_raw(b, i)
+    return r
+}
+fn irb_const_null(b: ptr<IrBuilder>, ty: i32) -> i32 {
+    let r = irb_new_reg(b, ty)
+    irb_emit_raw(b, irb_blank(IR_CONST_NULL, r, ty))
+    return r
+}
+fn irb_const_str(b: ptr<IrBuilder>, s: Str) -> i32 {
+    unsafe {
+        let ty = sty_make_ptr(b.im.ast, TY_U8)
+        let r = irb_new_reg(b, ty)
+        let mut i = irb_blank(IR_CONST_STR, r, ty); i.ival = ir_intern_str(b.im, s)
+        irb_emit_raw(b, i)
+        return r
+    }
+}
+fn irb_alloca(b: ptr<IrBuilder>, ty: i32) -> i32 {
+    unsafe {
+        let pty = sty_make_ptr(b.im.ast, ty)
+        let r = irb_new_reg(b, pty)
+        irb_emit_raw(b, irb_blank(IR_ALLOCA, r, ty))
+        return r
+    }
+}
+fn irb_zero(b: ptr<IrBuilder>, ptr_r: i32, ty: i32) {
+    let mut i = irb_blank(IR_ZERO, -1, ty); i.src1 = ptr_r
+    irb_emit_raw(b, i)
+}
+fn irb_load(b: ptr<IrBuilder>, ptr_r: i32, ty: i32) -> i32 {
+    let r = irb_new_reg(b, ty)
+    let mut i = irb_blank(IR_LOAD, r, ty); i.src1 = ptr_r
+    irb_emit_raw(b, i)
+    return r
+}
+fn irb_store(b: ptr<IrBuilder>, ptr_r: i32, val_r: i32, ty: i32) {
+    let mut i = irb_blank(IR_STORE, -1, ty); i.src1 = ptr_r; i.src2 = val_r
+    irb_emit_raw(b, i)
+}
+fn irb_field_ptr(b: ptr<IrBuilder>, base_ptr: i32, fidx: i32, field_ty: i32) -> i32 {
+    unsafe {
+        let pty = sty_make_ptr(b.im.ast, field_ty)
+        let r = irb_new_reg(b, pty)
+        let mut i = irb_blank(IR_FIELD_PTR, r, pty); i.src1 = base_ptr; i.ival = fidx as i64
+        irb_emit_raw(b, i)
+        return r
+    }
+}
+fn irb_index_ptr(b: ptr<IrBuilder>, base_ptr: i32, idx_r: i32, elem_ty: i32) -> i32 {
+    unsafe {
+        let pty = sty_make_ptr(b.im.ast, elem_ty)
+        let r = irb_new_reg(b, pty)
+        let mut i = irb_blank(IR_INDEX_PTR, r, pty); i.src1 = base_ptr; i.src2 = idx_r
+        irb_emit_raw(b, i)
+        return r
+    }
+}
+fn irb_bounds(b: ptr<IrBuilder>, idx_r: i32, len_r: i32) {
+    let mut i = irb_blank(IR_BOUNDS_CHECK, -1, TY_VOID); i.src1 = idx_r; i.src2 = len_r
+    irb_emit_raw(b, i)
+}
+fn irb_bin(b: ptr<IrBuilder>, op: i32, l: i32, r: i32, ty: i32) -> i32 {
+    let dst = irb_new_reg(b, ty)
+    let mut i = irb_blank(op, dst, ty); i.src1 = l; i.src2 = r
+    irb_emit_raw(b, i)
+    return dst
+}
+fn irb_un(b: ptr<IrBuilder>, op: i32, s: i32, ty: i32) -> i32 {
+    let dst = irb_new_reg(b, ty)
+    let mut i = irb_blank(op, dst, ty); i.src1 = s
+    irb_emit_raw(b, i)
+    return dst
+}
+fn irb_cast(b: ptr<IrBuilder>, s: i32, to_ty: i32) -> i32 {
+    let dst = irb_new_reg(b, to_ty)
+    let mut i = irb_blank(IR_CAST, dst, to_ty); i.src1 = s
+    irb_emit_raw(b, i)
+    return dst
+}
+fn irb_emit_str_retain(b: ptr<IrBuilder>, val_r: i32, ty: i32) -> i32 {
+    if ty < 0 { return val_r }
+    unsafe {
+        if b.in_str_retain { return val_r }
+        if !b.im.ast.stypes.get(ty as usize).is_str { return val_r }
+        if sc_find_fn(b.im.sema, Str::from_cstr("str__retain")) < 0 { return val_r }
+        let mut cargs = Vec<i32>::new(2)
+        cargs.push(val_r)
+        let r = irb_call_list(b, Str::from_cstr("str__retain"), &cargs, ty)
+        cargs.free()
+        return r
+    }
+}
+fn irb_emit_str_drop_val(b: ptr<IrBuilder>, val_r: i32, ty: i32) {
+    if ty < 0 || val_r < 0 { return }
+    unsafe {
+        if !b.im.ast.stypes.get(ty as usize).is_str { return }
+        if sc_find_fn(b.im.sema, Str::from_cstr("__NxStr__drop")) < 0 { return }
+        let slot = irb_alloca(b, ty)
+        irb_store(b, slot, val_r, ty)
+        let mut cargs = Vec<i32>::new(2)
+        cargs.push(slot)
+        irb_call_list(b, Str::from_cstr("__NxStr__drop"), &cargs, TY_VOID)
+        cargs.free()
+    }
+}
+fn irb_br(b: ptr<IrBuilder>, bb: i32) {
+    if irb_cur_blk_ended(b) { return }
+    let mut i = irb_blank(IR_BR, -1, TY_VOID); i.true_bb = bb
+    irb_emit_raw(b, i)
+}
+fn irb_condbr(b: ptr<IrBuilder>, cond: i32, tbb: i32, fbb: i32) {
+    if irb_cur_blk_ended(b) { return }
+    let mut i = irb_blank(IR_CONDBR, -1, TY_VOID); i.src1 = cond; i.true_bb = tbb; i.false_bb = fbb
+    irb_emit_raw(b, i)
+}
+fn irb_ret(b: ptr<IrBuilder>, val_r: i32, ty: i32) {
+    if irb_cur_blk_ended(b) { return }
+    let mut i = irb_blank(IR_RET, -1, ty); i.src1 = val_r
+    irb_emit_raw(b, i)
+}
+fn irb_call_list(b: ptr<IrBuilder>, callee: Str, args: ptr<Vec<i32> >, rty: i32) -> i32 {
+    unsafe {
+        let mut dst: i32 = -1
+        if rty != TY_VOID { dst = irb_new_reg(b, rty) }
+        let as_: i32 = b.im.call_args.count() as i32
+        let ac: i32 = args.count() as i32
+        let mut k: i32 = 0
+        while k < ac { b.im.call_args.push(args.get(k as usize)); k += 1 }
+        let mut i = irb_blank(IR_CALL, dst, rty)
+        i.callee = callee; i.arg_start = as_; i.arg_count = ac
+        irb_emit_raw(b, i)
+        return dst
+    }
+}
+fn irb_call_ind(b: ptr<IrBuilder>, fn_reg: i32, args: ptr<Vec<i32> >, rty: i32) -> i32 {
+    unsafe {
+        let mut dst: i32 = -1
+        if rty != TY_VOID { dst = irb_new_reg(b, rty) }
+        let as_: i32 = b.im.call_args.count() as i32
+        let ac: i32 = args.count() as i32
+        let mut k: i32 = 0
+        while k < ac { b.im.call_args.push(args.get(k as usize)); k += 1 }
+        let mut i = irb_blank(IR_CALL_INDIRECT, dst, rty)
+        i.src1 = fn_reg; i.arg_start = as_; i.arg_count = ac
+        irb_emit_raw(b, i)
+        return dst
+    }
+}
+
+fn irb_find_bind(b: ptr<IrBuilder>, nm: Str) -> i32 {
+    unsafe {
+        let mut i: i32 = (b.binds.count() as i32) - 1
+        while i >= 0 {
+            if b.binds.get(i as usize).name.eq(nm) { return i }
+            i -= 1
+        }
+    }
+    return -1
+}
+
+fn irb_find_guard_reg(b: ptr<IrBuilder>, gname: Str) -> i32 {
+    if gname.len() == 0 { return -1 }
+    unsafe {
+        let mut i: i32 = (b.binds.count() as i32) - 1
+        while i >= 0 {
+            if b.binds.get(i as usize).guard_name.eq(gname) { return b.binds.get(i as usize).guard_reg }
+            i -= 1
+        }
+    }
+    return -1
+}
+
+fn irb_emit_cleanup_to(b: ptr<IrBuilder>, target_depth: i32) {
+    unsafe {
+        let mut i: i32 = (b.drops.count() as i32) - 1
+        while i >= 0 {
+            let dr = b.drops.get(i as usize)
+            if dr.depth < target_depth { break }
+            if dr.is_defer {
+                irb_lower_stmt(b, dr.defer_stmt)
+            } else if dr.drop_fn.len() > 0 && dr.slot_reg >= 0 {
+                if dr.guard_reg >= 0 {
+                    let gv = irb_load(b, dr.guard_reg, TY_I64)
+                    let zero = irb_const_int(b, 0, TY_I64)
+                    let cond = irb_bin(b, IR_NEQ, gv, zero, TY_BOOL)
+                    let drop_bb = irb_new_bb(b)
+                    let cont_bb = irb_new_bb(b)
+                    irb_condbr(b, cond, drop_bb, cont_bb)
+                    b.cur_bb = drop_bb
+                    let mut cargs = Vec<i32>::new(2); cargs.push(dr.slot_reg)
+                    irb_call_list(b, dr.drop_fn, &cargs, TY_VOID)
+                    cargs.free()
+                    irb_store(b, dr.guard_reg, irb_const_int(b, 0, TY_I64), TY_I64)
+                    irb_br(b, cont_bb)
+                    b.cur_bb = cont_bb
+                } else {
+                    let mut cargs = Vec<i32>::new(2); cargs.push(dr.slot_reg)
+                    irb_call_list(b, dr.drop_fn, &cargs, TY_VOID)
+                    cargs.free()
+                }
+            }
+            i -= 1
+        }
+    }
+}
+
+fn irb_lower_lval(b: ptr<IrBuilder>, eid: i32) -> i32 {
+    unsafe {
+        let e = b.im.ast.exprs.get(eid as usize)
+        let ty = e.sema_ty
+        if e.kind == EX_IDENT {
+            let bi = irb_find_bind(b, e.sval)
+            if bi >= 0 {
+                let bd = b.binds.get(bi as usize)
+                if bd.is_cap {
+                    return irb_field_ptr(b, bd.env_ptr_reg, bd.cap_idx, bd.ty)
+                }
+                return bd.slot_reg
+            }
+            let gi = sc_find_global(b.im.sema, e.sval)
+            if gi >= 0 {
+                let pty = sty_make_ptr(b.im.ast, b.im.sema.globals.get(gi as usize).ty)
+                let r = irb_new_reg(b, pty)
+                let mut ins = irb_blank(IR_GLOBAL_ADDR, r, pty); ins.callee = e.sval
+                irb_emit_raw(b, ins)
+                return r
+            }
+            return -1
+        }
+        if e.kind == EX_UNARY && e.op == TK_STAR {
+            return irb_lower_expr(b, e.lhs)
+        }
+        if e.kind == EX_FIELD {
+            let lval = b.im.ast.exprs.get(e.lhs as usize)
+            let lty = lval.sema_ty
+            let lt = b.im.ast.stypes.get(lty as usize)
+            let mut base_ptr: i32 = -1
+            let mut base_ty = lty
+            if lt.kind == TY_PTR {
+                base_ptr = irb_lower_expr(b, e.lhs)
+                base_ty = lt.inner
+            } else {
+                base_ptr = irb_lower_lval(b, e.lhs)
+                if base_ptr < 0 {
+                    let v = irb_lower_expr(b, e.lhs)
+                    base_ptr = irb_alloca(b, lty)
+                    irb_store(b, base_ptr, v, lty)
+                }
+            }
+            let bt = b.im.ast.stypes.get(base_ty as usize)
+            if bt.kind == TY_SLICE {
+                let mut fidx: i32 = 1
+                if e.sval.eq(Str::from_cstr("ptr")) { fidx = 0 }
+                return irb_field_ptr(b, base_ptr, fidx, ty)
+            }
+            let mut fty: i32 = -1
+            let fidx = sc_find_field(b.im.ast, base_ty, e.sval, &fty)
+            if fidx >= 0 {
+                return irb_field_ptr(b, base_ptr, fidx, ty)
+            }
+            return -1
+        }
+        if e.kind == EX_INDEX {
+            let base_ex = b.im.ast.exprs.get(e.lhs as usize)
+            let bty = base_ex.sema_ty
+            let bt = b.im.ast.stypes.get(bty as usize)
+            let mut ptr_r: i32 = -1
+            let mut len_r: i32 = -1
+            if bt.kind == TY_ARRAY {
+                ptr_r = irb_lower_lval(b, e.lhs)
+                if ptr_r < 0 {
+                    let tmp_v = irb_lower_expr(b, e.lhs)
+                    ptr_r = irb_alloca(b, bty)
+                    irb_store(b, ptr_r, tmp_v, bty)
+                }
+                let p_elem = sty_make_ptr(b.im.ast, bt.inner)
+                ptr_r = irb_cast(b, ptr_r, p_elem)
+                len_r = irb_const_int(b, bt.array_len, TY_USIZE)
+            } else if bt.kind == TY_SLICE {
+                let sl_ptr = irb_lower_lval(b, e.lhs)
+                let p_elem = sty_make_ptr(b.im.ast, bt.inner)
+                if sl_ptr >= 0 {
+                    ptr_r = irb_load(b, irb_field_ptr(b, sl_ptr, 0, p_elem), p_elem)
+                    len_r = irb_load(b, irb_field_ptr(b, sl_ptr, 1, TY_USIZE), TY_USIZE)
+                } else {
+                    let slv = irb_lower_expr(b, e.lhs)
+                    let tmp = irb_alloca(b, bty)
+                    irb_store(b, tmp, slv, bty)
+                    ptr_r = irb_load(b, irb_field_ptr(b, tmp, 0, p_elem), p_elem)
+                    len_r = irb_load(b, irb_field_ptr(b, tmp, 1, TY_USIZE), TY_USIZE)
+                }
+            } else {
+                ptr_r = irb_lower_expr(b, e.lhs)
+            }
+            let mut idx_r = irb_lower_expr(b, e.rhs)
+            if irb_reg_ty(b, idx_r) != TY_USIZE { idx_r = irb_cast(b, idx_r, TY_USIZE) }
+            if len_r >= 0 { irb_bounds(b, idx_r, len_r) }
+            return irb_index_ptr(b, ptr_r, idx_r, ty)
+        }
+    }
+    return -1
+}
+
+fn irb_lower_closure_call(b: ptr<IrBuilder>, clos_lval: i32, clos_rval: i32, clos_ty: i32,
+                          arg_start: i32, arg_count: i32) -> i32 {
+    unsafe {
+        let ct = b.im.ast.stypes.get(clos_ty as usize)
+        let mut cptr = clos_lval
+        if cptr < 0 {
+            cptr = irb_alloca(b, clos_ty)
+            irb_store(b, cptr, clos_rval, clos_ty)
+        }
+        let p_u8 = sty_make_ptr(b.im.ast, TY_U8)
+        let fn_slot = irb_field_ptr(b, cptr, 0, p_u8)
+        let fn_raw = irb_load(b, fn_slot, p_u8)
+        // Build FnPtr type fn(ptr<u8>, P0, ...) -> R
+        let mut pts = Vec<i32>::new(8); pts.push(p_u8)
+        let mut i: i32 = 0
+        while i < ct.p_count { pts.push(b.im.ast.sty_ids.get((ct.p_start + i) as usize)); i += 1 }
+        let fnty = sty_make_fn(b.im.ast, pts.data, 1 + ct.p_count, ct.inner)
+        pts.free()
+        let fn_reg = irb_cast(b, fn_raw, fnty)
+        let env_arr_ptr = irb_field_ptr(b, cptr, 1, sty_make_array(b.im.ast, TY_U64, 16))
+        let env_ptr = irb_cast(b, env_arr_ptr, p_u8)
+
+        let mut cargs = Vec<i32>::new(8)
+        cargs.push(env_ptr)
+        i = 0
+        while i < arg_count {
+            cargs.push(irb_lower_expr(b, b.im.ast.expr_ids.get((arg_start + i) as usize)))
+            i += 1
+        }
+        let res = irb_call_ind(b, fn_reg, &cargs, ct.inner)
+        cargs.free()
+        return res
+    }
+}
+
+fn irb_lower_expr(b: ptr<IrBuilder>, eid: i32) -> i32 {
+    if eid < 0 { return -1 }
+    unsafe {
+        let e = b.im.ast.exprs.get(eid as usize)
+        if e.span.line > 0 { b.cur_line = e.span.line }
+        let ty = e.sema_ty
+        let k = e.kind
+
+        if k == EX_INT   { return irb_const_int(b, e.ival, ty) }
+        if k == EX_FLOAT { return irb_const_float(b, e.fval, ty) }
+        if k == EX_BOOL  { return irb_const_bool(b, e.bval) }
+        if k == EX_NULL  { return irb_const_null(b, ty) }
+        if k == EX_STR   { return irb_const_str(b, e.sval) }
+        if k == EX_SIZEOF {
+            let sty = sc_resolve_tn(b.im.sema, e.cast_tn)
+            return irb_const_int(b, b.im.ast.stypes.get(sty as usize).size as i64, TY_USIZE)
+        }
+        if k == EX_COMPTIME || k == EX_AWAIT { return -1 }
+
+        if k == EX_IDENT {
+            let bi = irb_find_bind(b, e.sval)
+            if bi >= 0 {
+                let bd = b.binds.get(bi as usize)
+                // If this moved an owned value, clear its guard flag BEFORE loading!
+                if e.move_guard.len() > 0 && bd.guard_reg >= 0 {
+                    irb_store(b, bd.guard_reg, irb_const_int(b, 0, TY_I64), TY_I64)
+                }
+                let lp = irb_lower_lval(b, eid)
+                return irb_emit_str_retain(b, irb_load(b, lp, ty), ty)
+            }
+            let gi = sc_find_global(b.im.sema, e.sval)
+            if gi >= 0 {
+                let gp = irb_lower_lval(b, eid)
+                return irb_emit_str_retain(b, irb_load(b, gp, ty), ty)
+            }
+            let ci = sc_find_const(b.im.sema, e.sval)
+            if ci >= 0 {
+                let cs = b.im.sema.consts.get(ci as usize)
+                if ty == TY_BOOL { return irb_const_bool(b, cs.bv) }
+                if sty_is_float(b.im.ast, ty) { return irb_const_float(b, cs.fv, ty) }
+                return irb_const_int(b, cs.iv, ty)
+            }
+            let ei = sc_find_enum_val(b.im.sema, e.sval)
+            if ei >= 0 {
+                return irb_const_int(b, b.im.sema.enum_vals.get(ei as usize).val, ty)
+            }
+            let fi = sc_find_fn(b.im.sema, e.sval)
+            if fi >= 0 {
+                let r = irb_new_reg(b, ty)
+                let mut ins = irb_blank(IR_FN_ADDR, r, ty); ins.callee = e.sval
+                irb_emit_raw(b, ins)
+                return r
+            }
+            return irb_const_int(b, 0, ty)
+        }
+
+        if k == EX_FN_TO_CLOSURE {
+            let slot = irb_alloca(b, ty)
+            irb_zero(b, slot, ty)
+            let p_u8 = sty_make_ptr(b.im.ast, TY_U8)
+            let fn_r = irb_new_reg(b, p_u8)
+            let mut ins = irb_blank(IR_FN_ADDR, fn_r, p_u8); ins.callee = e.lam_callee
+            irb_emit_raw(b, ins)
+            irb_store(b, irb_field_ptr(b, slot, 0, p_u8), fn_r, p_u8)
+
+            let inner_fn = irb_lower_expr(b, e.lhs)
+            let env_arr = irb_field_ptr(b, slot, 1, sty_make_array(b.im.ast, TY_U64, 16))
+            let p_usize = sty_make_ptr(b.im.ast, TY_USIZE)
+            let env_us = irb_cast(b, env_arr, p_usize)
+            let fn_us = irb_cast(b, inner_fn, TY_USIZE)
+            irb_store(b, env_us, fn_us, TY_USIZE)
+            return irb_load(b, slot, ty)
+        }
+
+        if k == EX_LAMBDA {
+            let slot = irb_alloca(b, ty)
+            irb_zero(b, slot, ty)
+            let p_u8 = sty_make_ptr(b.im.ast, TY_U8)
+            let fn_r = irb_new_reg(b, p_u8)
+            let mut ins = irb_blank(IR_FN_ADDR, fn_r, p_u8); ins.callee = e.lam_callee
+            irb_emit_raw(b, ins)
+            irb_store(b, irb_field_ptr(b, slot, 0, p_u8), fn_r, p_u8)
+
+            if e.cap_count > 0 && e.clos_env_ty >= 0 {
+                let env_arr = irb_field_ptr(b, slot, 1, sty_make_array(b.im.ast, TY_U64, 16))
+                let p_env = sty_make_ptr(b.im.ast, e.clos_env_ty)
+                let ep = irb_cast(b, env_arr, p_env)
+                let mut i: i32 = 0
+                while i < e.cap_count {
+                    let cp = b.im.ast.captures.get((e.cap_start + i) as usize)
+                    let bi = irb_find_bind(b, cp.name)
+                    if bi >= 0 {
+                        let bd = b.binds.get(bi as usize)
+                        if cp.move_guard.len() > 0 && bd.guard_reg >= 0 {
+                            irb_store(b, bd.guard_reg, irb_const_int(b, 0, TY_I64), TY_I64)
+                        }
+                        let mut cval: i32 = -1
+                        if bd.is_cap {
+                            let src_p = irb_field_ptr(b, bd.env_ptr_reg, bd.cap_idx, bd.ty)
+                            cval = irb_load(b, src_p, cp.sema_ty)
+                        } else {
+                            cval = irb_load(b, bd.slot_reg, cp.sema_ty)
+                        }
+                        let dst_p = irb_field_ptr(b, ep, i, cp.sema_ty)
+                        irb_store(b, dst_p, cval, cp.sema_ty)
+                    }
+                    i += 1
+                }
+            }
+            return irb_load(b, slot, ty)
+        }
+
+        if k == EX_UNARY {
+            if e.op == TK_AMP { return irb_lower_lval(b, e.lhs) }
+            if e.op == TK_STAR {
+                let p = irb_lower_expr(b, e.lhs)
+                return irb_emit_str_retain(b, irb_load(b, p, ty), ty)
+            }
+            let v = irb_lower_expr(b, e.lhs)
+            if e.op == TK_MINUS { return irb_un(b, IR_NEG, v, ty) }
+            if e.op == TK_BANG  { return irb_un(b, IR_NOT, v, TY_BOOL) }
+            if e.op == TK_TILDE { return irb_un(b, IR_BIT_NOT, v, ty) }
+            return v
+        }
+
+        if k == EX_CAST {
+            let v = irb_lower_expr(b, e.lhs)
+            return irb_cast(b, v, ty)
+        }
+
+        if k == EX_BINARY {
+            // Operator overload call?
+            if e.lam_callee.len() > 0 {
+                let lv = irb_lower_expr(b, e.lhs)
+                let rv = irb_lower_expr(b, e.rhs)
+                let mut cargs = Vec<i32>::new(4); cargs.push(lv); cargs.push(rv)
+                let mut res = irb_call_list(b, e.lam_callee, &cargs, ty)
+                cargs.free()
+                if e.op == TK_NEQ { res = irb_un(b, IR_NOT, res, TY_BOOL) }
+                return res
+            }
+            if e.op == TK_AND || e.op == TK_OR {
+                let slot = irb_alloca(b, TY_BOOL)
+                let lv = irb_lower_expr(b, e.lhs)
+                let rhs_bb = irb_new_bb(b)
+                let short_bb = irb_new_bb(b)
+                let merge_bb = irb_new_bb(b)
+                if e.op == TK_AND { irb_condbr(b, lv, rhs_bb, short_bb) }
+                else              { irb_condbr(b, lv, short_bb, rhs_bb) }
+
+                b.cur_bb = short_bb
+                irb_store(b, slot, irb_const_bool(b, e.op == TK_OR), TY_BOOL)
+                irb_br(b, merge_bb)
+
+                b.cur_bb = rhs_bb
+                let rv = irb_lower_expr(b, e.rhs)
+                irb_store(b, slot, rv, TY_BOOL)
+                irb_br(b, merge_bb)
+
+                b.cur_bb = merge_bb
+                return irb_load(b, slot, TY_BOOL)
+            }
+            let lv = irb_lower_expr(b, e.lhs)
+            let rv = irb_lower_expr(b, e.rhs)
+            let mut iop = IR_ADD
+            if e.op == TK_MINUS   { iop = IR_SUB }
+            else if e.op == TK_STAR    { iop = IR_MUL }
+            else if e.op == TK_SLASH   { iop = IR_DIV }
+            else if e.op == TK_MOD     { iop = IR_MOD }
+            else if e.op == TK_AMP     { iop = IR_BIT_AND }
+            else if e.op == TK_PIPE    { iop = IR_BIT_OR }
+            else if e.op == TK_CARET   { iop = IR_BIT_XOR }
+            else if e.op == TK_SHL     { iop = IR_SHL }
+            else if e.op == TK_SHR     { iop = IR_SHR }
+            else if e.op == TK_EQ      { iop = IR_EQ }
+            else if e.op == TK_NEQ     { iop = IR_NEQ }
+            else if e.op == TK_LT      { iop = IR_LT }
+            else if e.op == TK_LTE     { iop = IR_LTE }
+            else if e.op == TK_GT      { iop = IR_GT }
+            else if e.op == TK_GTE     { iop = IR_GTE }
+            return irb_bin(b, iop, lv, rv, ty)
+        }
+
+        if k == EX_FIELD || k == EX_INDEX {
+            let p = irb_lower_lval(b, eid)
+            return irb_emit_str_retain(b, irb_load(b, p, ty), ty)
+        }
+
+        if k == EX_SLICE {
+            let base_ex = b.im.ast.exprs.get(e.lhs as usize)
+            let bty = base_ex.sema_ty
+            let bt = b.im.ast.stypes.get(bty as usize)
+            let p_elem = sty_make_ptr(b.im.ast, bt.inner)
+            let mut data_ptr: i32 = -1
+            let mut avail_len: i32 = -1
+            if bt.kind == TY_ARRAY {
+                let ap = irb_lower_lval(b, e.lhs)
+                data_ptr = irb_cast(b, ap, p_elem)
+                avail_len = irb_const_int(b, bt.array_len, TY_USIZE)
+            } else if bt.kind == TY_SLICE {
+                let sp = irb_lower_lval(b, e.lhs)
+                data_ptr = irb_load(b, irb_field_ptr(b, sp, 0, p_elem), p_elem)
+                avail_len = irb_load(b, irb_field_ptr(b, sp, 1, TY_USIZE), TY_USIZE)
+            } else {
+                data_ptr = irb_lower_expr(b, e.lhs)
+            }
+            let mut lo = irb_lower_expr(b, e.rhs)
+            if irb_reg_ty(b, lo) != TY_USIZE { lo = irb_cast(b, lo, TY_USIZE) }
+            let mut hi = irb_lower_expr(b, e.end_ex)
+            if irb_reg_ty(b, hi) != TY_USIZE { hi = irb_cast(b, hi, TY_USIZE) }
+            if avail_len >= 0 {
+                let p1 = irb_const_int(b, 1, TY_USIZE)
+                irb_bounds(b, hi, irb_bin(b, IR_ADD, avail_len, p1, TY_USIZE))
+                irb_bounds(b, lo, irb_bin(b, IR_ADD, hi, p1, TY_USIZE))
+            }
+            let sub_ptr = irb_index_ptr(b, data_ptr, lo, bt.inner)
+            let sl_len = irb_bin(b, IR_SUB, hi, lo, TY_USIZE)
+            let slot = irb_alloca(b, ty)
+            irb_store(b, irb_field_ptr(b, slot, 0, p_elem), sub_ptr, p_elem)
+            irb_store(b, irb_field_ptr(b, slot, 1, TY_USIZE), sl_len, TY_USIZE)
+            return irb_load(b, slot, ty)
+        }
+
+        if k == EX_STRUCT_LIT {
+            let slot = irb_alloca(b, ty)
+            irb_zero(b, slot, ty)
+            let mut i: i32 = 0
+            while i < e.init_count {
+                let fi = b.im.ast.finits.get((e.init_start + i) as usize)
+                let mut fty: i32 = -1
+                let fidx = sc_find_field(b.im.ast, ty, fi.name, &fty)
+                if fidx >= 0 {
+                    let v = irb_lower_expr(b, fi.value)
+                    irb_store(b, irb_field_ptr(b, slot, fidx, fty), v, fty)
+                }
+                i += 1
+            }
+            return irb_load(b, slot, ty)
+        }
+
+        if k == EX_ARRAY_LIT {
+            let slot = irb_alloca(b, ty)
+            irb_zero(b, slot, ty)
+            let at = b.im.ast.stypes.get(ty as usize)
+            let p_elem = sty_make_ptr(b.im.ast, at.inner)
+            let base_p = irb_cast(b, slot, p_elem)
+            if e.ival > 0 && e.arg_count == 1 {
+                let v = irb_lower_expr(b, b.im.ast.expr_ids.get(e.arg_start as usize))
+                let mut j: i64 = 0
+                while j < e.ival {
+                    let ep = irb_index_ptr(b, base_p, irb_const_int(b, j, TY_USIZE), at.inner)
+                    irb_store(b, ep, v, at.inner)
+                    j += 1
+                }
+            } else {
+                let mut j: i32 = 0
+                while j < e.arg_count {
+                    let v = irb_lower_expr(b, b.im.ast.expr_ids.get((e.arg_start + j) as usize))
+                    let ep = irb_index_ptr(b, base_p, irb_const_int(b, j as i64, TY_USIZE), at.inner)
+                    irb_store(b, ep, v, at.inner)
+                    j += 1
+                }
+            }
+            return irb_load(b, slot, ty)
+        }
+
+        if k == EX_IF {
+            let mut slot: i32 = -1
+            if ty != TY_VOID { slot = irb_alloca(b, ty) }
+            let cond = irb_lower_expr(b, e.lhs)
+            let tbb = irb_new_bb(b); let ebb = irb_new_bb(b); let mbb = irb_new_bb(b)
+            irb_condbr(b, cond, tbb, ebb)
+
+            b.cur_bb = tbb
+            let tv = irb_lower_expr(b, e.rhs)
+            if slot >= 0 && !irb_cur_blk_ended(b) { irb_store(b, slot, tv, ty) }
+            irb_br(b, mbb)
+
+            b.cur_bb = ebb
+            let ev = irb_lower_expr(b, e.end_ex)
+            if slot >= 0 && !irb_cur_blk_ended(b) { irb_store(b, slot, ev, ty) }
+            irb_br(b, mbb)
+
+            b.cur_bb = mbb
+            if slot >= 0 { return irb_load(b, slot, ty) }
+            return -1
+        }
+
+        if k == EX_MATCH {
+            let scr = irb_lower_expr(b, e.lhs)
+            let mut slot: i32 = -1
+            if ty != TY_VOID { slot = irb_alloca(b, ty) }
+            let mbb = irb_new_bb(b)
+            let mut i: i32 = 0
+            while i < e.arm_count {
+                let ma = b.im.ast.marms.get((e.arm_start + i) as usize)
+                if ma.pattern < 0 {
+                    let bv = irb_lower_expr(b, ma.body)
+                    if slot >= 0 && !irb_cur_blk_ended(b) { irb_store(b, slot, bv, ty) }
+                    irb_br(b, mbb)
+                    break
+                } else {
+                    let pv = irb_lower_expr(b, ma.pattern)
+                    let eq = irb_bin(b, IR_EQ, scr, pv, TY_BOOL)
+                    let arm_bb = irb_new_bb(b)
+                    let next_bb = irb_new_bb(b)
+                    irb_condbr(b, eq, arm_bb, next_bb)
+                    b.cur_bb = arm_bb
+                    let bv = irb_lower_expr(b, ma.body)
+                    if slot >= 0 && !irb_cur_blk_ended(b) { irb_store(b, slot, bv, ty) }
+                    irb_br(b, mbb)
+                    b.cur_bb = next_bb
+                }
+                i += 1
+            }
+            if !irb_cur_blk_ended(b) { irb_br(b, mbb) }
+            b.cur_bb = mbb
+            if slot >= 0 { return irb_load(b, slot, ty) }
+            return -1
+        }
+
+        if k == EX_TRY {
+            let res_v = irb_lower_expr(b, e.lhs)
+            let res_ty = b.im.ast.exprs.get(e.lhs as usize).sema_ty
+            let tmp_slot = irb_alloca(b, res_ty)
+            irb_store(b, tmp_slot, res_v, res_ty)
+
+            let tag_val = irb_load(b, irb_field_ptr(b, tmp_slot, 0, TY_I32), TY_I32)
+            let is_ok = irb_bin(b, IR_EQ, tag_val, irb_const_int(b, 0, TY_I32), TY_BOOL)
+            let ok_bb = irb_new_bb(b)
+            let err_bb = irb_new_bb(b)
+            irb_condbr(b, is_ok, ok_bb, err_bb)
+
+            b.cur_bb = err_bb
+            let mut err_ty: i32 = -1
+            let ef_in = sc_find_field(b.im.ast, res_ty, Str::from_cstr("__v_Err"), &err_ty)
+            let err_val = irb_load(b, irb_field_ptr(b, tmp_slot, ef_in, err_ty), err_ty)
+            let ret_ty = b.fn_ret_ty
+            let ret_slot = irb_alloca(b, ret_ty)
+            irb_zero(b, ret_slot, ret_ty)
+            irb_store(b, irb_field_ptr(b, ret_slot, 0, TY_I32), irb_const_int(b, 1, TY_I32), TY_I32)
+            let mut ret_err_ty: i32 = -1
+            let ef_out = sc_find_field(b.im.ast, ret_ty, Str::from_cstr("__v_Err"), &ret_err_ty)
+            if ef_out >= 0 { irb_store(b, irb_field_ptr(b, ret_slot, ef_out, ret_err_ty), err_val, ret_err_ty) }
+            let ret_out_val = irb_load(b, ret_slot, ret_ty)
+            irb_emit_cleanup_to(b, 0)
+            irb_ret(b, ret_out_val, ret_ty)
+
+            b.cur_bb = ok_bb
+            let mut ok_ty: i32 = -1
+            let of_in = sc_find_field(b.im.ast, res_ty, Str::from_cstr("__v_Ok"), &ok_ty)
+            return irb_load(b, irb_field_ptr(b, tmp_slot, of_in, ok_ty), ty)
+        }
+
+        if k == EX_CALL {
+            let le = b.im.ast.exprs.get(e.lhs as usize)
+
+            // Builtin shorthands (println / print_int)
+            if b.im.sema.allow_builtin_io && le.kind == EX_IDENT && le.sval.eq(Str::from_cstr("println")) && sc_find_fn(b.im.sema, Str::from_cstr("println")) < 0 {
+                let mut cargs = Vec<i32>::new(2)
+                cargs.push(irb_lower_expr(b, b.im.ast.expr_ids.get(e.arg_start as usize)))
+                irb_call_list(b, Str::from_cstr("puts"), &cargs, TY_I32)
+                cargs.free()
+                return -1
+            }
+            if b.im.sema.allow_builtin_io && le.kind == EX_IDENT && le.sval.eq(Str::from_cstr("print_int")) && sc_find_fn(b.im.sema, Str::from_cstr("print_int")) < 0 {
+                let mut cargs = Vec<i32>::new(2)
+                cargs.push(irb_const_str(b, Str::from_cstr("%lld\n")))
+                cargs.push(irb_lower_expr(b, b.im.ast.expr_ids.get(e.arg_start as usize)))
+                irb_call_list(b, Str::from_cstr("printf"), &cargs, TY_I32)
+                cargs.free()
+                return -1
+            }
+
+            // Method call or field closure call
+            if le.kind == EX_FIELD {
+                if le.sema_ty >= 0 && (b.im.ast.stypes.get(le.sema_ty as usize).is_closure || b.im.ast.stypes.get(le.sema_ty as usize).kind == TY_FN) {
+                    if b.im.ast.stypes.get(le.sema_ty as usize).is_closure {
+                        let cl_ptr = irb_lower_lval(b, e.lhs)
+                        let mut cl_r: i32 = -1
+                        if cl_ptr < 0 { cl_r = irb_lower_expr(b, e.lhs) }
+                        return irb_lower_closure_call(b, cl_ptr, cl_r, le.sema_ty, e.arg_start, e.arg_count)
+                    }
+                    let fn_r = irb_lower_expr(b, e.lhs)
+                    let mut cargs = Vec<i32>::new(8)
+                    let mut i: i32 = 0
+                    while i < e.arg_count { cargs.push(irb_lower_expr(b, b.im.ast.expr_ids.get((e.arg_start + i) as usize))); i += 1 }
+                    let r = irb_call_ind(b, fn_r, &cargs, ty)
+                    cargs.free()
+                    return r
+                }
+
+                let mname = e.lam_callee
+                let fi = sc_find_fn(b.im.sema, mname)
+                let fs = b.im.sema.fns.get(fi as usize)
+                let self_ty = b.im.ast.sty_ids.get(fs.p_start as usize)
+                let rcv_ex = b.im.ast.exprs.get(le.lhs as usize)
+                let rcv_ty = rcv_ex.sema_ty
+                let mut self_arg: i32 = -1
+                let sk = b.im.ast.stypes.get(self_ty as usize).kind
+                let rk = b.im.ast.stypes.get(rcv_ty as usize).kind
+                if sk == TY_PTR && rk != TY_PTR {
+                    self_arg = irb_lower_lval(b, le.lhs)
+                    if self_arg < 0 {
+                        let rv = irb_lower_expr(b, le.lhs)
+                        self_arg = irb_alloca(b, rcv_ty)
+                        irb_store(b, self_arg, rv, rcv_ty)
+                    }
+                } else if sk != TY_PTR && rk == TY_PTR {
+                    let rp = irb_lower_expr(b, le.lhs)
+                    self_arg = irb_emit_str_retain(b, irb_load(b, rp, self_ty), self_ty)
+                } else {
+                    self_arg = irb_lower_expr(b, le.lhs)
+                }
+                let mut cargs = Vec<i32>::new(8)
+                cargs.push(self_arg)
+                let mut i: i32 = 0
+                while i < e.arg_count {
+                    cargs.push(irb_lower_expr(b, b.im.ast.expr_ids.get((e.arg_start + i) as usize)))
+                    i += 1
+                }
+                let r = irb_call_list(b, mname, &cargs, ty)
+                cargs.free()
+                return r
+            }
+
+            // Direct named call vs indirect fn/closure call
+            let mut is_direct_fn: bool = false
+            if le.kind == EX_IDENT && irb_find_bind(b, le.sval) < 0 && sc_find_global(b.im.sema, le.sval) < 0 {
+                if sc_find_fn(b.im.sema, le.sval) >= 0 { is_direct_fn = true }
+            }
+            if is_direct_fn {
+                let mut cargs = Vec<i32>::new(8)
+                let mut i: i32 = 0
+                while i < e.arg_count {
+                    cargs.push(irb_lower_expr(b, b.im.ast.expr_ids.get((e.arg_start + i) as usize)))
+                    i += 1
+                }
+                let r = irb_call_list(b, le.sval, &cargs, ty)
+                cargs.free()
+                return r
+            }
+
+            // Indirect closure or fn ptr call
+            let callee_ty = le.sema_ty
+            if callee_ty >= 0 && b.im.ast.stypes.get(callee_ty as usize).is_closure {
+                let cl_ptr = irb_lower_lval(b, e.lhs)
+                let mut cl_r: i32 = -1
+                if cl_ptr < 0 { cl_r = irb_lower_expr(b, e.lhs) }
+                return irb_lower_closure_call(b, cl_ptr, cl_r, callee_ty, e.arg_start, e.arg_count)
+            }
+            let fn_r = irb_lower_expr(b, e.lhs)
+            let mut cargs = Vec<i32>::new(8)
+            let mut i: i32 = 0
+            while i < e.arg_count {
+                cargs.push(irb_lower_expr(b, b.im.ast.expr_ids.get((e.arg_start + i) as usize)))
+                i += 1
+            }
+            let r = irb_call_ind(b, fn_r, &cargs, ty)
+            cargs.free()
+            return r
+        }
+    }
+    return -1
+}
+
+fn irb_pop_scope(b: ptr<IrBuilder>) {
+    unsafe {
+        irb_emit_cleanup_to(b, b.depth)
+        while b.drops.count() > 0 {
+            if b.drops.get(b.drops.count() - 1).depth != b.depth { break }
+            b.drops.pop()
+        }
+        while b.binds.count() > 0 {
+            if b.binds.get(b.binds.count() - 1).depth != b.depth { break }
+            b.binds.pop()
+        }
+        b.depth -= 1
+    }
+}
+
+fn irb_lower_stmt(b: ptr<IrBuilder>, sid: i32) {
+    if sid < 0 || irb_cur_blk_ended(b) { return }
+    unsafe {
+        let s = b.im.ast.stmts.get(sid as usize)
+        if s.span.line > 0 { b.cur_line = s.span.line }
+        if s.kind == ST_BLOCK {
+            b.depth += 1
+            let mut i: i32 = 0
+            while i < s.st_count {
+                if irb_cur_blk_ended(b) { break }
+                irb_lower_stmt(b, b.im.ast.stmt_ids.get((s.st_start + i) as usize))
+                i += 1
+            }
+            if !irb_cur_blk_ended(b) { irb_emit_cleanup_to(b, b.depth) }
+            while b.drops.count() > 0 {
+                if b.drops.get(b.drops.count() - 1).depth != b.depth { break }
+                b.drops.pop()
+            }
+            while b.binds.count() > 0 {
+                if b.binds.get(b.binds.count() - 1).depth != b.depth { break }
+                b.binds.pop()
+            }
+            b.depth -= 1
+            return
+        }
+        if s.kind == ST_LET {
+            let ty = s.sema_ty
+            let slot = irb_alloca(b, ty)
+            let v = irb_lower_expr(b, s.expr)
+            irb_store(b, slot, v, ty)
+
+            let mut greg: i32 = -1
+            let mut is_own: bool = b.im.ast.stypes.get(ty as usize).is_owned
+            let st = b.im.ast.stypes.get(ty as usize)
+            // Find if sema assigned a move_guard/reinit_guard? Wait: SemaScopeDrop attached guard_var to drops,
+            // Wait — we didn't save guard_var on ST_LET directly; let's bind guard_reg if any move/reinit uses it!
+            // Even cleaner: ALWAYS allocate an i64 guard_reg initialized to 1 for every owned local, linked by name to drops!
+            //Wait: move_guard strings from sema have unique names OR multiple variables? Unique `__nx_live_N` per variable!
+            // Actually even simpler: on ST_LET of ANY owned variable, allocate `guard_reg = alloca i64 = 1`, AND look up matching move_guard name if any, OR wait:
+            // how do we know which guard_name corresponds to `s.name`? Look: in sema we set `drop.guard_var` on `SemaCtx.drops`, NOT on `StmtAst.reinit_guard` when no reinit happened!
+            // So let's ALSO check: in `ir.nx`, allocate guard_reg for EVERY owned local/param (`guard_reg = alloca i64; store 1`), AND let `EX_IDENT` clear its own binding's `guard_reg` directly using `irb_find_bind` when `move_guard.len() > 0`!
+            // WAIT A SECOND — CHECK THAT!!
+            // In `EXPR_IDENT`: `e.move_guard` is ONLY non-empty on exact moves of that identifier (`e.sval`), and `irb_find_bind(b, e.sval)` finds the exact lexical `IrLocalBind`!
+            // And in `ST_ASSIGN` on `target` ident: `s.reinit_guard` is set whenever reinitialized -> finds `irb_find_bind(b, target_ident)`!
+            // And in `EX_LAMBDA` capture: `cp.move_guard` -> finds `irb_find_bind(b, cp.name)`!
+            // THAT MEANS WE DON'T EVEN NEED `guard_name` STRING MATCHING — WE JUST CHECK `.len() > 0` AND USE `bd.guard_reg` DIRECTLY!!
+            if is_own {
+                greg = irb_alloca(b, TY_I64)
+                irb_store(b, greg, irb_const_int(b, 1, TY_I64), TY_I64)
+                if st.drop_fn.len() > 0 {
+                    b.drops.push(IrDropEntry {
+                        depth: b.depth, slot_reg: slot, guard_reg: greg,
+                        drop_fn: st.drop_fn, is_defer: false, defer_stmt: -1
+                    })
+                }
+            } else if st.is_str && st.drop_fn.len() > 0 {
+                b.drops.push(IrDropEntry {
+                    depth: b.depth, slot_reg: slot, guard_reg: -1,
+                    drop_fn: st.drop_fn, is_defer: false, defer_stmt: -1
+                })
+            }
+            b.binds.push(IrLocalBind {
+                name: s.name, slot_reg: slot, ty: ty, depth: b.depth,
+                guard_name: Str::from_cstr(""), guard_reg: greg,
+                is_cap: false, cap_idx: -1, cap_off: 0, env_ptr_reg: -1
+            })
+            return
+        }
+        if s.kind == ST_ASSIGN {
+            let te = b.im.ast.exprs.get(s.target as usize)
+            if s.op == TK_ASSIGN && s.reinit_guard.len() > 0 && te.kind == EX_IDENT {
+                let bi = irb_find_bind(b, te.sval)
+                if bi >= 0 {
+                    let bd = b.binds.get(bi as usize)
+                    let rv = irb_lower_expr(b, s.expr)
+                    if bd.guard_reg >= 0 && s.drop_old_fn.len() > 0 {
+                        let gv = irb_load(b, bd.guard_reg, TY_I64)
+                        let cond = irb_bin(b, IR_NEQ, gv, irb_const_int(b, 0, TY_I64), TY_BOOL)
+                        let dbb = irb_new_bb(b); let cbb = irb_new_bb(b)
+                        irb_condbr(b, cond, dbb, cbb)
+                        b.cur_bb = dbb
+                        let mut cargs = Vec<i32>::new(2); cargs.push(bd.slot_reg)
+                        irb_call_list(b, s.drop_old_fn, &cargs, TY_VOID)
+                        cargs.free()
+                        irb_store(b, bd.guard_reg, irb_const_int(b, 0, TY_I64), TY_I64)
+                        irb_br(b, cbb)
+                        b.cur_bb = cbb
+                    }
+                    irb_store(b, bd.slot_reg, rv, bd.ty)
+                    if bd.guard_reg >= 0 {
+                        irb_store(b, bd.guard_reg, irb_const_int(b, 1, TY_I64), TY_I64)
+                    }
+                    return
+                }
+            }
+            let lp = irb_lower_lval(b, s.target)
+            let lty = te.sema_ty
+            let mut rv = irb_lower_expr(b, s.expr)
+            if s.op == TK_ASSIGN && s.drop_old_fn.len() > 0 {
+                let mut cargs = Vec<i32>::new(2); cargs.push(lp)
+                irb_call_list(b, s.drop_old_fn, &cargs, TY_VOID)
+                cargs.free()
+            } else if s.op != TK_ASSIGN {
+                let cur_v = irb_load(b, lp, lty)
+                let mut iop = IR_ADD
+                if s.op == TK_MINUSEQ      { iop = IR_SUB }
+                else if s.op == TK_STAREQ  { iop = IR_MUL }
+                else if s.op == TK_SLASHEQ { iop = IR_DIV }
+                else if s.op == TK_MODEQ   { iop = IR_MOD }
+                else if s.op == TK_AMPEQ   { iop = IR_BIT_AND }
+                else if s.op == TK_PIPEEQ  { iop = IR_BIT_OR }
+                else if s.op == TK_CARETEQ { iop = IR_BIT_XOR }
+                else if s.op == TK_SHLEQ   { iop = IR_SHL }
+                else if s.op == TK_SHREQ   { iop = IR_SHR }
+                rv = irb_bin(b, iop, cur_v, rv, lty)
+            }
+            irb_store(b, lp, rv, lty)
+            return
+        }
+        if s.kind == ST_IF {
+            let cond = irb_lower_expr(b, s.expr)
+            let tbb = irb_new_bb(b)
+            let mbb = irb_new_bb(b)
+            if s.else_b >= 0 {
+                let ebb = irb_new_bb(b)
+                irb_condbr(b, cond, tbb, ebb)
+                b.cur_bb = tbb
+                irb_lower_stmt(b, s.then_b)
+                if !irb_cur_blk_ended(b) { irb_br(b, mbb) }
+                b.cur_bb = ebb
+                irb_lower_stmt(b, s.else_b)
+                if !irb_cur_blk_ended(b) { irb_br(b, mbb) }
+            } else {
+                irb_condbr(b, cond, tbb, mbb)
+                b.cur_bb = tbb
+                irb_lower_stmt(b, s.then_b)
+                if !irb_cur_blk_ended(b) { irb_br(b, mbb) }
+            }
+            b.cur_bb = mbb
+            return
+        }
+        if s.kind == ST_WHILE {
+            let cond_bb = irb_new_bb(b)
+            let body_bb = irb_new_bb(b)
+            let exit_bb = irb_new_bb(b)
+            irb_br(b, cond_bb)
+            b.cur_bb = cond_bb
+            let cond = irb_lower_expr(b, s.expr)
+            irb_condbr(b, cond, body_bb, exit_bb)
+
+            b.loops.push(IrLoopTarget { cont_bb: cond_bb, break_bb: exit_bb, scope_depth: b.depth })
+            b.cur_bb = body_bb
+            irb_lower_stmt(b, s.body)
+            if !irb_cur_blk_ended(b) { irb_br(b, cond_bb) }
+            b.loops.pop()
+            b.cur_bb = exit_bb
+            return
+        }
+        if s.kind == ST_FOR_RANGE {
+            let it_ty = s.sema_ty
+            let init_v = irb_lower_expr(b, s.expr)
+            let end_v = irb_lower_expr(b, s.target)
+            b.depth += 1
+            let iv_slot = irb_alloca(b, it_ty)
+            irb_store(b, iv_slot, init_v, it_ty)
+            b.binds.push(IrLocalBind {
+                name: s.name, slot_reg: iv_slot, ty: it_ty, depth: b.depth,
+                guard_name: Str::from_cstr(""), guard_reg: -1,
+                is_cap: false, cap_idx: -1, cap_off: 0, env_ptr_reg: -1
+            })
+            let end_slot = irb_alloca(b, it_ty)
+            irb_store(b, end_slot, end_v, it_ty)
+
+            let cond_bb = irb_new_bb(b)
+            let body_bb = irb_new_bb(b)
+            let step_bb = irb_new_bb(b)
+            let exit_bb = irb_new_bb(b)
+            irb_br(b, cond_bb)
+
+            b.cur_bb = cond_bb
+            let cur_i = irb_load(b, iv_slot, it_ty)
+            let cur_e = irb_load(b, end_slot, it_ty)
+            let cmp = irb_bin(b, IR_LT, cur_i, cur_e, TY_BOOL)
+            irb_condbr(b, cmp, body_bb, exit_bb)
+
+            b.loops.push(IrLoopTarget { cont_bb: step_bb, break_bb: exit_bb, scope_depth: b.depth })
+            b.cur_bb = body_bb
+            irb_lower_stmt(b, s.body)
+            if !irb_cur_blk_ended(b) { irb_br(b, step_bb) }
+            b.loops.pop()
+
+            b.cur_bb = step_bb
+            let ni = irb_bin(b, IR_ADD, irb_load(b, iv_slot, it_ty), irb_const_int(b, 1, it_ty), it_ty)
+            irb_store(b, iv_slot, ni, it_ty)
+            irb_br(b, cond_bb)
+
+            b.cur_bb = exit_bb
+            irb_pop_scope(b)
+            return
+        }
+        if s.kind == ST_MATCH {
+            let scr = irb_lower_expr(b, s.expr)
+            let exit_bb = irb_new_bb(b)
+            let mut i: i32 = 0
+            while i < s.arm_count {
+                let ma = b.im.ast.marms.get((s.arm_start + i) as usize)
+                if ma.pattern < 0 {
+                    irb_lower_stmt(b, ma.body)
+                    if !irb_cur_blk_ended(b) { irb_br(b, exit_bb) }
+                    break
+                } else {
+                    let pv = irb_lower_expr(b, ma.pattern)
+                    let eq = irb_bin(b, IR_EQ, scr, pv, TY_BOOL)
+                    let arm_bb = irb_new_bb(b)
+                    let next_bb = irb_new_bb(b)
+                    irb_condbr(b, eq, arm_bb, next_bb)
+                    b.cur_bb = arm_bb
+                    irb_lower_stmt(b, ma.body)
+                    if !irb_cur_blk_ended(b) { irb_br(b, exit_bb) }
+                    b.cur_bb = next_bb
+                }
+                i += 1
+            }
+            if !irb_cur_blk_ended(b) { irb_br(b, exit_bb) }
+            b.cur_bb = exit_bb
+            return
+        }
+        if s.kind == ST_RETURN {
+            let mut rv: i32 = -1
+            if s.expr >= 0 { rv = irb_lower_expr(b, s.expr) }
+            irb_emit_cleanup_to(b, 0)
+            irb_ret(b, rv, b.fn_ret_ty)
+            return
+        }
+        if s.kind == ST_BREAK || s.kind == ST_CONTINUE {
+            if b.loops.count() > 0 {
+                let lt = b.loops.get(b.loops.count() - 1)
+                irb_emit_cleanup_to(b, lt.scope_depth + 1)
+                if s.kind == ST_BREAK { irb_br(b, lt.break_bb) }
+                else { irb_br(b, lt.cont_bb) }
+            }
+            return
+        }
+        if s.kind == ST_DEFER {
+            b.drops.push(IrDropEntry {
+                depth: b.depth, slot_reg: -1, guard_reg: -1,
+                drop_fn: Str::from_cstr(""), is_defer: true, defer_stmt: s.body
+            })
+            return
+        }
+        if s.kind == ST_UNSAFE {
+            irb_lower_stmt(b, s.body)
+            return
+        }
+        if s.kind == ST_EXPR {
+            let vr = irb_lower_expr(b, s.expr)
+            if s.expr >= 0 {
+                let ety = b.im.ast.exprs.get(s.expr as usize).sema_ty
+                irb_emit_str_drop_val(b, vr, ety)
+            }
+            return
+        }
+    }
+}
+
+fn irb_lookup_bind_by_ident(b: ptr<IrBuilder>, eid: i32) -> i32 {
+    unsafe {
+        let e = b.im.ast.exprs.get(eid as usize)
+        if e.kind == EX_IDENT { return irb_find_bind(b, e.sval) }
+    }
+    return -1
+}
+
+fn nx_lower_to_ir(im: ptr<IrModule>) {
+    unsafe {
+        // Export globals
+        let gc: usize = im.sema.globals.count()
+        let mut i: usize = 0
+        while i < gc {
+            let g = im.sema.globals.get(i)
+            im.globals.push(IrGlobal {
+                name: g.name, ty: g.ty, is_mut: g.is_mut,
+                iv: g.iv, fv: g.fv, bv: g.bv, is_null: g.is_null
+            })
+            i += 1
+        }
+
+        // Lower all registered functions (concrete fns, methods, closures, wrapper thunks, synth drops!)
+        let fc: usize = im.sema.fns.count()
+        i = 0
+        while i < fc {
+            let fs = im.sema.fns.get(i)
+            let fast = im.ast.fns.get(fs.fn_ast_id as usize)
+            let fn_idx: i32 = im.funcs.count() as i32
+            let reg_st: i32 = im.reg_types.count() as i32
+            let bb_st: i32 = im.blocks.count() as i32
+            let p_st: i32 = im.param_regs.count() as i32
+
+            let mut b = IrBuilder {
+                im: im, fn_idx: fn_idx, cur_bb: -1, fn_ret_ty: fs.ret_ty,
+                fn_bb_start: bb_st, fn_bb_cnt: 0,
+                fn_reg_start: reg_st, fn_reg_cnt: 0,
+                binds: Vec<IrLocalBind>::new(32),
+                drops: Vec<IrDropEntry>::new(16),
+                loops: Vec<IrLoopTarget>::new(8),
+                depth: 1, env_ptr_reg: -1, env_struct_ty: fast.clos_env_ty, try_seq: 0,
+                in_str_retain: fs.name.eq(Str::from_cstr("str__retain")), cur_line: 0
+            }
+
+            let mut j: i32 = 0
+            while j < fs.p_count {
+                let pty = im.ast.sty_ids.get((fs.p_start + j) as usize)
+                let pr = irb_new_reg(&b, pty)
+                im.param_regs.push(pr)
+                im.param_types.push(pty)
+                j += 1
+            }
+
+            if !fs.is_extern && fast.body >= 0 {
+                let entry_bb = irb_new_bb(&b)
+                b.cur_bb = entry_bb
+                // Allocate slots & store parameters (+ register owned param drops!)
+                j = 0
+                while j < fs.p_count {
+                    let pty = im.ast.sty_ids.get((fs.p_start + j) as usize)
+                    let pname = im.ast.fields.get((fast.param_start + j) as usize).name
+                    let pr = im.param_regs.get((p_st + j) as usize)
+                    let slot = irb_alloca(&b, pty)
+                    irb_store(&b, slot, pr, pty)
+                    let mut greg: i32 = -1
+                    let st = im.ast.stypes.get(pty as usize)
+                    if st.is_owned && st.drop_fn.len() > 0 && !pname.eq(Str::from_cstr("self")) {
+                        greg = irb_alloca(&b, TY_I64)
+                        irb_store(&b, greg, irb_const_int(&b, 1, TY_I64), TY_I64)
+                        b.drops.push(IrDropEntry {
+                            depth: 1, slot_reg: slot, guard_reg: greg,
+                            drop_fn: st.drop_fn, is_defer: false, defer_stmt: -1
+                        })
+                    } else if st.is_str && st.drop_fn.len() > 0 && !fs.name.eq(Str::from_cstr("str__retain")) {
+                        b.drops.push(IrDropEntry {
+                            depth: 1, slot_reg: slot, guard_reg: -1,
+                            drop_fn: st.drop_fn, is_defer: false, defer_stmt: -1
+                        })
+                    }
+                    b.binds.push(IrLocalBind {
+                        name: pname, slot_reg: slot, ty: pty, depth: 1,
+                        guard_name: Str::from_cstr(""), guard_reg: greg,
+                        is_cap: false, cap_idx: -1, cap_off: 0, env_ptr_reg: -1
+                    })
+                    j += 1
+                }
+
+                // If closure body, cast __nx_env (param 0) -> ptr<__NxEnv_K> and bind captured vars!
+                if fast.cap_count > 0 && fast.clos_env_ty >= 0 {
+                    let env_raw = im.param_regs.get(p_st as usize)
+                    let p_env = sty_make_ptr(im.ast, fast.clos_env_ty)
+                    let ep = irb_cast(&b, env_raw, p_env)
+                    b.env_ptr_reg = ep
+                    j = 0
+                    while j < fast.cap_count {
+                        let cp = im.ast.captures.get((fast.cap_start + j) as usize)
+                        b.binds.push(IrLocalBind {
+                            name: cp.name, slot_reg: -1, ty: cp.sema_ty, depth: 1,
+                            guard_name: Str::from_cstr(""), guard_reg: -1,
+                            is_cap: true, cap_idx: j, cap_off: 0, env_ptr_reg: ep
+                        })
+                        j += 1
+                    }
+                }
+
+                irb_lower_stmt(&b, fast.body)
+                if !irb_cur_blk_ended(&b) {
+                    irb_emit_cleanup_to(&b, 0)
+                    irb_ret(&b, -1, fs.ret_ty)
+                }
+            }
+
+            im.funcs.push(IrFunc {
+                name: fs.name, p_start: p_st, param_count: fs.p_count, ret_ty: fs.ret_ty,
+                is_extern: fs.is_extern, is_variadic: fs.is_variadic, extern_abi: fs.extern_abi,
+                bb_start: b.fn_bb_start, bb_count: b.fn_bb_cnt,
+                reg_start: b.fn_reg_start, reg_count: b.fn_reg_cnt, dead: false
+            })
+            b.binds.free(); b.drops.free(); b.loops.free()
+            i += 1
+        }
+    }
+}
+
+// Dead function pruning (reachability from main via IR_CALL + IR_FN_ADDR)
+fn ir_find_fn_idx(im: ptr<IrModule>, nm: Str) -> i32 {
+    unsafe {
+        let n: usize = im.funcs.count()
+        let mut i: usize = 0
+        while i < n {
+            if im.funcs.get(i).name.eq(nm) { return i as i32 }
+            i += 1
+        }
+    }
+    return -1
+}
+
+fn nx_ir_prune_dead(im: ptr<IrModule>) {
+    unsafe {
+        let main_i = ir_find_fn_idx(im, Str::from_cstr("main"))
+        if main_i < 0 { return }
+        let n: usize = im.funcs.count()
+        let mut live = Vec<bool>::new(n + 4)
+        let mut work = Vec<i32>::new(64)
+        let mut i: usize = 0
+        while i < n { live.push(false); i += 1 }
+        live.set(main_i as usize, true)
+        work.push(main_i)
+
+        while work.count() > 0 {
+            let fi = work.pop()
+            let fn_d = im.funcs.get(fi as usize)
+            if fn_d.is_extern || fn_d.bb_count == 0 { continue }
+            let mut bi: i32 = 0
+            while bi < fn_d.bb_count {
+                let blk = im.blocks.get((fn_d.bb_start + bi) as usize)
+                if !blk.dead {
+                    let mut ii = blk.head
+                    while ii >= 0 {
+                        let ins = im.insts.get(ii as usize)
+                        if !ins.dead && (ins.op == IR_CALL || ins.op == IR_FN_ADDR) && ins.callee.len() > 0 {
+                            let ti = ir_find_fn_idx(im, ins.callee)
+                            if ti >= 0 && !live.get(ti as usize) {
+                                live.set(ti as usize, true)
+                                work.push(ti)
+                            }
+                        }
+                        ii = ins.next_in_blk
+                    }
+                }
+                bi += 1
+            }
+        }
+        i = 0
+        while i < n {
+            if !live.get(i) { im.funcs.data[i].dead = true }
+            i += 1
+        }
+        live.free(); work.free()
+    }
+}

@@ -1,0 +1,113 @@
+// NEXUS Standard Library: High-Level HTTP/1.1 Request Parser, Router & Client
+import "std/mem"
+import "std/str"
+import "std/net"
+
+struct HttpRequest {
+    method: Str
+    path: Str
+    body: Str
+    valid: bool
+}
+
+fn http_find_sub(hay: Str, needle: Str) -> i64 {
+    let hn: usize = hay.len()
+    let nn: usize = needle.len()
+    if nn == 0 || nn > hn { return -1 }
+    let mut i: usize = 0
+    while i + nn <= hn {
+        let mut ok: bool = true
+        let mut j: usize = 0
+        while j < nn {
+            if hay.at(i + j) != needle.at(j) { ok = false; break }
+            j += 1
+        }
+        if ok { return i as i64 }
+        i += 1
+    }
+    return -1
+}
+
+fn http_parse_request(raw: Str) -> HttpRequest {
+    let empty = Str::from_cstr("")
+    let mut sp1: usize = 0
+    while sp1 < raw.len() && raw.at(sp1) != 32 { sp1 += 1 }
+    if sp1 >= raw.len() {
+        return HttpRequest { method: empty, path: empty, body: empty, valid: false }
+    }
+    let method = raw.sub(0, sp1)
+    let mut sp2: usize = sp1 + 1
+    while sp2 < raw.len() && raw.at(sp2) != 32 && raw.at(sp2) != 13 && raw.at(sp2) != 10 {
+        sp2 += 1
+    }
+    let path = raw.sub(sp1 + 1, sp2)
+    let sep: i64 = http_find_sub(raw, Str::from_cstr("\r\n\r\n"))
+    let mut body = empty
+    if sep >= 0 {
+        body = raw.sub((sep as usize) + 4, raw.len())
+    }
+    return HttpRequest { method: method, path: path, body: body, valid: true }
+}
+
+fn http_route(req: HttpRequest, method: Str, path: Str) -> bool {
+    return req.valid && req.method.eq(method) && req.path.eq(path)
+}
+
+fn http_build_response(arena: ptr<Arena>, code: i32, status: Str, ctype: Str, body: Str) -> Str {
+    let mut sb = StrBuilder::in_arena(arena, body.len() + 256)
+    sb.push_cstr("HTTP/1.1 ")
+    sb.push_i64(code as i64)
+    sb.push_cstr(" ")
+    sb.push_str(status)
+    sb.push_cstr("\r\nContent-Type: ")
+    sb.push_str(ctype)
+    sb.push_cstr("\r\nContent-Length: ")
+    sb.push_i64(body.len() as i64)
+    sb.push_cstr("\r\nConnection: close\r\n\r\n")
+    sb.push_str(body)
+    return sb.as_str()
+}
+
+fn http_send_json(sock: u64, arena: ptr<Arena>, code: i32, status: Str, json_body: Str) {
+    let resp = http_build_response(arena, code, status, Str::from_cstr("application/json"), json_body)
+    net_send_str(sock, resp)
+}
+
+fn http_send_text(sock: u64, arena: ptr<Arena>, code: i32, status: Str, text_body: Str) {
+    let resp = http_build_response(arena, code, status, Str::from_cstr("text/plain"), text_body)
+    net_send_str(sock, resp)
+}
+
+fn http_response_body(raw_resp: Str) -> Str {
+    let sep: i64 = http_find_sub(raw_resp, Str::from_cstr("\r\n\r\n"))
+    if sep < 0 { return Str::from_cstr("") }
+    return raw_resp.sub((sep as usize) + 4, raw_resp.len())
+}
+
+fn http_get_localhost(arena: ptr<Arena>, port: u16, path: Str) -> Str {
+    let cli = net_tcp_connect_localhost(port)
+    if cli == INVALID_SOCK { return Str::from_cstr("") }
+    defer net_close(cli)
+
+    let mut req = StrBuilder::in_arena(arena, path.len() + 128)
+    req.push_cstr("GET ")
+    req.push_str(path)
+    req.push_cstr(" HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    net_send_str(cli, req.as_str())
+
+    let mut sb = StrBuilder::in_arena(arena, 4096)
+    let mut chunk: [u8; 1024] = []
+    let mut done: bool = false
+    while !done {
+        let n = net_recv_buf(cli, &chunk[0], 1023)
+        if n <= 0 {
+            done = true
+        } else {
+            unsafe {
+                chunk[n as usize] = 0
+                sb.push_str(Str::from_slice(chunk[0..(n as usize)]))
+            }
+        }
+    }
+    return sb.as_str()
+}

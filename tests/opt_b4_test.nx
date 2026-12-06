@@ -1,0 +1,170 @@
+// Batch 4 B4-OPT verification: mem2reg SSA + parallel-copy swap cycles,
+// copy propagation, LICM, small-fn inlining + DCE, devirtualization,
+// and linear-scan register allocation with spilling across calls.
+
+trait Adder {
+    fn add_val(self, x: i64) -> i64
+}
+
+struct FastAdd {
+    k: i64
+}
+
+struct BiasAdd {
+    k: i64
+    bias: i64
+}
+
+impl Adder for FastAdd {
+    fn add_val(self, x: i64) -> i64 {
+        return self.k + x
+    }
+}
+
+impl Adder for BiasAdd {
+    fn add_val(self, x: i64) -> i64 {
+        return self.k + x + self.bias
+    }
+}
+
+fn dead_unused_fn(x: i64) -> i64 {
+    return x * 12345 + 6789
+}
+
+fn inline_mul_add(a: i64, b: i64, c: i64) -> i64 {
+    return a * b + c
+}
+
+fn swap_cycle_loop(n: i64) -> i64 {
+    let mut a: i64 = 3
+    let mut b: i64 = 7
+    let mut c: i64 = 11
+    let mut i: i64 = 0
+    while i < n {
+        // Cyclic variable swap forces parallel-copy cycle breaking out-of-SSA
+        let tmp = a
+        a = b
+        b = c
+        c = tmp + 1
+        i += 1
+    }
+    return a * 100 + b * 10 + c
+}
+
+fn licm_sum(n: i64, p: i64, q: i64) -> i64 {
+    let mut acc: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        // Loop-invariant computation + inlined helper
+        let inv = p * q + 5
+        let s = inline_mul_add(inv, 2, i)
+        acc += s
+        i += 1
+    }
+    return acc
+}
+
+fn clobber_regs(x: i64, y: i64) -> i64 {
+    let u = x * 3 - y
+    let v = u + 17
+    return u ^ v
+}
+
+fn high_pressure_regalloc(seed: i64) -> i64 {
+    // 10 live scalars simultaneously held across loops & function calls (>7callee regs)
+    let mut v0: i64 = seed + 1
+    let mut v1: i64 = seed + 2
+    let mut v2: i64 = seed + 3
+    let mut v3: i64 = seed + 4
+    let mut v4: i64 = seed + 5
+    let mut v5: i64 = seed + 6
+    let mut v6: i64 = seed + 7
+    let mut v7: i64 = seed + 8
+    let mut v8: i64 = seed + 9
+    let mut v9: i64 = seed + 10
+    let mut i: i64 = 0
+    while i < 4 {
+        let h = clobber_regs(v0 + i, v9 - i)
+        v0 += 1
+        v1 += 2
+        v2 += 3
+        v3 += 4
+        v4 += 5
+        v5 += 6
+        v6 += 7
+        v7 += 8
+        v8 += 9
+        v9 += (h % 5)
+        i += 1
+    }
+    return v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9
+}
+
+fn dyn_dispatch_check(a: &dyn Adder, x: i64) -> i64 {
+    return a.add_val(x)
+}
+
+fn stack_args_check(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64 {
+    return a * 1 + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8
+}
+
+fn float_cmp_reg_test(x: f64, y: f64) -> i64 {
+    let mut count: i64 = 0
+    let mut i: i64 = 0
+    let mut acc: f64 = x
+    while i < 5 {
+        if acc < y {
+            count += 1
+        }
+        acc += 1.0
+        i += 1
+    }
+    return count
+}
+
+fn main() -> i32 {
+    // 1. Parallel copy cycle:
+    // init: (3, 7, 11)
+    // i=0:  (7, 11, 4)
+    // i=1:  (11, 4, 8)
+    // i=2:  (4, 8, 12)
+    // i=3:  (8, 12, 5)
+    // -> 8*100 + 12*10 + 5 = 925
+    if swap_cycle_loop(4) != 925 { return 1 }
+
+    // 2. LICM + inlining:
+    // n=5, p=3, q=4 => inv = 17, 2*inv + i = 34 + i -> 34+35+36+37+38 = 180
+    if licm_sum(5, 3, 4) != 180 { return 2 }
+
+    // 3. Devirtualization + dynamic dispatch:
+    let fa = FastAdd { k: 19 }
+    let ba = BiasAdd { k: 10, bias: 5 }
+    let da: &dyn Adder = &fa
+    if da.add_val(23) != 42 { return 3 }
+    if dyn_dispatch_check(&fa, 11) != 30 { return 4 }
+    if dyn_dispatch_check(&ba, 7) != 22 { return 5 }
+
+    // 4. Register pressure + spills across calls (deterministic closed-form check):
+    // Compute expected in-line with independent scalars
+    // Let's check exact sum via direct call vs known progression:
+    let p_res = high_pressure_regalloc(10)
+    // Manual trace for seed=10:
+    // start: v0..v8 = 11..19 (sum=135), v9=20
+    // after 4 iters: v0..v8 gained 4*(1+..+9)=4*45=180 => sum(v0..v8)=315
+    // i=0: u=33-20=13, v=30, h=13^30=19, 19%5=4 -> v9=24
+    // i=1: u=(12+1)*3-(24-1)=39-23=16? wait v0=12,v9=24 => x=13,y=23 => u=16,v=33 => h=16^33=49, 49%5=4 -> v9=28
+    // i=2: x=12+2=14, y=28-2=26 => u=42-26=16, v=33, h=49, 49%5=4 -> v9=32
+    // i=3: x=13+3=16, y=32-3=29 => u=48-29=19, v=36, h=19^36=55, 55%5=0 -> v9=32
+    // Total = 315 + 32 = 347
+    if p_res != 347 { return 6 }
+
+    // 5. >6/8 stack args preserved across callee-saved allocation
+    // 1+4+9+16+25+36+49+64 = 204
+    if stack_args_check(1, 2, 3, 4, 5, 6, 7, 8) != 204 { return 7 }
+
+    // 6. Float comparison feeding register-allocated bool across loop
+    // x=1.5, y=4.0: 1.5, 2.5, 3.5 < 4.0 (3 true), 4.5, 5.5 (2 false) => 3
+    if float_cmp_reg_test(1.5, 4.0) != 3 { return 8 }
+
+    return 0
+}

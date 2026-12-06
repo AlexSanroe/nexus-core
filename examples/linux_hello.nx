@@ -1,0 +1,14 @@
+extern "syscall" {
+    fn sys_write(fd: i64, buf: ptr<u8>, len: i64) -> i64
+}
+
+fn fib(n: i64) -> i64 {
+    if n <= 1 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn main() -> i32 {
+    let msg: ptr<u8> = "Hello from NEXUS v7.0.0 Direct Linux x86_64 ELF64 (Zero libc)!\n"
+    unsafe { sys_write(1, msg, 63) }
+    return fib(10) as i32 // returns 55
+}

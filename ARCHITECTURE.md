@@ -1,0 +1,5 @@
+# NEXUS v10.1.0 Architecture
+
+- **Dynamic GC Runtime (`tools/nexus_dyn.nx` -> `nexus-dyn.exe`)**: Multi-file `import`, tracing Mark-and-Sweep GC (`std/gc.nx`, cycle-safe), stack-unwinding `try`/`catch`/`throw`, native JSON codec, String stdlib, live WinSock2 HTTP/1.1 server, AI MLP, 3D rasterizer, and 5ms standalone `.exe` bundler (`NXDYN10!`).
+- **Systems Compiler (`src/*.c` -> `nexusc.exe`)**: Strict C11 (`-Wall -Wextra -Werror`) frontend, monomorphizer, tagged-union lowering, static type/RAII checker, NX-IR, and 7 backends: Native, Zero-GCC Win64 PE32+, Zero-GCC Linux x86_64 ELF64, Zero-GCC Linux ARM64 ELF64, WebAssembly 1.0/HTML, LLVM IR, and Bare-Metal Freestanding OS Kernel.
+- **Self-Hosting (`selfhost/nexus_self.nx`)**: Pure-NEXUS cross-compiler emitting standalone Windows PE32+ `.exe` and Linux ELF64 `.elf` binaries with zero C and zero GCC.

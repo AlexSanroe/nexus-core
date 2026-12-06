@@ -1,0 +1,602 @@
+// NEXUS Self-Hosted Compiler -- Arena-Indexed AST & Semantic Type System
+import "lexer.nx"
+
+// TypeNode kinds
+const TN_NAMED: i32   = 0
+const TN_PTR: i32     = 1
+const TN_SLICE: i32   = 2
+const TN_ARRAY: i32   = 3
+const TN_FN: i32      = 4
+const TN_CLOSURE: i32 = 5
+const TN_REF: i32     = 6
+const TN_DYN: i32     = 7
+const TN_FUTURE: i32  = 8
+
+// Expr kinds
+const EX_INT: i32           = 0
+const EX_FLOAT: i32         = 1
+const EX_STR: i32           = 2
+const EX_BOOL: i32          = 3
+const EX_NULL: i32          = 4
+const EX_IDENT: i32         = 5
+const EX_UNARY: i32         = 6
+const EX_BINARY: i32        = 7
+const EX_CAST: i32          = 8
+const EX_CALL: i32          = 9
+const EX_FIELD: i32         = 10
+const EX_INDEX: i32         = 11
+const EX_SLICE: i32         = 12
+const EX_STRUCT_LIT: i32    = 13
+const EX_ARRAY_LIT: i32     = 14
+const EX_SIZEOF: i32        = 15
+const EX_IF: i32            = 16
+const EX_MATCH: i32         = 17
+const EX_TRY: i32           = 18
+const EX_LAMBDA: i32        = 19
+const EX_FN_TO_CLOSURE: i32 = 20
+const EX_COMPTIME: i32      = 21
+const EX_AWAIT: i32         = 22
+
+// Stmt kinds
+const ST_BLOCK: i32     = 0
+const ST_LET: i32       = 1
+const ST_ASSIGN: i32    = 2
+const ST_IF: i32        = 3
+const ST_WHILE: i32     = 4
+const ST_FOR_RANGE: i32 = 5
+const ST_MATCH: i32     = 6
+const ST_RETURN: i32    = 7
+const ST_BREAK: i32     = 8
+const ST_CONTINUE: i32  = 9
+const ST_DEFER: i32     = 10
+const ST_UNSAFE: i32    = 11
+const ST_EXPR: i32      = 12
+
+// Decl kinds
+const DK_IMPORT: i32 = 0
+const DK_STRUCT: i32 = 1
+const DK_FN: i32     = 2
+const DK_EXTERN: i32 = 3
+const DK_CONST: i32  = 4
+const DK_IMPL: i32   = 5
+const DK_ENUM: i32   = 6
+const DK_GLOBAL: i32 = 7
+const DK_TRAIT: i32  = 8
+
+// Semantic Type kinds
+const TY_VOID: i32   = 0
+const TY_BOOL: i32   = 1
+const TY_I8: i32     = 2
+const TY_I16: i32    = 3
+const TY_I32: i32    = 4
+const TY_I64: i32    = 5
+const TY_ISIZE: i32  = 6
+const TY_U8: i32     = 7
+const TY_U16: i32    = 8
+const TY_U32: i32    = 9
+const TY_U64: i32    = 10
+const TY_USIZE: i32  = 11
+const TY_F32: i32    = 12
+const TY_F64: i32    = 13
+const TY_NULL: i32   = 14
+const TY_PTR: i32    = 15
+const TY_SLICE: i32  = 16
+const TY_ARRAY: i32  = 17
+const TY_FN: i32     = 18
+const TY_STRUCT: i32 = 19
+
+struct TypeAst {
+    kind: i32
+    span: Span
+    name: Str
+    inner: i32          // TypeAst id
+    len_ex: i32         // ExprAst id for const array length (-1 if literal)
+    array_len: i64
+    is_mut: bool        // for &mut T
+    p_start: i32        // index range in type_id_pool for params/type_args
+    p_count: i32
+    a_start: i32        // index range in type_id_pool for type_args
+    a_count: i32
+}
+
+struct FieldInitAst {
+    name: Str
+    value: i32          // ExprAst id
+}
+
+struct MatchArmAst {
+    pattern: i32        // ExprAst id (-1 for '_')
+    body: i32           // StmtAst id or ExprAst id
+}
+
+struct CaptureInfo {
+    name: Str
+    sema_ty: i32        // SemaType id
+    is_mut: bool
+    is_owned: bool
+    move_guard: Str
+}
+
+struct ExprAst {
+    kind: i32
+    span: Span
+    ival: i64
+    fval: f64
+    bval: bool
+    sval: Str
+    op: i32
+    lhs: i32            // ExprAst id
+    rhs: i32            // ExprAst id
+    end_ex: i32         // ExprAst id
+    comptime_body: i32  // StmtAst id
+    cast_tn: i32        // TypeAst id
+    arg_start: i32      // into expr_id_pool
+    arg_count: i32
+    init_start: i32     // into field_inits
+    init_count: i32
+    ta_start: i32       // into type_id_pool
+    ta_count: i32
+    arm_start: i32      // into match_arms (for EX_MATCH)
+    arm_count: i32
+    member: Str
+    lambda_fn: i32      // FnAst id
+    cap_start: i32      // into captures
+    cap_count: i32
+    clos_env_ty: i32    // SemaType id
+    lam_callee: Str
+    move_guard: Str
+    try_ret_ty: i32     // SemaType id
+    borrow_is_ref: bool
+    borrow_is_mut: bool
+    borrow_depth: i32
+    borrow_root: Str
+    sema_ty: i32        // SemaType id
+}
+
+struct StmtAst {
+    kind: i32
+    span: Span
+    name: Str
+    is_mut: bool
+    type_ann: i32       // TypeAst id
+    op: i32
+    target: i32         // ExprAst id
+    expr: i32           // ExprAst id
+    then_b: i32         // StmtAst id
+    else_b: i32         // StmtAst id
+    body: i32           // StmtAst id
+    st_start: i32       // into stmt_id_pool
+    st_count: i32
+    arm_start: i32      // into match_arms (for ST_MATCH)
+    arm_count: i32
+    reinit_guard: Str
+    drop_old_fn: Str
+    sema_ty: i32        // SemaType id
+}
+
+struct FieldAst {
+    name: Str
+    tn: i32             // TypeAst id
+    span: Span
+    sema_ty: i32        // SemaType id
+}
+
+struct TypeParamAst {
+    name: Str
+    bound_trait: Str    // empty if unbounded
+}
+
+struct VariantAst {
+    name: Str
+    has_val: bool
+    ival: i64
+    payload_tn: i32     // TypeAst id (-1 if unit variant)
+    span: Span
+}
+
+struct FnAst {
+    name: Str
+    span: Span
+    file_id: i32
+    param_start: i32    // into fields
+    param_count: i32
+    is_variadic: bool
+    ret_tn: i32         // TypeAst id (-1 -> void)
+    body: i32           // StmtAst id (-1 if extern/trait signature)
+    tp_start: i32       // into tparams
+    tp_count: i32
+    resolved_ret: i32   // SemaType id
+    is_const: bool
+    is_async: bool
+    lam_expr_body: bool
+    cap_start: i32      // into captures
+    cap_count: i32
+    clos_env_ty: i32
+    is_extern: bool
+    extern_abi: Str
+}
+
+struct DeclAst {
+    kind: i32
+    span: Span
+    file_id: i32
+    name: Str
+    trait_name: Str     // for impl Trait for Struct
+    f_start: i32        // into fields (struct fields)
+    f_count: i32
+    fn_id: i32          // for DK_FN
+    ext_start: i32      // into fn_id_pool (for DK_EXTERN / DK_TRAIT / DK_IMPL methods)
+    ext_count: i32
+    var_start: i32      // into variants (for DK_ENUM)
+    var_count: i32
+    tp_start: i32       // into tparams
+    tp_count: i32
+    const_tn: i32       // TypeAst id
+    const_expr: i32     // ExprAst id
+    is_mut: bool
+    resolved_ty: i32    // SemaType id
+}
+
+struct BoundCheckAst {
+    trait_name: Str
+    concrete_tn: i32    // TypeAst id
+    span: Span
+}
+
+// Semantic type representation
+struct SemaField {
+    name: Str
+    ty: i32
+    offset: usize
+}
+
+struct SemaType {
+    kind: i32
+    size: usize
+    align: usize
+    name: Str
+    inner: i32          // inner SemaType id (or ret type for TY_FN/closure)
+    array_len: i64
+    is_ref: bool
+    is_mut_ref: bool
+    is_closure: bool
+    is_dyn: bool
+    is_future: bool
+    is_str: bool
+    is_simd: bool
+    simd_lanes: i32
+    dyn_trait: Str
+    is_owned: bool
+    has_explicit_drop: bool
+    is_dropped_checked: bool
+    drop_fn: Str
+    p_start: i32        // into sema_id_pool (params for TY_FN/closure)
+    p_count: i32
+    f_start: i32        // into sema_fields (fields for TY_STRUCT)
+    f_count: i32
+    env_struct_ty: i32  // unused/helper
+}
+
+struct AstArena {
+    types: Vec<TypeAst>
+    exprs: Vec<ExprAst>
+    stmts: Vec<StmtAst>
+    fields: Vec<FieldAst>
+    tparams: Vec<TypeParamAst>
+    variants: Vec<VariantAst>
+    fns: Vec<FnAst>
+    decls: Vec<DeclAst>
+    finits: Vec<FieldInitAst>
+    marms: Vec<MatchArmAst>
+    captures: Vec<CaptureInfo>
+    bound_checks: Vec<BoundCheckAst>
+
+    // Flat index pools (allows arbitrary list slices without inner Vec allocations)
+    type_ids: Vec<i32>
+    expr_ids: Vec<i32>
+    stmt_ids: Vec<i32>
+    fn_ids: Vec<i32>
+    top_decls: Vec<i32>
+
+    // Semantic types
+    stypes: Vec<SemaType>
+    sfields: Vec<SemaField>
+    sty_ids: Vec<i32>
+}
+
+fn ast_add_stype(a: ptr<AstArena>, st: SemaType) -> i32 {
+    unsafe {
+        let id: i32 = a.stypes.count() as i32
+        a.stypes.push(st)
+        return id
+    }
+}
+
+fn ast_make_prim(a: ptr<AstArena>, k: i32, sz: usize, al: usize, nm: ptr<u8>) -> i32 {
+    return ast_add_stype(a, SemaType {
+        kind: k, size: sz, align: al, name: Str::from_cstr(nm),
+        inner: -1, array_len: 0, is_ref: false, is_mut_ref: false, is_closure: false,
+        is_dyn: false, is_future: false, is_str: false, is_simd: false, simd_lanes: 0, dyn_trait: Str::from_cstr(""),
+        is_owned: false, has_explicit_drop: false, is_dropped_checked: false, drop_fn: Str::from_cstr(""),
+        p_start: 0, p_count: 0, f_start: 0, f_count: 0, env_struct_ty: -1
+    })
+}
+
+fn ast_arena_new() -> AstArena {
+    let mut a = AstArena {
+        types: Vec<TypeAst>::new(512),
+        exprs: Vec<ExprAst>::new(2048),
+        stmts: Vec<StmtAst>::new(2048),
+        fields: Vec<FieldAst>::new(512),
+        tparams: Vec<TypeParamAst>::new(128),
+        variants: Vec<VariantAst>::new(128),
+        fns: Vec<FnAst>::new(256),
+        decls: Vec<DeclAst>::new(256),
+        finits: Vec<FieldInitAst>::new(512),
+        marms: Vec<MatchArmAst>::new(256),
+        captures: Vec<CaptureInfo>::new(128),
+        bound_checks: Vec<BoundCheckAst>::new(64),
+        type_ids: Vec<i32>::new(512),
+        expr_ids: Vec<i32>::new(2048),
+        stmt_ids: Vec<i32>::new(2048),
+        fn_ids: Vec<i32>::new(256),
+        top_decls: Vec<i32>::new(256),
+        stypes: Vec<SemaType>::new(256),
+        sfields: Vec<SemaField>::new(512),
+        sty_ids: Vec<i32>::new(256)
+    }
+    // Canonical primitive singletons at fixed IDs 0..14!
+    ast_make_prim(&a, TY_VOID,  0, 1, "void")   // 0
+    ast_make_prim(&a, TY_BOOL,  1, 1, "bool")   // 1
+    ast_make_prim(&a, TY_I8,    1, 1, "i8")     // 2
+    ast_make_prim(&a, TY_I16,   2, 2, "i16")    // 3
+    ast_make_prim(&a, TY_I32,   4, 4, "i32")    // 4
+    ast_make_prim(&a, TY_I64,   8, 8, "i64")    // 5
+    ast_make_prim(&a, TY_ISIZE, 8, 8, "isize")  // 6
+    ast_make_prim(&a, TY_U8,    1, 1, "u8")     // 7
+    ast_make_prim(&a, TY_U16,   2, 2, "u16")    // 8
+    ast_make_prim(&a, TY_U32,   4, 4, "u32")    // 9
+    ast_make_prim(&a, TY_U64,   8, 8, "u64")    // 10
+    ast_make_prim(&a, TY_USIZE, 8, 8, "usize")  // 11
+    ast_make_prim(&a, TY_F32,   4, 4, "f32")    // 12
+    ast_make_prim(&a, TY_F64,   8, 8, "f64")    // 13
+    ast_make_prim(&a, TY_NULL,  8, 8, "null")   // 14
+    return a
+}
+
+fn ast_arena_free(a: ptr<AstArena>) {
+    unsafe {
+        a.types.free(); a.exprs.free(); a.stmts.free()
+        a.fields.free(); a.tparams.free(); a.variants.free()
+        a.fns.free(); a.decls.free(); a.finits.free()
+        a.marms.free(); a.captures.free(); a.bound_checks.free()
+        a.type_ids.free(); a.expr_ids.free(); a.stmt_ids.free()
+        a.fn_ids.free(); a.top_decls.free()
+        a.stypes.free(); a.sfields.free(); a.sty_ids.free()
+    }
+}
+
+// Type helpers
+fn sty_is_signed(a: ptr<AstArena>, tid: i32) -> bool {
+    if tid < 0 { return false }
+    unsafe {
+        let k = a.stypes.get(tid as usize).kind
+        return k == TY_I8 || k == TY_I16 || k == TY_I32 || k == TY_I64 || k == TY_ISIZE
+    }
+}
+fn sty_is_unsigned(a: ptr<AstArena>, tid: i32) -> bool {
+    if tid < 0 { return false }
+    unsafe {
+        let k = a.stypes.get(tid as usize).kind
+        return k == TY_U8 || k == TY_U16 || k == TY_U32 || k == TY_U64 || k == TY_USIZE
+    }
+}
+fn sty_is_int(a: ptr<AstArena>, tid: i32) -> bool { return sty_is_signed(a, tid) || sty_is_unsigned(a, tid) }
+fn sty_is_float(a: ptr<AstArena>, tid: i32) -> bool {
+    if tid < 0 { return false }
+    unsafe {
+        let k = a.stypes.get(tid as usize).kind
+        return k == TY_F32 || k == TY_F64
+    }
+}
+fn sty_is_num(a: ptr<AstArena>, tid: i32) -> bool { return sty_is_int(a, tid) || sty_is_float(a, tid) }
+
+fn sty_equal(a: ptr<AstArena>, x: i32, y: i32) -> bool {
+    if x == y { return true }
+    if x < 0 || y < 0 { return false }
+    unsafe {
+        let tx = a.stypes.get(x as usize)
+        let ty = a.stypes.get(y as usize)
+        if tx.kind != ty.kind { return false }
+        if tx.kind == TY_PTR {
+            if tx.is_ref != ty.is_ref || tx.is_mut_ref != ty.is_mut_ref { return false }
+            return sty_equal(a, tx.inner, ty.inner)
+        }
+        if tx.kind == TY_SLICE {
+            return sty_equal(a, tx.inner, ty.inner)
+        }
+        if tx.kind == TY_ARRAY {
+            return tx.array_len == ty.array_len && sty_equal(a, tx.inner, ty.inner)
+        }
+        if tx.kind == TY_FN {
+            if tx.p_count != ty.p_count || !sty_equal(a, tx.inner, ty.inner) { return false }
+            let mut i: i32 = 0
+            while i < tx.p_count {
+                let px = a.sty_ids.get((tx.p_start + i) as usize)
+                let py = a.sty_ids.get((ty.p_start + i) as usize)
+                if !sty_equal(a, px, py) { return false }
+                i += 1
+            }
+            return true
+        }
+        if tx.kind == TY_STRUCT {
+            if tx.is_dyn || ty.is_dyn {
+                return tx.is_dyn && ty.is_dyn && tx.is_ref == ty.is_ref &&
+                       tx.is_mut_ref == ty.is_mut_ref && tx.dyn_trait.eq(ty.dyn_trait)
+            }
+            if tx.is_future || ty.is_future {
+                return tx.is_future && ty.is_future && sty_equal(a, tx.inner, ty.inner)
+            }
+            if tx.is_str || ty.is_str {
+                return tx.is_str && ty.is_str
+            }
+            if tx.is_simd || ty.is_simd {
+                return tx.is_simd && ty.is_simd && tx.simd_lanes == ty.simd_lanes &&
+                       sty_equal(a, tx.inner, ty.inner)
+            }
+            return x == y
+        }
+        return true
+    }
+}
+
+fn sty_simd_short(t: SemaType) -> Str {
+    if t.simd_lanes == 8 { return Str::from_cstr("f32x8") }
+    if t.inner == TY_F32 { return Str::from_cstr("f32x4") }
+    return Str::from_cstr("i64x4")
+}
+
+fn sty_format(a: ptr<AstArena>, p: ptr<MemPool>, tid: i32) -> Str {
+    if tid < 0 { return Str::from_cstr("void") }
+    unsafe {
+        let t = a.stypes.get(tid as usize)
+        if t.kind == TY_PTR {
+            if t.is_ref {
+                if t.is_mut_ref {
+                    return pool_cat2(p, Str::from_cstr("&mut "), sty_format(a, p, t.inner))
+                }
+                return pool_cat2(p, Str::from_cstr("&"), sty_format(a, p, t.inner))
+            }
+            return pool_cat3(p, Str::from_cstr("ptr<"), sty_format(a, p, t.inner), Str::from_cstr(">"))
+        }
+        if t.kind == TY_SLICE {
+            return pool_cat3(p, Str::from_cstr("slice<"), sty_format(a, p, t.inner), Str::from_cstr(">"))
+        }
+        if t.kind == TY_ARRAY {
+            return pool_cat3(p, Str::from_cstr("["),
+                pool_cat3(p, sty_format(a, p, t.inner), Str::from_cstr("; "), pool_i64_str(p, t.array_len)),
+                Str::from_cstr("]"))
+        }
+        if t.kind == TY_STRUCT && t.is_dyn {
+            if t.is_ref {
+                if t.is_mut_ref { return pool_cat2(p, Str::from_cstr("&mut dyn "), t.dyn_trait) }
+                return pool_cat2(p, Str::from_cstr("&dyn "), t.dyn_trait)
+            }
+            return pool_cat3(p, Str::from_cstr("ptr<dyn "), t.dyn_trait, Str::from_cstr(">"))
+        }
+        if t.kind == TY_STRUCT && t.is_future {
+            return pool_cat3(p, Str::from_cstr("Future<"), sty_format(a, p, t.inner), Str::from_cstr(">"))
+        }
+        if t.kind == TY_STRUCT && t.is_str {
+            return Str::from_cstr("str")
+        }
+        if t.kind == TY_STRUCT && t.is_simd {
+            return sty_simd_short(t)
+        }
+        if t.kind == TY_FN || (t.kind == TY_STRUCT && t.is_closure) {
+            let mut s = Str::from_cstr("fn(")
+            if t.is_closure { s = Str::from_cstr("Fn(") }
+            let mut i: i32 = 0
+            while i < t.p_count {
+                if i > 0 { s = pool_cat2(p, s, Str::from_cstr(", ")) }
+                s = pool_cat2(p, s, sty_format(a, p, a.sty_ids.get((t.p_start + i) as usize)))
+                i += 1
+            }
+            return pool_cat3(p, s, Str::from_cstr(") -> "), sty_format(a, p, t.inner))
+        }
+        return t.name
+    }
+}
+
+fn sty_make_ptr(a: ptr<AstArena>, inner: i32) -> i32 {
+    unsafe {
+        let n: usize = a.stypes.count()
+        let mut i: usize = 15
+        while i < n {
+            let t = a.stypes.get(i)
+            if t.kind == TY_PTR && !t.is_ref && t.inner == inner { return i as i32 }
+            i += 1
+        }
+    }
+    return ast_add_stype(a, SemaType {
+        kind: TY_PTR, size: 8, align: 8, name: Str::from_cstr("ptr"),
+        inner: inner, array_len: 0, is_ref: false, is_mut_ref: false, is_closure: false,
+        is_dyn: false, is_future: false, is_str: false, is_simd: false, simd_lanes: 0, dyn_trait: Str::from_cstr(""),
+        is_owned: false, has_explicit_drop: false, is_dropped_checked: false, drop_fn: Str::from_cstr(""),
+        p_start: 0, p_count: 0, f_start: 0, f_count: 0, env_struct_ty: -1
+    })
+}
+
+fn sty_make_ref(a: ptr<AstArena>, inner: i32, is_mut: bool) -> i32 {
+    unsafe {
+        let n: usize = a.stypes.count()
+        let mut i: usize = 15
+        while i < n {
+            let t = a.stypes.get(i)
+            if t.kind == TY_PTR && t.is_ref && t.is_mut_ref == is_mut && t.inner == inner { return i as i32 }
+            i += 1
+        }
+    }
+    return ast_add_stype(a, SemaType {
+        kind: TY_PTR, size: 8, align: 8, name: Str::from_cstr("&"),
+        inner: inner, array_len: 0, is_ref: true, is_mut_ref: is_mut, is_closure: false,
+        is_dyn: false, is_future: false, is_str: false, is_simd: false, simd_lanes: 0, dyn_trait: Str::from_cstr(""),
+        is_owned: false, has_explicit_drop: false, is_dropped_checked: false, drop_fn: Str::from_cstr(""),
+        p_start: 0, p_count: 0, f_start: 0, f_count: 0, env_struct_ty: -1
+    })
+}
+
+fn sty_make_slice(a: ptr<AstArena>, inner: i32) -> i32 {
+    unsafe {
+        let n: usize = a.stypes.count()
+        let mut i: usize = 15
+        while i < n {
+            let t = a.stypes.get(i)
+            if t.kind == TY_SLICE && t.inner == inner { return i as i32 }
+            i += 1
+        }
+    }
+    return ast_add_stype(a, SemaType {
+        kind: TY_SLICE, size: 16, align: 8, name: Str::from_cstr("slice"),
+        inner: inner, array_len: 0, is_ref: false, is_mut_ref: false, is_closure: false,
+        is_dyn: false, is_future: false, is_str: false, is_simd: false, simd_lanes: 0, dyn_trait: Str::from_cstr(""),
+        is_owned: false, has_explicit_drop: false, is_dropped_checked: false, drop_fn: Str::from_cstr(""),
+        p_start: 0, p_count: 0, f_start: 0, f_count: 0, env_struct_ty: -1
+    })
+}
+
+fn sty_make_array(a: ptr<AstArena>, inner: i32, len: i64) -> i32 {
+    unsafe {
+        let it = a.stypes.get(inner as usize)
+        let mut al: usize = it.align
+        if al == 0 { al = 1 }
+        let sz: usize = it.size * (len as usize)
+        return ast_add_stype(a, SemaType {
+            kind: TY_ARRAY, size: sz, align: al, name: Str::from_cstr("array"),
+            inner: inner, array_len: len, is_ref: false, is_mut_ref: false, is_closure: false,
+            is_dyn: false, is_future: false, is_str: false, is_simd: false, simd_lanes: 0, dyn_trait: Str::from_cstr(""),
+            is_owned: it.is_owned, has_explicit_drop: false, is_dropped_checked: false, drop_fn: Str::from_cstr(""),
+            p_start: 0, p_count: 0, f_start: 0, f_count: 0, env_struct_ty: -1
+        })
+    }
+}
+
+fn sty_make_fn(a: ptr<AstArena>, params: ptr<i32>, cnt: i32, ret: i32) -> i32 {
+    let mut r: i32 = ret
+    if r < 0 { r = TY_VOID }
+    unsafe {
+        let ps: i32 = a.sty_ids.count() as i32
+        let mut i: i32 = 0
+        while i < cnt {
+            a.sty_ids.push(params[i])
+            i += 1
+        }
+        return ast_add_stype(a, SemaType {
+            kind: TY_FN, size: 8, align: 8, name: Str::from_cstr("fn"),
+            inner: r, array_len: 0, is_ref: false, is_mut_ref: false, is_closure: false,
+            is_dyn: false, is_future: false, is_str: false, is_simd: false, simd_lanes: 0, dyn_trait: Str::from_cstr(""),
+            is_owned: false, has_explicit_drop: false, is_dropped_checked: false, drop_fn: Str::from_cstr(""),
+            p_start: ps, p_count: cnt, f_start: 0, f_count: 0, env_struct_ty: -1
+        })
+    }
+}

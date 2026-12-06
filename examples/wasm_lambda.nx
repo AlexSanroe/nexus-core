@@ -1,0 +1,4 @@
+fn run_op(f: fn(i64) -> i64, x: i64) -> i64 { return f(x) }
+fn wasm_lam_test() -> i64 {
+    return run_op(|v: i64| -> i64 => v * v + 6, 7) // 55
+}

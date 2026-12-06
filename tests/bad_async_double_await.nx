@@ -1,0 +1,14 @@
+async fn val() -> i64 {
+    return 7
+}
+
+async fn bad_double() -> i64 {
+    let f = val()
+    let a = await f
+    let b = await f
+    return a + b
+}
+
+fn main() -> i32 {
+    return 0
+}

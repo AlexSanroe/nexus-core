@@ -1,0 +1,110 @@
+// NEXUS Standard Library: Native TCP/IP Networking (Direct Winsock2 ABI, Zero Wrappers)
+import "std/str"
+
+const AF_INET: i32       = 2
+const SOCK_STREAM: i32   = 1
+const IPPROTO_TCP: i32   = 6
+const SOL_SOCKET: i32    = 0xFFFF
+const SO_REUSEADDR: i32  = 0x0004
+const INVALID_SOCK: u64  = 0xFFFFFFFFFFFFFFFF
+
+struct WsaData {
+    raw: [u8; 408]
+}
+
+struct SockAddrIn {
+    sin_family: u16
+    sin_port: u16
+    sin_addr: u32
+    sin_zero: [u8; 8]
+}
+
+extern "ws2_32" {
+    fn WSAStartup(ver: u16, data: ptr<WsaData>) -> i32
+    fn WSACleanup() -> i32
+    fn socket(af: i32, stype: i32, proto: i32) -> u64
+    fn setsockopt(s: u64, level: i32, optname: i32, optval: ptr<u8>, optlen: i32) -> i32
+    fn bind(s: u64, addr: ptr<SockAddrIn>, namelen: i32) -> i32
+    fn listen(s: u64, backlog: i32) -> i32
+    fn accept(s: u64, addr: ptr<SockAddrIn>, addrlen: ptr<i32>) -> u64
+    fn connect(s: u64, addr: ptr<SockAddrIn>, namelen: i32) -> i32
+    fn send(s: u64, buf: ptr<u8>, len: i32, flags: i32) -> i32
+    fn recv(s: u64, buf: ptr<u8>, len: i32, flags: i32) -> i32
+    fn closesocket(s: u64) -> i32
+    fn htons(hostshort: u16) -> u16
+}
+
+fn net_init() -> bool {
+    let mut wsa = WsaData {}
+    unsafe {
+        return WSAStartup(0x0202, &wsa) == 0
+    }
+}
+
+fn net_cleanup() {
+    unsafe { WSACleanup() }
+}
+
+fn net_tcp_listen(port: u16) -> u64 {
+    unsafe {
+        let s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        if s == INVALID_SOCK { return INVALID_SOCK }
+        let mut opt: i32 = 1
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (&opt) as ptr<u8>, 4)
+
+        let mut addr = SockAddrIn {}
+        addr.sin_family = AF_INET as u16
+        addr.sin_port = htons(port)
+        addr.sin_addr = 0 // INADDR_ANY
+
+        if bind(s, &addr, sizeof(SockAddrIn) as i32) != 0 || listen(s, 16) != 0 {
+            closesocket(s)
+            return INVALID_SOCK
+        }
+        return s
+    }
+}
+
+fn net_accept(server_sock: u64) -> u64 {
+    unsafe {
+        return accept(server_sock, null, null)
+    }
+}
+
+fn net_tcp_connect_localhost(port: u16) -> u64 {
+    unsafe {
+        let s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        if s == INVALID_SOCK { return INVALID_SOCK }
+
+        let mut addr = SockAddrIn {}
+        addr.sin_family = AF_INET as u16
+        addr.sin_port = htons(port)
+        addr.sin_addr = 0x0100007F // 127.0.0.1 in network byte order
+
+        if connect(s, &addr, sizeof(SockAddrIn) as i32) != 0 {
+            closesocket(s)
+            return INVALID_SOCK
+        }
+        return s
+    }
+}
+
+fn net_send_str(s: u64, msg: Str) -> i32 {
+    unsafe {
+        return send(s, msg.bytes.ptr, msg.bytes.len as i32, 0)
+    }
+}
+
+fn net_recv_buf(s: u64, buf: ptr<u8>, cap: i32) -> i32 {
+    unsafe {
+        let n = recv(s, buf, cap - 1, 0)
+        if n > 0 { buf[n] = 0 }
+        return n
+    }
+}
+
+fn net_close(s: u64) {
+    unsafe {
+        if s != INVALID_SOCK { closesocket(s) }
+    }
+}

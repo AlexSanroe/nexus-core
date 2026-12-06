@@ -1,0 +1,147 @@
+// NEXUS v7.3.0 -- Subsystem 19: Game Scene Systems (Particle Emitter + TileMap AABB Collision Solver)
+import "std/mem"
+import "std/vec"
+import "std/engine"
+
+struct Particle {
+    x: f64
+    y: f64
+    vx: f64
+    vy: f64
+    life: f64
+    r: u8
+    g: u8
+    b: u8
+}
+
+struct ParticleEmitter {
+    items: Vec<Particle>
+}
+
+impl ParticleEmitter {
+    fn new(cap: usize) -> ParticleEmitter {
+        return ParticleEmitter { items: Vec<Particle>::new(cap) }
+    }
+
+    fn emit(mut self, x: f64, y: f64, vx: f64, vy: f64, life: f64, r: u8, g: u8, b: u8) {
+        self.items.push(Particle { x: x, y: y, vx: vx, vy: vy, life: life, r: r, g: g, b: b })
+    }
+
+    fn step(mut self, dt: f64, gravity: f64) {
+        let mut i: usize = 0
+        while i < self.items.count() {
+            let mut p = self.items.get(i)
+            p.life -= dt
+            if p.life > 0.0 {
+                p.vy += gravity * dt
+                p.x += p.vx * dt
+                p.y += p.vy * dt
+            }
+            self.items.set(i, p)
+            i += 1
+        }
+    }
+
+    fn alive_count(self) -> usize {
+        let mut cnt: usize = 0
+        let mut i: usize = 0
+        while i < self.items.count() {
+            if self.items.get(i).life > 0.0 { cnt += 1 }
+            i += 1
+        }
+        return cnt
+    }
+
+    fn render_to(self, eng: ptr<Engine3D>) {
+        unsafe {
+            let mut i: usize = 0
+            while i < self.items.count() {
+                let p = self.items.get(i)
+                if p.life > 0.0 {
+                    let col: u32 = eng_rgb(p.r, p.g, p.b)
+                    let px: i64 = p.x as i64
+                    let py: i64 = p.y as i64
+                    eng.plot(px, py, 0.5 as f32, col)
+                    eng.plot(px + 1, py, 0.5 as f32, col)
+                    eng.plot(px, py + 1, 0.5 as f32, col)
+                    eng.plot(px + 1, py + 1, 0.5 as f32, col)
+                }
+                i += 1
+            }
+        }
+    }
+
+    fn free(mut self) { self.items.free() }
+}
+
+struct MoveRes {
+    x: f64
+    y: f64
+    hit_x: bool
+    hit_y: bool
+}
+
+struct TileMap {
+    cols: usize
+    rows: usize
+    tile_sz: f64
+    cells: ptr<u8>
+}
+
+impl TileMap {
+    fn new(cols: usize, rows: usize, tile_sz: f64) -> TileMap {
+        let total: usize = cols * rows
+        let mut p: ptr<u8> = null
+        unsafe {
+            p = malloc(total) as ptr<u8>
+            let mut i: usize = 0
+            while i < total { p[i] = 0; i += 1 }
+        }
+        return TileMap { cols: cols, rows: rows, tile_sz: tile_sz, cells: p }
+    }
+
+    fn set_solid(mut self, c: usize, r: usize, solid: bool) {
+        if c >= self.cols || r >= self.rows { return }
+        unsafe { self.cells[r * self.cols + c] = if solid { 1 } else { 0 } }
+    }
+
+    fn is_solid(self, c: i64, r: i64) -> bool {
+        if c < 0 || r < 0 { return true }
+        let uc: usize = c as usize
+        let ur: usize = r as usize
+        if uc >= self.cols || ur >= self.rows { return true }
+        unsafe { return self.cells[ur * self.cols + uc] != 0 }
+    }
+
+    fn overlaps_solid(self, x: f64, y: f64, w: f64, h: f64) -> bool {
+        let c0: i64 = (x / self.tile_sz) as i64
+        let r0: i64 = (y / self.tile_sz) as i64
+        let c1: i64 = ((x + w - 0.001) / self.tile_sz) as i64
+        let r1: i64 = ((y + h - 0.001) / self.tile_sz) as i64
+        let mut r: i64 = r0
+        while r <= r1 {
+            let mut c: i64 = c0
+            while c <= c1 {
+                if self.is_solid(c, r) { return true }
+                c += 1
+            }
+            r += 1
+        }
+        return false
+    }
+
+    // Axis-separated AABB sliding movement solver
+    fn move_slide(self, x: f64, y: f64, dx: f64, dy: f64, w: f64, h: f64) -> MoveRes {
+        let mut nx: f64 = x + dx
+        let mut hx: bool = false
+        if self.overlaps_solid(nx, y, w, h) { nx = x; hx = true }
+        let mut ny: f64 = y + dy
+        let mut hy: bool = false
+        if self.overlaps_solid(nx, ny, w, h) { ny = y; hy = true }
+        return MoveRes { x: nx, y: ny, hit_x: hx, hit_y: hy }
+    }
+
+    fn free(mut self) {
+        unsafe { if self.cells != null { free(self.cells as ptr<void>); self.cells = null } }
+    }
+}

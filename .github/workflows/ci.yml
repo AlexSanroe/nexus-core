@@ -1,0 +1,60 @@
+name: NEXUS 1.0.0 Cross-Platform, Self-Hosting & ASan/UBSan CI
+on: [push, pull_request]
+jobs:
+  build-and-verify:
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-14]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build & Verify Native Runtime, Compiler & Expansion Suites (Strict -Werror)
+        shell: bash
+        run: |
+          mkdir -p build "$HOME/.nexus/std" "$HOME/.nexus/tools"
+          cp std/*.nxd "$HOME/.nexus/std/"
+          cp tools/nexus-*.nxd "$HOME/.nexus/tools/"
+          NEXUSC_SRCS=$(ls src/*.c | grep -v -E 'src/(nexus_vm|nexus_cli)\.c$' | sort)
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            gcc -O3 -s -std=c11 -Wall -Wextra -Wno-format-truncation -Wno-unused-parameter $NEXUSC_SRCS -o build/nexusc.exe -lm
+            gcc -O3 -s -std=gnu11 -Wall -Wextra -Werror -Wno-format-truncation src/nexus_vm.c -o build/nexus-dyn.exe -lws2_32 -lwinhttp -luser32 -lgdi32 -lwinmm -lm
+            gcc -O3 -s -std=c11 -Wall -Wextra -Werror -Wno-format-truncation src/nexus_cli.c -o build/nexus.exe
+            ./build/nexusc.exe --version
+            ./build/nexusc.exe test
+            for t in v26_hardening_audit_test v27_stdlib_frameworks_test v28_flagship_soak_test v29_test_framework_test v30_stats_matrix_test v31_devtools_test v32_ml_dataframe_test v33_interop_media_test v34_typecheck_schema_test; do
+              ./build/nexus-dyn.exe "examples/${t}.nxd"
+            done
+            ./build/nexus-dyn.exe apps/nexus_ai_classifier/train.nxd
+            ./build/nexus-dyn.exe apps/nexus_arcade/breakout.nxd --ci
+          else
+            cc -O3 -std=c11 -Wall -Wextra -Wno-format-truncation -Wno-unused-parameter $NEXUSC_SRCS -o build/nexusc -lm
+            cc -O3 -std=gnu11 -Wall -Wextra -Werror -Wno-format-truncation src/nexus_vm.c -o build/nexus-dyn -lpthread -ldl -lm
+            cc -O3 -std=c11 -Wall -Wextra -Werror -Wno-format-truncation src/nexus_cli.c -o build/nexus
+            ./build/nexusc --version
+            ./build/nexusc build examples/linux_hello.nx --target linux-x64 -o build/_ci_linux.elf
+            ./build/nexusc build examples/linux_hello.nx --target arm64 -o build/_ci_arm64.elf
+            for t in v21_safety_fuzz_test v22_ic_avx2_bench v23_async_wal_sql_test v24_platform_gfx_test v26_hardening_audit_test v27_stdlib_frameworks_test v28_flagship_soak_test v29_test_framework_test v30_stats_matrix_test v31_devtools_test v32_ml_dataframe_test v33_interop_media_test v34_typecheck_schema_test; do
+              ./build/nexus-dyn "examples/${t}.nxd"
+            done
+            ./build/nexus-dyn apps/nexus_ai_classifier/train.nxd
+            ./build/nexus-dyn apps/nexus_arcade/breakout.nxd --ci
+          fi
+
+      - name: Windows 3-Stage Self-Hosting Bootstrap & Full Stage-3 Suite
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./scripts/bootstrap_selfhost.ps1
+          ./scripts/test_selfhost.ps1
+          ./build/nexus.exe build examples/linux_hello.nx --target linux-x64 -o build/_ci_sh_linux.elf
+          ./build/nexus.exe build examples/linux_hello.nx --target macho-x64 -o build/_ci_sh_macos.macho
+
+      - name: Linux ASan + UBSan Memory-Safety Audit
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          gcc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -std=gnu11 -Wall -Wextra -Werror -Wno-format-truncation src/nexus_vm.c -o build/nexus-dyn-asan -lpthread -ldl -lm
+          for t in v21_safety_fuzz_test v23_async_wal_sql_test v26_hardening_audit_test v27_stdlib_frameworks_test v28_flagship_soak_test v29_test_framework_test v30_stats_matrix_test v31_devtools_test v32_ml_dataframe_test v34_typecheck_schema_test; do
+            ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./build/nexus-dyn-asan "examples/${t}.nxd"
+          done

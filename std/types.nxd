@@ -1,0 +1,102 @@
+// NEXUS Standard Library: std/types -- Runtime Type Guards & Declarative Map/JSON Schema Validation
+
+_T_INT  = type(1)
+_T_FLT  = type(1.5)
+_T_STR  = type("a")
+_T_BOOL = type(true)
+_T_NIL  = type(nil)
+_T_LIST = type([])
+_T_MAP  = type({})
+
+// Return normalized canonical type name: 'num', 'str', 'bool', 'nil', 'list', 'map', or runtime tag
+fn kind_of(v) {
+    t = type(v)
+    if t == _T_INT or t == _T_FLT { return "num" }
+    if t == _T_STR  { return "str" }
+    if t == _T_BOOL { return "bool" }
+    if t == _T_NIL  { return "nil" }
+    if t == _T_LIST { return "list" }
+    if t == _T_MAP  { return "map" }
+    return t
+}
+
+fn is_num(v)  { return kind_of(v) == "num" }
+fn is_str(v)  { return kind_of(v) == "str" }
+fn is_bool(v) { return kind_of(v) == "bool" }
+fn is_nil(v)  { return kind_of(v) == "nil" }
+fn is_list(v) { return kind_of(v) == "list" }
+fn is_map(v)  { return kind_of(v) == "map" }
+
+// Check whether value matches expected type name ('num', 'str', 'bool', 'list', 'map', 'nil', 'any')
+fn matches_type(v, expected) {
+    if expected == "any" { return true }
+    if expected == "int" or expected == "float" { return kind_of(v) == "num" }
+    return kind_of(v) == expected
+}
+
+// Validate a map against a declarative field schema (supports required, type, min, max, min_len)
+class Schema {
+    fn init(name) {
+        this.name = name
+        this.fields = []
+    }
+
+    // Add a field rule: rule map may contain { required: bool, min: num, max: num, min_len: int }
+    fn field(key, expected_type, opts) {
+        o = opts ?? {}
+        list_push(this.fields, {
+            key: key,
+            kind: expected_type,
+            required: map_has(o, "required") ? o["required"] : true,
+            has_min: map_has(o, "min"),
+            min_v: map_has(o, "min") ? o["min"] : 0.0,
+            has_max: map_has(o, "max"),
+            max_v: map_has(o, "max") ? o["max"] : 0.0,
+            has_min_len: map_has(o, "min_len"),
+            min_len: map_has(o, "min_len") ? o["min_len"] : 0
+        })
+        return this
+    }
+
+    // Validate a map object and return { ok: bool, errors: list }
+    fn validate(obj) {
+        errs = []
+        if !is_map(obj) {
+            list_push(errs, "${this.name}: expected map, got ${kind_of(obj)}")
+            return { ok: false, errors: errs }
+        }
+        i = 0
+        while i < len(this.fields) {
+            f = this.fields[i]
+            k = f.key
+            present = map_has(obj, k) and !is_nil(obj[k])
+            if !present {
+                if f.required {
+                    list_push(errs, "${this.name}.${k}: required field missing")
+                }
+                i += 1
+                continue
+            }
+            val = obj[k]
+            if !matches_type(val, f.kind) {
+                list_push(errs, "${this.name}.${k}: expected ${f.kind}, got ${kind_of(val)}")
+                i += 1
+                continue
+            }
+            if f.kind == "num" {
+                if f.has_min and val < f.min_v { list_push(errs, "${this.name}.${k}: value ${val} < min ${f.min_v}") }
+                if f.has_max and val > f.max_v { list_push(errs, "${this.name}.${k}: value ${val} > max ${f.max_v}") }
+            }
+            if (f.kind == "str" or f.kind == "list") and f.has_min_len {
+                if len(val) < f.min_len { list_push(errs, "${this.name}.${k}: length ${len(val)} < min_len ${f.min_len}") }
+            }
+            i += 1
+        }
+        return { ok: len(errs) == 0, errors: errs }
+    }
+}
+
+// Create a new declarative Schema validator
+fn schema(name) {
+    return Schema(name)
+}

@@ -1,0 +1,16 @@
+trait Shape {
+    fn area(self) -> i64
+}
+
+struct Rock {
+    weight: i64
+}
+
+fn show(s: &dyn Shape) -> i64 {
+    return s.area()
+}
+
+fn main() -> i32 {
+    let r = Rock { weight: 10 }
+    return show(&r) as i32
+}

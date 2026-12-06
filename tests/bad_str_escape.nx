@@ -1,0 +1,9 @@
+fn dangling_ref() -> &str {
+    let local: str = "temp"
+    return &local
+}
+
+fn main() -> i32 {
+    let _r = dangling_ref()
+    return 0
+}

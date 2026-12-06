@@ -1,0 +1,59 @@
+// NEXUS v10.1.0 -- Real-World Multi-File JSON REST API Server (Dynamic GC)
+import "task_lib.nxd"
+
+tasks = db_new()
+db_insert(tasks, { id: 1, title: "Ship NEXUS Open Source", slug: format_slug("Ship NEXUS Open Source"), done: true })
+
+// Verify try/catch/throw across imported module boundary
+caught = ""
+try {
+    validate_title("   ")
+} catch err {
+    caught = err
+}
+assert(str_contains(caught, "cannot be empty"), "try/catch caught exception from imported module")
+
+// Verify string stdlib + JSON round-trip
+parts = str_split("alpha,beta,gamma", ",")
+assert(str_join(parts, "|") == "alpha|beta|gamma", "str_split + str_join verified")
+parsed = json_parse("{\"lang\":\"NEXUS\",\"v\":10,\"tags\":[\"dynamic\",\"gc\",\"systems\"]}")
+assert(parsed.lang == "NEXUS" and parsed.v == 10 and parsed.tags[1] == "gc", "Nested json_parse verified")
+
+// Live HTTP/1.1 REST Request Handler
+fn handle_http(req) {
+    if req.method == "GET" and req.path == "/api/tasks" {
+        return {
+            status: 200,
+            content_type: "application/json",
+            body: json_stringify({ ok: true, count: len(tasks), items: tasks })
+        }
+    }
+    if req.method == "POST" and req.path == "/api/tasks" {
+        try {
+            payload = json_parse(req.body)
+            clean = validate_title(payload.title)
+            rec = { id: len(tasks) + 1, title: clean, slug: format_slug(clean), done: false }
+            db_insert(tasks, rec)
+            return {
+                status: 201,
+                content_type: "application/json",
+                body: json_stringify({ ok: true, created: rec })
+            }
+        } catch err {
+            return {
+                status: 400,
+                content_type: "application/json",
+                body: json_stringify({ ok: false, error: err })
+            }
+        }
+    }
+    return { status: 404, content_type: "application/json", body: "{\"error\":\"not found\"}" }
+}
+
+args = cli_args()
+if len(args) >= 1 and args[0] == "--serve" {
+    print("[NEXUS HTTP] Listening on http://127.0.0.1:8787 ...")
+    handled = http_serve(8787, 3, "handle_http")
+    print("[NEXUS HTTP] Served", handled, "live HTTP requests cleanly!")
+}
+gc_stats()

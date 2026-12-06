@@ -1,0 +1,118 @@
+// NEXUS 1.0 Standard Library: std/collections -- Higher-Order Functional, Sorting & Query Utilities
+
+fn map(lst, f) {
+    out = []
+    i = 0
+    while i < len(lst) {
+        list_push(out, f(lst[i], i))
+        i += 1
+    }
+    return out
+}
+
+fn filter(lst, pred) {
+    out = []
+    i = 0
+    while i < len(lst) {
+        if pred(lst[i], i) { list_push(out, lst[i]) }
+        i += 1
+    }
+    return out
+}
+
+fn reduce(lst, init, f) {
+    acc = init
+    i = 0
+    while i < len(lst) {
+        acc = f(acc, lst[i], i)
+        i += 1
+    }
+    return acc
+}
+
+fn find(lst, pred) {
+    i = 0
+    while i < len(lst) {
+        if pred(lst[i], i) { return lst[i] }
+        i += 1
+    }
+    return nil
+}
+
+fn sum(lst) {
+    s = 0
+    i = 0
+    while i < len(lst) { s += lst[i]; i += 1 }
+    return s
+}
+
+fn range(a, b) {
+    out = []
+    i = a
+    while i < b { list_push(out, i); i += 1 }
+    return out
+}
+
+fn join(lst, sep) {
+    out = ""
+    i = 0
+    while i < len(lst) {
+        if i > 0 { out += sep }
+        out += str(lst[i])
+        i += 1
+    }
+    return out
+}
+
+fn sort_by(lst, key_fn) {
+    n = len(lst)
+    out = []
+    i = 0
+    while i < n { list_push(out, lst[i]); i += 1 }
+    i = 1
+    while i < n {
+        cur = out[i]
+        ck = key_fn(cur)
+        j = i - 1
+        while j >= 0 and key_fn(out[j]) > ck {
+            out[j + 1] = out[j]
+            j -= 1
+        }
+        out[j + 1] = cur
+        i += 1
+    }
+    return out
+}
+
+fn group_by(lst, key_fn) {
+    out = {}
+    i = 0
+    while i < len(lst) {
+        item = lst[i]
+        k = str(key_fn(item))
+        if !map_has(out, k) { out[k] = [] }
+        list_push(out[k], item)
+        i += 1
+    }
+    return out
+}
+
+fn parse_query(q) {
+    out = {}
+    if q == nil or len(q) == 0 { return out }
+    parts = str_split(q, "&")
+    i = 0
+    while i < len(parts) {
+        seg = parts[i]
+        eq = str_index_of(seg, "=")
+        if eq > 0 {
+            k = str_sub(seg, 0, eq)
+            v = str_sub(seg, eq + 1, len(seg))
+            out[k] = str_replace(v, "+", " ")
+        } else if len(seg) > 0 {
+            out[seg] = ""
+        }
+        i += 1
+    }
+    return out
+}

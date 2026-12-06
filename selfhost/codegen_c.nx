@@ -1,0 +1,749 @@
+// NEXUS Self-Hosted Compiler -- Clean C11 Transpiler Backend
+// Emits standalone portable C11 matching src/codegen_c.c NX-IR lowering semantics
+import "ir_verify.nx"
+
+extern "C" {
+    fn sprintf(buf: ptr<u8>, fmt: ptr<u8>, ...) -> i32
+}
+
+struct CcNameSet {
+    names: Vec<Str>
+}
+
+fn cc_ns_has(ns: ptr<CcNameSet>, s: Str) -> bool {
+    unsafe {
+        let mut i: usize = 0
+        while i < ns.names.count() {
+            if ns.names.get(i).eq(s) { return true }
+            i += 1
+        }
+    }
+    return false
+}
+
+fn cc_ns_add(ns: ptr<CcNameSet>, s: Str) {
+    if cc_ns_has(ns, s) { return }
+    unsafe { ns.names.push(s) }
+}
+
+fn cc_fnv1a_type(a: ptr<AstArena>, tid: i32, h_in: u64) -> u64 {
+    let mut h: u64 = h_in
+    if tid < 0 { return (h ^ 0xFF) * 1099511628211 }
+    unsafe {
+        let t = a.stypes.get(tid as usize)
+        h = (h ^ (t.kind as u64)) * 1099511628211
+        if t.kind == TY_STRUCT {
+            let mut i: usize = 0
+            while i < t.name.len() {
+                h = (h ^ (t.name.at(i) as u64)) * 1099511628211
+                i += 1
+            }
+        } else if t.kind == TY_PTR || t.kind == TY_SLICE {
+            h = cc_fnv1a_type(a, t.inner, h)
+        } else if t.kind == TY_ARRAY {
+            h = (h ^ (t.array_len as u64)) * 1099511628211
+            h = cc_fnv1a_type(a, t.inner, h)
+        } else if t.kind == TY_FN {
+            h = (h ^ (t.p_count as u64)) * 1099511628211
+            h = cc_fnv1a_type(a, t.inner, h)
+            let mut i: i32 = 0
+            while i < t.p_count {
+                h = cc_fnv1a_type(a, a.sty_ids.get((t.p_start + i) as usize), h)
+                i += 1
+            }
+        }
+    }
+    return h
+}
+
+fn cc_mangle_type(p: ptr<MemPool>, a: ptr<AstArena>, tid: i32) -> Str {
+    if tid < 0 { return Str::from_cstr("void") }
+    unsafe {
+        let t = a.stypes.get(tid as usize)
+        let k = t.kind
+        if k == TY_VOID  { return Str::from_cstr("void") }
+        if k == TY_BOOL  { return Str::from_cstr("bool") }
+        if k == TY_I8    { return Str::from_cstr("i8") }
+        if k == TY_I16   { return Str::from_cstr("i16") }
+        if k == TY_I32   { return Str::from_cstr("i32") }
+        if k == TY_I64   { return Str::from_cstr("i64") }
+        if k == TY_ISIZE { return Str::from_cstr("isize") }
+        if k == TY_U8    { return Str::from_cstr("u8") }
+        if k == TY_U16   { return Str::from_cstr("u16") }
+        if k == TY_U32   { return Str::from_cstr("u32") }
+        if k == TY_U64   { return Str::from_cstr("u64") }
+        if k == TY_USIZE { return Str::from_cstr("usize") }
+        if k == TY_F32   { return Str::from_cstr("f32") }
+        if k == TY_F64   { return Str::from_cstr("f64") }
+        if k == TY_NULL  { return Str::from_cstr("null") }
+        if k == TY_STRUCT { return pool_cat2(p, Str::from_cstr("S_"), t.name) }
+        if k == TY_FN {
+            let h = cc_fnv1a_type(a, tid, 14695981039346656037)
+            return pool_cat2(p, Str::from_cstr("NxFn_"), pool_u64_hex16(p, h))
+        }
+        if k == TY_PTR {
+            return pool_cat2(p, Str::from_cstr("P_"), cc_mangle_type(p, a, t.inner))
+        }
+        if k == TY_SLICE {
+            return pool_cat2(p, Str::from_cstr("NxSlice_"), cc_mangle_type(p, a, t.inner))
+        }
+        if k == TY_ARRAY {
+            let inn = cc_mangle_type(p, a, t.inner)
+            let ls = pool_i64_str(p, t.array_len)
+            return pool_cat3(p, pool_cat2(p, Str::from_cstr("NxArr_"), inn), Str::from_cstr("_"), ls)
+        }
+    }
+    return Str::from_cstr("void")
+}
+
+fn cc_type_str(p: ptr<MemPool>, a: ptr<AstArena>, tid: i32) -> Str {
+    if tid < 0 { return Str::from_cstr("void") }
+    unsafe {
+        let t = a.stypes.get(tid as usize)
+        let k = t.kind
+        if k == TY_VOID   { return Str::from_cstr("void") }
+        if k == TY_BOOL   { return Str::from_cstr("bool") }
+        if k == TY_I8     { return Str::from_cstr("int8_t") }
+        if k == TY_I16    { return Str::from_cstr("int16_t") }
+        if k == TY_I32    { return Str::from_cstr("int32_t") }
+        if k == TY_I64    { return Str::from_cstr("int64_t") }
+        if k == TY_ISIZE  { return Str::from_cstr("intptr_t") }
+        if k == TY_U8     { return Str::from_cstr("uint8_t") }
+        if k == TY_U16    { return Str::from_cstr("uint16_t") }
+        if k == TY_U32    { return Str::from_cstr("uint32_t") }
+        if k == TY_U64    { return Str::from_cstr("uint64_t") }
+        if k == TY_USIZE  { return Str::from_cstr("size_t") }
+        if k == TY_F32    { return Str::from_cstr("float") }
+        if k == TY_F64    { return Str::from_cstr("double") }
+        if k == TY_NULL   { return Str::from_cstr("void*") }
+        if k == TY_STRUCT { return pool_cat2(p, Str::from_cstr("struct "), t.name) }
+        if k == TY_PTR    { return pool_cat2(p, cc_type_str(p, a, t.inner), Str::from_cstr("*")) }
+        return cc_mangle_type(p, a, tid)
+    }
+}
+
+fn cc_is_ptr_to_struct(a: ptr<AstArena>, tid: i32) -> bool {
+    if tid < 0 { return false }
+    unsafe {
+        if a.stypes.get(tid as usize).kind != TY_PTR { return false }
+        let mut cur: i32 = tid
+        while cur >= 0 && a.stypes.get(cur as usize).kind == TY_PTR {
+            cur = a.stypes.get(cur as usize).inner
+        }
+        return cur >= 0 && a.stypes.get(cur as usize).kind == TY_STRUCT
+    }
+}
+
+fn cc_emit_type_deps(p: ptr<MemPool>, a: ptr<AstArena>, tid: i32, out: ptr<ByteBuf>, emitted: ptr<CcNameSet>) {
+    if tid < 0 { return }
+    unsafe {
+        let t = a.stypes.get(tid as usize)
+        if t.kind == TY_PTR {
+            cc_emit_type_deps(p, a, t.inner, out, emitted)
+            return
+        }
+        if t.kind == TY_FN {
+            cc_emit_type_deps(p, a, t.inner, out, emitted)
+            let mut i: i32 = 0
+            while i < t.p_count {
+                cc_emit_type_deps(p, a, a.sty_ids.get((t.p_start + i) as usize), out, emitted)
+                i += 1
+            }
+            let name = cc_mangle_type(p, a, tid)
+            if cc_ns_has(emitted, name) { return }
+            cc_ns_add(emitted, name)
+            let ret = cc_type_str(p, a, t.inner)
+            bb_str(out, Str::from_cstr("typedef ")); bb_str(out, ret)
+            bb_str(out, Str::from_cstr(" (*")); bb_str(out, name); bb_str(out, Str::from_cstr(")("))
+            if t.p_count == 0 {
+                bb_str(out, Str::from_cstr("void"))
+            } else {
+                i = 0
+                while i < t.p_count {
+                    if i > 0 { bb_str(out, Str::from_cstr(", ")) }
+                    bb_str(out, cc_type_str(p, a, a.sty_ids.get((t.p_start + i) as usize)))
+                    i += 1
+                }
+            }
+            bb_str(out, Str::from_cstr(");\n"))
+            return
+        }
+        if t.kind == TY_SLICE {
+            cc_emit_type_deps(p, a, t.inner, out, emitted)
+            let name = cc_mangle_type(p, a, tid)
+            if cc_ns_has(emitted, name) { return }
+            cc_ns_add(emitted, name)
+            let elem = cc_type_str(p, a, t.inner)
+            bb_str(out, Str::from_cstr("typedef struct { ")); bb_str(out, elem)
+            bb_str(out, Str::from_cstr("* ptr; size_t len; } ")); bb_str(out, name)
+            bb_str(out, Str::from_cstr(";\n"))
+            return
+        }
+        if t.kind == TY_ARRAY {
+            cc_emit_type_deps(p, a, t.inner, out, emitted)
+            let name = cc_mangle_type(p, a, tid)
+            if cc_ns_has(emitted, name) { return }
+            cc_ns_add(emitted, name)
+            let elem = cc_type_str(p, a, t.inner)
+            let mut n: i64 = t.array_len
+            if n <= 0 { n = 1 }
+            bb_str(out, Str::from_cstr("typedef struct { ")); bb_str(out, elem)
+            bb_str(out, Str::from_cstr(" data[")); bb_str(out, pool_i64_str(p, n))
+            bb_str(out, Str::from_cstr("]; } ")); bb_str(out, name); bb_str(out, Str::from_cstr(";\n"))
+            return
+        }
+        if t.kind == TY_STRUCT && t.name.len() > 0 {
+            let key = pool_cat2(p, Str::from_cstr("struct:"), t.name)
+            if cc_ns_has(emitted, key) { return }
+            cc_ns_add(emitted, key)
+            let mut i: i32 = 0
+            while i < t.f_count {
+                let ft = a.sfields.get((t.f_start + i) as usize).ty
+                if !cc_is_ptr_to_struct(a, ft) {
+                    cc_emit_type_deps(p, a, ft, out, emitted)
+                }
+                i += 1
+            }
+            bb_str(out, Str::from_cstr("struct ")); bb_str(out, t.name); bb_str(out, Str::from_cstr(" {\n"))
+            if t.f_count == 0 {
+                bb_str(out, Str::from_cstr("    uint8_t _empty;\n"))
+            } else {
+                i = 0
+                while i < t.f_count {
+                    let fld = a.sfields.get((t.f_start + i) as usize)
+                    bb_str(out, Str::from_cstr("    "))
+                    bb_str(out, cc_type_str(p, a, fld.ty))
+                    bb_str(out, Str::from_cstr(" "))
+                    bb_str(out, fld.name)
+                    bb_str(out, Str::from_cstr(";\n"))
+                    i += 1
+                }
+            }
+            bb_str(out, Str::from_cstr("};\n"))
+        }
+    }
+}
+
+fn cc_emit_c_str_lit(out: ptr<ByteBuf>, s: Str) {
+    bb_u8(out, '"')
+    let mut i: usize = 0
+    while i < s.len() {
+        let c: u8 = s.at(i)
+        if c == '"'       { bb_str(out, Str::from_cstr("\\\"")) }
+        else if c == '\\' { bb_str(out, Str::from_cstr("\\\\")) }
+        else if c == '\n' { bb_str(out, Str::from_cstr("\\n")) }
+        else if c == '\r' { bb_str(out, Str::from_cstr("\\r")) }
+        else if c == '\t' { bb_str(out, Str::from_cstr("\\t")) }
+        else if c < 32 || c >= 127 {
+            bb_u8(out, '\\')
+            bb_u8(out, (('0' as u8) + ((c >> 6) & 7)) as u8)
+            bb_u8(out, (('0' as u8) + ((c >> 3) & 7)) as u8)
+            bb_u8(out, (('0' as u8) + (c & 7)) as u8)
+        } else {
+            bb_u8(out, c)
+        }
+        i += 1
+    }
+    bb_u8(out, '"')
+}
+
+fn cc_binop_sym(op: i32) -> Str {
+    if op == IR_ADD      { return Str::from_cstr("+") }
+    if op == IR_SUB      { return Str::from_cstr("-") }
+    if op == IR_MUL      { return Str::from_cstr("*") }
+    if op == IR_DIV      { return Str::from_cstr("/") }
+    if op == IR_MOD      { return Str::from_cstr("%") }
+    if op == IR_BIT_AND  { return Str::from_cstr("&") }
+    if op == IR_BIT_OR   { return Str::from_cstr("|") }
+    if op == IR_BIT_XOR  { return Str::from_cstr("^") }
+    if op == IR_SHL      { return Str::from_cstr("<<") }
+    if op == IR_SHR      { return Str::from_cstr(">>") }
+    if op == IR_EQ       { return Str::from_cstr("==") }
+    if op == IR_NEQ      { return Str::from_cstr("!=") }
+    if op == IR_LT       { return Str::from_cstr("<") }
+    if op == IR_LTE      { return Str::from_cstr("<=") }
+    if op == IR_GT       { return Str::from_cstr(">") }
+    if op == IR_GTE      { return Str::from_cstr(">=") }
+    return Str::from_cstr("+")
+}
+
+fn cc_mod_uses_simd(im: ptr<IrModule>) -> bool {
+    unsafe {
+        let mut ti: usize = 0
+        while ti < im.ast.stypes.count() {
+            if im.ast.stypes.get(ti).is_simd { return true }
+            ti += 1
+        }
+        let mut fi: usize = 0
+        while fi < im.funcs.count() {
+            let fn_d = im.funcs.get(fi)
+            if fn_d.name.eq(Str::from_cstr("__nx_cpu_feat")) { return true }
+            let mut rk: i32 = 0
+            while rk < fn_d.reg_count {
+                let rt = im.reg_types.get((fn_d.reg_start + rk) as usize)
+                if rt >= 0 && im.ast.stypes.get(rt as usize).is_simd { return true }
+                rk += 1
+            }
+            fi += 1
+        }
+    }
+    return false
+}
+
+fn cc_simd_op_id(op: i32) -> i64 {
+    if op == IR_ADD { return 1 }
+    if op == IR_SUB { return 2 }
+    if op == IR_MUL { return 3 }
+    if op == IR_DIV { return 4 }
+    if op == IR_BIT_AND { return 5 }
+    if op == IR_BIT_OR  { return 6 }
+    if op == IR_BIT_XOR { return 7 }
+    if op == IR_SHL { return 8 }
+    if op == IR_SHR { return 9 }
+    return 0
+}
+
+fn cc_emit_simd_runtime(out: ptr<ByteBuf>, freestanding: bool) {
+    if !freestanding {
+        bb_str(out, Str::from_cstr("#include <string.h>\n#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)\n#if defined(__GNUC__) || defined(__clang__)\n#include <cpuid.h>\n#include <immintrin.h>\n#elif defined(_MSC_VER)\n#include <intrin.h>\n#endif\n#elif defined(__aarch64__) || defined(_M_ARM64)\n#include <arm_neon.h>\n#endif\n"))
+    }
+    bb_str(out, Str::from_cstr("static inline bool nx_cpu_feat(int32_t feat) {\n#if defined(__aarch64__) || defined(_M_ARM64)\n    return feat == 4;\n#elif (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))\n    if (feat == 4) return false;\n    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;\n#if defined(__GNUC__) || defined(__clang__)\n#if !defined(NX_FREESTANDING) && __has_include(<cpuid.h>)\n    unsigned int max_leaf = __get_cpuid_max(0, 0);\n    if (max_leaf < 1) return false;\n    __cpuid(1, eax, ebx, ecx, edx);\n#else\n    __asm__ volatile(\"cpuid\" : \"=a\"(eax), \"=b\"(ebx), \"=c\"(ecx), \"=d\"(edx) : \"a\"(0), \"c\"(0));\n    unsigned int max_leaf = eax;\n    if (max_leaf < 1) return false;\n    __asm__ volatile(\"cpuid\" : \"=a\"(eax), \"=b\"(ebx), \"=c\"(ecx), \"=d\"(edx) : \"a\"(1), \"c\"(0));\n#endif\n    if (feat == 0) return (edx & (1U << 26)) != 0;\n    if ((ecx & (1U << 27)) == 0) return false;\n    unsigned int xcr_lo = 0, xcr_hi = 0;\n    __asm__ volatile(\"xgetbv\" : \"=a\"(xcr_lo), \"=d\"(xcr_hi) : \"c\"(0));\n    (void)xcr_hi;\n    if ((xcr_lo & 6U) != 6U) return false;\n    if (feat == 1) return (ecx & (1U << 28)) != 0;\n    if (feat == 3) return (ecx & (1U << 12)) != 0;\n    if (feat == 2 && max_leaf >= 7) {\n        unsigned int a7 = 0, b7 = 0, c7 = 0, d7 = 0;\n        __asm__ volatile(\"cpuid\" : \"=a\"(a7), \"=b\"(b7), \"=c\"(c7), \"=d\"(d7) : \"a\"(7), \"c\"(0));\n        return (b7 & (1U << 5)) != 0;\n    }\n    return false;\n#else\n    (void)eax; (void)ebx; (void)ecx; (void)edx;\n    return false;\n#endif\n#else\n    (void)feat;\n    return false;\n#endif\n}\n"))
+}
+
+fn cc_emit_simd_helpers(out: ptr<ByteBuf>) {
+    bb_str(out, Str::from_cstr("#if !defined(NX_FREESTANDING) && (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))\n__attribute__((target(\"sse2\")))\nstatic inline void nx_simd_f32x4_bin_hw(const float *a, const float *b, float *r, int op) {\n    __m128 va = _mm_loadu_ps(a), vb = _mm_loadu_ps(b), vr = va;\n    if (op == 1) vr = _mm_add_ps(va, vb); else if (op == 2) vr = _mm_sub_ps(va, vb);\n    else if (op == 3) vr = _mm_mul_ps(va, vb); else if (op == 4) vr = _mm_div_ps(va, vb);\n    _mm_storeu_ps(r, vr);\n}\n__attribute__((target(\"sse2\")))\nstatic inline void nx_simd_f32x4_neg_hw(const float *a, float *r) {\n    _mm_storeu_ps(r, _mm_xor_ps(_mm_loadu_ps(a), _mm_set1_ps(-0.0f)));\n}\n__attribute__((target(\"sse2\")))\nstatic inline bool nx_simd_f32x4_eq_hw(const float *a, const float *b) {\n    return _mm_movemask_ps(_mm_cmpeq_ps(_mm_loadu_ps(a), _mm_loadu_ps(b))) == 0xF;\n}\n__attribute__((target(\"avx2\")))\nstatic inline void nx_simd_f32x8_bin_avx2(const float *a, const float *b, float *r, int op) {\n    __m256 va = _mm256_loadu_ps(a), vb = _mm256_loadu_ps(b), vr = va;\n    if (op == 1) vr = _mm256_add_ps(va, vb); else if (op == 2) vr = _mm256_sub_ps(va, vb);\n    else if (op == 3) vr = _mm256_mul_ps(va, vb); else if (op == 4) vr = _mm256_div_ps(va, vb);\n    _mm256_storeu_ps(r, vr);\n}\n__attribute__((target(\"avx2\")))\nstatic inline void nx_simd_f32x8_neg_avx2(const float *a, float *r) {\n    _mm256_storeu_ps(r, _mm256_xor_ps(_mm256_loadu_ps(a), _mm256_set1_ps(-0.0f)));\n}\n__attribute__((target(\"avx2\")))\nstatic inline bool nx_simd_f32x8_eq_avx2(const float *a, const float *b) {\n    return _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(a), _mm256_loadu_ps(b), _CMP_EQ_OQ)) == 0xFF;\n}\n__attribute__((target(\"avx2\")))\nstatic inline void nx_simd_i64x4_bin_avx2(const int64_t *a, const int64_t *b, int64_t *r, int op) {\n    __m256i va = _mm256_loadu_si256((const __m256i *)a), vb = _mm256_loadu_si256((const __m256i *)b), vr = va;\n    if (op == 1) vr = _mm256_add_epi64(va, vb); else if (op == 2) vr = _mm256_sub_epi64(va, vb);\n    else if (op == 5) vr = _mm256_and_si256(va, vb); else if (op == 6) vr = _mm256_or_si256(va, vb); else if (op == 7) vr = _mm256_xor_si256(va, vb);\n    else {\n        for (int i = 0; i < 4; i++) {\n            if (op == 3) r[i] = a[i] * b[i]; else if (op == 8) r[i] = (int64_t)((uint64_t)a[i] << (b[i] & 63)); else r[i] = a[i] >> (b[i] & 63);\n        }\n        return;\n    }\n    _mm256_storeu_si256((__m256i *)r, vr);\n}\n__attribute__((target(\"avx2\")))\nstatic inline bool nx_simd_i64x4_eq_avx2(const int64_t *a, const int64_t *b) {\n    return _mm256_movemask_epi8(_mm256_cmpeq_epi64(_mm256_loadu_si256((const __m256i *)a), _mm256_loadu_si256((const __m256i *)b))) == -1;\n}\n#endif\n"))
+    bb_str(out, Str::from_cstr("static inline struct __NxVec_f32x4 nx_simd_f32x4_binop(struct __NxVec_f32x4 a, struct __NxVec_f32x4 b, int op) {\n    struct __NxVec_f32x4 r;\n#if !defined(NX_FREESTANDING) && (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))\n    nx_simd_f32x4_bin_hw(a.v.data, b.v.data, r.v.data, op);\n#else\n    for (int i = 0; i < 4; i++) { if (op == 1) r.v.data[i] = a.v.data[i] + b.v.data[i]; else if (op == 2) r.v.data[i] = a.v.data[i] - b.v.data[i]; else if (op == 3) r.v.data[i] = a.v.data[i] * b.v.data[i]; else r.v.data[i] = a.v.data[i] / b.v.data[i]; }\n#endif\n    return r;\n}\nstatic inline struct __NxVec_f32x4 nx_simd_f32x4_neg(struct __NxVec_f32x4 a) {\n    struct __NxVec_f32x4 r;\n#if !defined(NX_FREESTANDING) && (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))\n    nx_simd_f32x4_neg_hw(a.v.data, r.v.data);\n#else\n    for (int i = 0; i < 4; i++) r.v.data[i] = -a.v.data[i];\n#endif\n    return r;\n}\nstatic inline bool nx_simd_f32x4_eq(struct __NxVec_f32x4 a, struct __NxVec_f32x4 b, int neq) {\n    bool eq = true;\n#if !defined(NX_FREESTANDING) && (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))\n    eq = nx_simd_f32x4_eq_hw(a.v.data, b.v.data);\n#else\n    for (int i = 0; i < 4; i++) if (!(a.v.data[i] == b.v.data[i])) { eq = false; break; }\n#endif\n    return neq ? !eq : eq;\n}\n"))
+    bb_str(out, Str::from_cstr("static inline struct __NxVec_f32x8 nx_simd_f32x8_binop(struct __NxVec_f32x8 a, struct __NxVec_f32x8 b, int op) {\n    struct __NxVec_f32x8 r;\n#if !defined(NX_FREESTANDING) && (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))\n    if (nx_cpu_feat(2)) { nx_simd_f32x8_bin_avx2(a.v.data, b.v.data, r.v.data, op); return r; }\n    nx_simd_f32x4_bin_hw(a.v.data, b.v.data, r.v.data, op);\n    nx_simd_f32x4_bin_hw(a.v.data + 4, b.v.data + 4, r.v.data + 4, op);\n#else\n    for (int i = 0; i < 8; i++) { if (op == 1) r.v.data[i] = a.v.data[i] + b.v.data[i]; else if (op == 2) r.v.data[i] = a.v.data[i] - b.v.data[i]; else if (op == 3) r.v.data[i] = a.v.data[i] * b.v.data[i]; else r.v.data[i] = a.v.data[i] / b.v.data[i]; }\n#endif\n    return r;\n}\nstatic inline struct __NxVec_f32x8 nx_simd_f32x8_neg(struct __NxVec_f32x8 a) {\n    struct __NxVec_f32x8 r;\n#if !defined(NX_FREESTANDING) && (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))\n    if (nx_cpu_feat(2)) { nx_simd_f32x8_neg_avx2(a.v.data, r.v.data); return r; }\n    nx_simd_f32x4_neg_hw(a.v.data, r.v.data);\n    nx_simd_f32x4_neg_hw(a.v.data + 4, r.v.data + 4);\n#else\n    for (int i = 0; i < 8; i++) r.v.data[i] = -a.v.data[i];\n#endif\n    return r;\n}\nstatic inline bool nx_simd_f32x8_eq(struct __NxVec_f32x8 a, struct __NxVec_f32x8 b, int neq) {\n    bool eq = true;\n#if !defined(NX_FREESTANDING) && (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))\n    if (nx_cpu_feat(2)) eq = nx_simd_f32x8_eq_avx2(a.v.data, b.v.data);\n    else eq = nx_simd_f32x4_eq_hw(a.v.data, b.v.data) && nx_simd_f32x4_eq_hw(a.v.data + 4, b.v.data + 4);\n#else\n    for (int i = 0; i < 8; i++) if (!(a.v.data[i] == b.v.data[i])) { eq = false; break; }\n#endif\n    return neq ? !eq : eq;\n}\nstatic inline struct __NxVec_i64x4 nx_simd_i64x4_binop(struct __NxVec_i64x4 a, struct __NxVec_i64x4 b, int op) {\n    struct __NxVec_i64x4 r;\n#if !defined(NX_FREESTANDING) && (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))\n    if (nx_cpu_feat(2)) { nx_simd_i64x4_bin_avx2(a.v.data, b.v.data, r.v.data, op); return r; }\n#endif\n    for (int i = 0; i < 4; i++) { if (op == 1) r.v.data[i] = a.v.data[i] + b.v.data[i]; else if (op == 2) r.v.data[i] = a.v.data[i] - b.v.data[i]; else if (op == 3) r.v.data[i] = a.v.data[i] * b.v.data[i]; else if (op == 5) r.v.data[i] = a.v.data[i] & b.v.data[i]; else if (op == 6) r.v.data[i] = a.v.data[i] | b.v.data[i]; else if (op == 7) r.v.data[i] = a.v.data[i] ^ b.v.data[i]; else if (op == 8) r.v.data[i] = (int64_t)((uint64_t)a.v.data[i] << (b.v.data[i] & 63)); else r.v.data[i] = a.v.data[i] >> (b.v.data[i] & 63); }\n    return r;\n}\nstatic inline struct __NxVec_i64x4 nx_simd_i64x4_neg(struct __NxVec_i64x4 a) {\n    struct __NxVec_i64x4 r;\n    for (int i = 0; i < 4; i++) r.v.data[i] = -a.v.data[i];\n    return r;\n}\nstatic inline bool nx_simd_i64x4_eq(struct __NxVec_i64x4 a, struct __NxVec_i64x4 b, int neq) {\n    bool eq = true;\n#if !defined(NX_FREESTANDING) && (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))\n    if (nx_cpu_feat(2)) eq = nx_simd_i64x4_eq_avx2(a.v.data, b.v.data);\n    else for (int i = 0; i < 4; i++) if (a.v.data[i] != b.v.data[i]) { eq = false; break; }\n#else\n    for (int i = 0; i < 4; i++) if (a.v.data[i] != b.v.data[i]) { eq = false; break; }\n#endif\n    return neq ? !eq : eq;\n}\n"))
+}
+
+fn cc_fmt_f64(p: ptr<MemPool>, v: f64) -> Str {
+    let mut buf: [u8; 128] = []
+    unsafe {
+        let n = sprintf(&buf[0], "%.17g", v)
+        if n <= 0 { return Str::from_cstr("0.0") }
+        let mut l: usize = n as usize
+        if l >= 127 { l = 127 }
+        buf[l] = 0
+        return pool_str(p, Str { bytes: buf[0..l] })
+    }
+}
+
+fn cc_emit_fn_proto(im: ptr<IrModule>, fn_d: IrFunc, out: ptr<ByteBuf>, is_decl: bool) {
+    unsafe {
+        let p = im.pool
+        let mut rt = cc_type_str(p, im.ast, fn_d.ret_ty)
+        if fn_d.name.eq(Str::from_cstr("main")) && !fn_d.is_extern {
+            rt = Str::from_cstr("int")
+        }
+        if fn_d.is_extern { bb_str(out, Str::from_cstr("extern ")) }
+        bb_str(out, rt); bb_u8(out, ' '); bb_str(out, fn_d.name); bb_u8(out, '(')
+        if fn_d.param_count == 0 && !fn_d.is_variadic {
+            bb_str(out, Str::from_cstr("void"))
+        } else {
+            let mut k: i32 = 0
+            while k < fn_d.param_count {
+                if k > 0 { bb_str(out, Str::from_cstr(", ")) }
+                let pt = cc_type_str(p, im.ast, im.param_types.get((fn_d.p_start + k) as usize))
+                bb_str(out, pt)
+                if !is_decl {
+                    bb_str(out, Str::from_cstr(" r_"))
+                    bb_str(out, pool_i64_str(p, im.param_regs.get((fn_d.p_start + k) as usize) as i64))
+                }
+                k += 1
+            }
+            if fn_d.is_variadic {
+                if fn_d.param_count > 0 { bb_str(out, Str::from_cstr(", ")) }
+                bb_str(out, Str::from_cstr("..."))
+            }
+        }
+        bb_u8(out, ')')
+    }
+}
+
+fn nx_sh_emit_c(im: ptr<IrModule>, out_path: ptr<u8>, freestanding: bool) -> bool {
+    unsafe {
+        let p = im.pool
+        let a = im.ast
+        let uses_simd = cc_mod_uses_simd(im)
+        let mut out = bb_new(32768)
+
+        bb_str(&out, Str::from_cstr("/* Generated by NEXUS Self-Hosted Compiler (nexus_self) */\n"))
+        if freestanding { bb_str(&out, Str::from_cstr("#define NX_FREESTANDING 1\n")) }
+        bb_str(&out, Str::from_cstr("#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n"))
+        if uses_simd { cc_emit_simd_runtime(&out, freestanding) }
+        if !freestanding {
+            bb_str(&out, Str::from_cstr("/* Hosted native C11 ABI target */\n"))
+            bb_str(&out, Str::from_cstr("#ifdef _WIN32\nextern int _write(int, const void*, unsigned int);\nextern void _exit(int);\n#define NX_ERR_WRITE(b, n) (void)_write(2, (b), (unsigned int)(n))\n#else\nextern long write(int, const void*, unsigned long);\nextern void _exit(int);\n#define NX_ERR_WRITE(b, n) (void)write(2, (b), (unsigned long)(n))\n#endif\nstatic void nx_panic_oob(int line, uint64_t idx, uint64_t len) {\n    char buf[160]; int p = 0; char tmp[24]; int t = 0; uint64_t v;\n    const char *s1 = \"[NEXUS PANIC] index out of bounds at line \";\n    while (*s1) buf[p++] = *s1++;\n    v = (uint64_t)line; if (!v) tmp[t++] = '0'; while (v) { tmp[t++] = (char)('0' + (v % 10)); v /= 10; }\n    while (t) buf[p++] = tmp[--t];\n    const char *s2 = \" (index \"; while (*s2) buf[p++] = *s2++;\n    v = idx; if (!v) tmp[t++] = '0'; while (v) { tmp[t++] = (char)('0' + (v % 10)); v /= 10; }\n    while (t) buf[p++] = tmp[--t];\n    const char *s3 = \" >= len \"; while (*s3) buf[p++] = *s3++;\n    v = len; if (!v) tmp[t++] = '0'; while (v) { tmp[t++] = (char)('0' + (v % 10)); v /= 10; }\n    while (t) buf[p++] = tmp[--t];\n    buf[p++] = ')'; buf[p++] = '\\n';\n    NX_ERR_WRITE(buf, p); _exit(101);\n}\n"))
+        }
+        bb_u8(&out, '\n')
+
+        let mut fwd_seen = CcNameSet { names: Vec<Str>::new(128) }
+        let mut ti: usize = 0
+        while ti < a.stypes.count() {
+            let st = a.stypes.get(ti)
+            if st.kind == TY_STRUCT && st.name.len() > 0 && !cc_ns_has(&fwd_seen, st.name) {
+                cc_ns_add(&fwd_seen, st.name)
+                bb_str(&out, Str::from_cstr("struct ")); bb_str(&out, st.name); bb_str(&out, Str::from_cstr(";\n"))
+            }
+            ti += 1
+        }
+        fwd_seen.names.free()
+        bb_u8(&out, '\n')
+
+        let mut emitted = CcNameSet { names: Vec<Str>::new(256) }
+        ti = 0
+        while ti < a.stypes.count() {
+            let st = a.stypes.get(ti)
+            if st.kind == TY_STRUCT && st.name.len() > 0 {
+                cc_emit_type_deps(p, a, ti as i32, &out, &emitted)
+            }
+            ti += 1
+        }
+        let mut fi: usize = 0
+        while fi < im.funcs.count() {
+            let fn_d = im.funcs.get(fi)
+            if !fn_d.dead {
+                cc_emit_type_deps(p, a, fn_d.ret_ty, &out, &emitted)
+                let mut pk: i32 = 0
+                while pk < fn_d.param_count {
+                    cc_emit_type_deps(p, a, im.param_types.get((fn_d.p_start + pk) as usize), &out, &emitted)
+                    pk += 1
+                }
+                let mut rk: i32 = 0
+                while rk < fn_d.reg_count {
+                    cc_emit_type_deps(p, a, im.reg_types.get((fn_d.reg_start + rk) as usize), &out, &emitted)
+                    rk += 1
+                }
+            }
+            fi += 1
+        }
+        emitted.names.free()
+        bb_u8(&out, '\n')
+        if uses_simd {
+            cc_emit_simd_helpers(&out)
+            bb_u8(&out, '\n')
+        }
+
+        let mut si: usize = 0
+        while si < im.strings.count() {
+            bb_str(&out, Str::from_cstr("static const uint8_t nx_str_"))
+            bb_str(&out, pool_i64_str(p, si as i64))
+            bb_str(&out, Str::from_cstr("[] = "))
+            cc_emit_c_str_lit(&out, im.strings.get(si))
+            bb_str(&out, Str::from_cstr(";\n"))
+            si += 1
+        }
+        if im.strings.count() > 0 { bb_u8(&out, '\n') }
+
+        let mut gi: usize = 0
+        while gi < im.globals.count() {
+            let g = im.globals.get(gi)
+            let gt = cc_type_str(p, a, g.ty)
+            bb_str(&out, Str::from_cstr("static ")); bb_str(&out, gt)
+            bb_str(&out, Str::from_cstr(" nx_g_")); bb_str(&out, g.name)
+            bb_str(&out, Str::from_cstr(" = "))
+            if g.is_null {
+                bb_u8(&out, '('); bb_str(&out, gt); bb_str(&out, Str::from_cstr(")0"))
+            } else if g.ty == TY_BOOL {
+                if g.bv { bb_str(&out, Str::from_cstr("true")) } else { bb_str(&out, Str::from_cstr("false")) }
+            } else if sty_is_float(a, g.ty) {
+                bb_str(&out, cc_fmt_f64(p, g.fv))
+            } else if sty_is_unsigned(a, g.ty) {
+                bb_str(&out, Str::from_cstr("(uint64_t)")); bb_str(&out, pool_i64_str(p, g.iv)); bb_str(&out, Str::from_cstr("ULL"))
+            } else {
+                bb_str(&out, pool_i64_str(p, g.iv)); bb_str(&out, Str::from_cstr("LL"))
+            }
+            bb_str(&out, Str::from_cstr(";\n"))
+            gi += 1
+        }
+        if im.globals.count() > 0 { bb_u8(&out, '\n') }
+
+        fi = 0
+        while fi < im.funcs.count() {
+            let fn_d = im.funcs.get(fi)
+            if !fn_d.dead && !(fn_d.is_extern && fn_d.extern_abi.eq(Str::from_cstr("builtin"))) {
+                cc_emit_fn_proto(im, fn_d, &out, true)
+                bb_str(&out, Str::from_cstr(";\n"))
+            }
+            fi += 1
+        }
+        bb_u8(&out, '\n')
+
+        fi = 0
+        while fi < im.funcs.count() {
+            let fn_d = im.funcs.get(fi)
+            if fn_d.dead || fn_d.is_extern || fn_d.bb_count == 0 { fi += 1; continue }
+
+            cc_emit_fn_proto(im, fn_d, &out, false)
+            bb_str(&out, Str::from_cstr(" {\n"))
+
+            let mut is_param = Vec<bool>::new((fn_d.reg_count as usize) + 4)
+            let mut is_def   = Vec<bool>::new((fn_d.reg_count as usize) + 4)
+            let mut rk: i32 = 0
+            while rk < fn_d.reg_count { is_param.push(false); is_def.push(false); rk += 1 }
+            let mut pk: i32 = 0
+            while pk < fn_d.param_count {
+                let pr = im.param_regs.get((fn_d.p_start + pk) as usize)
+                if pr >= 0 && pr < fn_d.reg_count { is_param.set(pr as usize, true) }
+                pk += 1
+            }
+
+            let mut bi: i32 = 0
+            while bi < fn_d.bb_count {
+                let blk = im.blocks.get((fn_d.bb_start + bi) as usize)
+                if !blk.dead {
+                    let mut ii = blk.head
+                    while ii >= 0 {
+                        let ins = im.insts.get(ii as usize)
+                        if !ins.dead && ins.dst >= 0 {
+                            is_def.set(ins.dst as usize, true)
+                            if ins.op == IR_ALLOCA {
+                                bb_str(&out, Str::from_cstr("    "))
+                                bb_str(&out, cc_type_str(p, a, ins.ty))
+                                bb_str(&out, Str::from_cstr(" s_"))
+                                bb_str(&out, pool_i64_str(p, ins.dst as i64))
+                                bb_str(&out, Str::from_cstr(";\n"))
+                            }
+                        }
+                        ii = ins.next_in_blk
+                    }
+                }
+                bi += 1
+            }
+
+            rk = 0
+            while rk < fn_d.reg_count {
+                if is_def.get(rk as usize) && !is_param.get(rk as usize) {
+                    let rty = im.reg_types.get((fn_d.reg_start + rk) as usize)
+                    if rty > TY_VOID {
+                        bb_str(&out, Str::from_cstr("    "))
+                        bb_str(&out, cc_type_str(p, a, rty))
+                        bb_str(&out, Str::from_cstr(" r_"))
+                        bb_str(&out, pool_i64_str(p, rk as i64))
+                        bb_str(&out, Str::from_cstr(";\n"))
+                    }
+                }
+                rk += 1
+            }
+            is_param.free(); is_def.free()
+
+            bi = 0
+            while bi < fn_d.bb_count {
+                let blk = im.blocks.get((fn_d.bb_start + bi) as usize)
+                if blk.dead { bi += 1; continue }
+                bb_str(&out, Str::from_cstr("bb"))
+                bb_str(&out, pool_i64_str(p, blk.id as i64))
+                bb_str(&out, Str::from_cstr(": ;\n"))
+
+                let mut ii = blk.head
+                while ii >= 0 {
+                    let ins = im.insts.get(ii as usize)
+                    if !ins.dead {
+                        let op = ins.op
+                        let d_s = pool_i64_str(p, ins.dst as i64)
+                        let s1_s = pool_i64_str(p, ins.src1 as i64)
+                        let s2_s = pool_i64_str(p, ins.src2 as i64)
+
+                        if op == IR_CONST_INT {
+                            bb_str(&out, Str::from_cstr("    r_")); bb_str(&out, d_s)
+                            bb_str(&out, Str::from_cstr(" = (")); bb_str(&out, cc_type_str(p, a, ins.ty))
+                            bb_str(&out, Str::from_cstr(")")); bb_str(&out, pool_i64_str(p, ins.ival))
+                            bb_str(&out, Str::from_cstr("LL;\n"))
+                        } else if op == IR_CONST_FLOAT {
+                            bb_str(&out, Str::from_cstr("    r_")); bb_str(&out, d_s)
+                            bb_str(&out, Str::from_cstr(" = (")); bb_str(&out, cc_type_str(p, a, ins.ty))
+                            bb_str(&out, Str::from_cstr(")")); bb_str(&out, cc_fmt_f64(p, ins.fval))
+                            bb_str(&out, Str::from_cstr(";\n"))
+                        } else if op == IR_CONST_BOOL {
+                            bb_str(&out, Str::from_cstr("    r_")); bb_str(&out, d_s)
+                            if ins.bval { bb_str(&out, Str::from_cstr(" = true;\n")) }
+                            else        { bb_str(&out, Str::from_cstr(" = false;\n")) }
+                        } else if op == IR_CONST_NULL {
+                            bb_str(&out, Str::from_cstr("    r_")); bb_str(&out, d_s)
+                            bb_str(&out, Str::from_cstr(" = (")); bb_str(&out, cc_type_str(p, a, ins.ty))
+                            bb_str(&out, Str::from_cstr(")0;\n"))
+                        } else if op == IR_CONST_STR {
+                            bb_str(&out, Str::from_cstr("    r_")); bb_str(&out, d_s)
+                            bb_str(&out, Str::from_cstr(" = (uint8_t*)nx_str_"))
+                            bb_str(&out, pool_i64_str(p, ins.ival)); bb_str(&out, Str::from_cstr(";\n"))
+                        } else if op == IR_FN_ADDR {
+                            bb_str(&out, Str::from_cstr("    r_")); bb_str(&out, d_s)
+                            bb_str(&out, Str::from_cstr(" = (")); bb_str(&out, cc_type_str(p, a, ins.ty))
+                            bb_str(&out, Str::from_cstr(")&")); bb_str(&out, ins.callee); bb_str(&out, Str::from_cstr(";\n"))
+                        } else if op == IR_GLOBAL_ADDR {
+                            bb_str(&out, Str::from_cstr("    r_")); bb_str(&out, d_s)
+                            bb_str(&out, Str::from_cstr(" = &nx_g_")); bb_str(&out, ins.callee); bb_str(&out, Str::from_cstr(";\n"))
+                        } else if op == IR_ALLOCA {
+                            bb_str(&out, Str::from_cstr("    r_")); bb_str(&out, d_s)
+                            bb_str(&out, Str::from_cstr(" = &s_")); bb_str(&out, d_s); bb_str(&out, Str::from_cstr(";\n"))
+                        } else if op == IR_LOAD {
+                            bb_str(&out, Str::from_cstr("    r_")); bb_str(&out, d_s)
+                            bb_str(&out, Str::from_cstr(" = *r_")); bb_str(&out, s1_s); bb_str(&out, Str::from_cstr(";\n"))
+                        } else if op == IR_STORE {
+                            bb_str(&out, Str::from_cstr("    *r_")); bb_str(&out, s1_s)
+                            bb_str(&out, Str::from_cstr(" = r_")); bb_str(&out, s2_s); bb_str(&out, Str::from_cstr(";\n"))
+                        } else if op == IR_ZERO {
+                            let mut zreg = ins.src1
+                            if ins.dst >= 0 { zreg = ins.dst }
+                            bb_str(&out, Str::from_cstr("    *r_")); bb_str(&out, pool_i64_str(p, zreg as i64))
+                            bb_str(&out, Str::from_cstr(" = (")); bb_str(&out, cc_type_str(p, a, ins.ty))
+                            bb_str(&out, Str::from_cstr("){0};\n"))
+                        } else if op == IR_FIELD_PTR {
+                            let ptr_ty = im.reg_types.get((fn_d.reg_start + ins.src1) as usize)
+                            let base_ty = a.stypes.get(ptr_ty as usize).inner
+                            let bt = a.stypes.get(base_ty as usize)
+                            let mut fname = Str::from_cstr("ptr")
+                            if bt.kind == TY_STRUCT {
+                                fname = a.sfields.get((bt.f_start + (ins.ival as i32)) as usize).name
+                            } else if ins.ival != 0 {
+                                fname = Str::from_cstr("len")
+                            }
+                            bb_str(&out, Str::from_cstr("    r_")); bb_str(&out, d_s)
+                            bb_str(&out, Str::from_cstr(" = &((r_")); bb_str(&out, s1_s)
+                            bb_str(&out, Str::from_cstr(")->")); bb_str(&out, fname); bb_str(&out, Str::from_cstr(");\n"))
+                        } else if op == IR_INDEX_PTR {
+                            let ptr_ty = im.reg_types.get((fn_d.reg_start + ins.src1) as usize)
+                            let base_ty = a.stypes.get(ptr_ty as usize).inner
+                            let bt = a.stypes.get(base_ty as usize)
+                            if bt.kind == TY_ARRAY {
+                                bb_str(&out, Str::from_cstr("    r_")); bb_str(&out, d_s)
+                                bb_str(&out, Str::from_cstr(" = &((r_")); bb_str(&out, s1_s)
+                                bb_str(&out, Str::from_cstr(")->data[r_")); bb_str(&out, s2_s); bb_str(&out, Str::from_cstr("]);\n"))
+                            } else {
+                                bb_str(&out, Str::from_cstr("    r_")); bb_str(&out, d_s)
+                                bb_str(&out, Str::from_cstr(" = ((r_")); bb_str(&out, s1_s)
+                                bb_str(&out, Str::from_cstr(") + (r_")); bb_str(&out, s2_s); bb_str(&out, Str::from_cstr("));\n"))
+                            }
+                        } else if op == IR_BOUNDS_CHECK {
+                            if freestanding {
+                                bb_str(&out, Str::from_cstr("    if ((uint64_t)(r_")); bb_str(&out, s1_s)
+                                bb_str(&out, Str::from_cstr(") >= (uint64_t)(r_")); bb_str(&out, s2_s)
+                                bb_str(&out, Str::from_cstr(")) { __builtin_trap(); }\n"))
+                            } else {
+                                bb_str(&out, Str::from_cstr("    if ((uint64_t)(r_")); bb_str(&out, s1_s)
+                                bb_str(&out, Str::from_cstr(") >= (uint64_t)(r_")); bb_str(&out, s2_s)
+                                bb_str(&out, Str::from_cstr(")) nx_panic_oob(")); bb_str(&out, pool_i64_str(p, ins.ival))
+                                bb_str(&out, Str::from_cstr(", (uint64_t)(r_")); bb_str(&out, s1_s)
+                                bb_str(&out, Str::from_cstr("), (uint64_t)(r_")); bb_str(&out, s2_s)
+                                bb_str(&out, Str::from_cstr("));\n"))
+                            }
+                        } else if op == IR_NEG {
+                            let vt = a.stypes.get(ins.ty as usize)
+                            if ins.ty >= 0 && vt.is_simd {
+                                bb_str(&out, Str::from_cstr("    r_")); bb_str(&out, d_s)
+                                bb_str(&out, Str::from_cstr(" = nx_simd_"))
+                                bb_str(&out, sty_simd_short(vt))
+                                bb_str(&out, Str::from_cstr("_neg(r_")); bb_str(&out, s1_s); bb_str(&out, Str::from_cstr(");\n"))
+                            } else {
+                                bb_str(&out, Str::from_cstr("    r_")); bb_str(&out, d_s)
+                                bb_str(&out, Str::from_cstr(" = -r_")); bb_str(&out, s1_s); bb_str(&out, Str::from_cstr(";\n"))
+                            }
+                        } else if op == IR_NOT {
+                            bb_str(&out, Str::from_cstr("    r_")); bb_str(&out, d_s)
+                            bb_str(&out, Str::from_cstr(" = !r_")); bb_str(&out, s1_s); bb_str(&out, Str::from_cstr(";\n"))
+                        } else if op == IR_COPY {
+                            if ins.dst != ins.src1 {
+                                bb_str(&out, Str::from_cstr("    r_")); bb_str(&out, d_s)
+                                bb_str(&out, Str::from_cstr(" = r_")); bb_str(&out, s1_s); bb_str(&out, Str::from_cstr(";\n"))
+                            }
+                        } else if op == IR_BIT_NOT {
+                            bb_str(&out, Str::from_cstr("    r_")); bb_str(&out, d_s)
+                            bb_str(&out, Str::from_cstr(" = ~r_")); bb_str(&out, s1_s); bb_str(&out, Str::from_cstr(";\n"))
+                        } else if op == IR_CAST {
+                            let st_id = im.reg_types.get((fn_d.reg_start + ins.src1) as usize)
+                            let st_k = a.stypes.get(st_id as usize).kind
+                            let dt_k = a.stypes.get(ins.ty as usize).kind
+                            bb_str(&out, Str::from_cstr("    r_")); bb_str(&out, d_s)
+                            bb_str(&out, Str::from_cstr(" = (")); bb_str(&out, cc_type_str(p, a, ins.ty))
+                            if st_k == TY_PTR || st_k == TY_FN || dt_k == TY_PTR || dt_k == TY_FN {
+                                bb_str(&out, Str::from_cstr(")(uintptr_t)(r_"))
+                            } else {
+                                bb_str(&out, Str::from_cstr(")(r_"))
+                            }
+                            bb_str(&out, s1_s); bb_str(&out, Str::from_cstr(");\n"))
+                        } else if op == IR_CALL || op == IR_CALL_INDIRECT {
+                            if op == IR_CALL && ins.callee.eq(Str::from_cstr("__nx_cpu_feat")) {
+                                bb_str(&out, Str::from_cstr("    "))
+                                if ins.dst >= 0 { bb_str(&out, Str::from_cstr("r_")); bb_str(&out, d_s); bb_str(&out, Str::from_cstr(" = ")) }
+                                bb_str(&out, Str::from_cstr("nx_cpu_feat("))
+                                if ins.arg_count > 0 {
+                                    bb_str(&out, Str::from_cstr("r_"))
+                                    bb_str(&out, pool_i64_str(p, im.call_args.get(ins.arg_start as usize) as i64))
+                                } else {
+                                    bb_u8(&out, '0')
+                                }
+                                bb_str(&out, Str::from_cstr(");\n"))
+                            } else {
+                                bb_str(&out, Str::from_cstr("    "))
+                                if ins.dst >= 0 {
+                                    bb_str(&out, Str::from_cstr("r_")); bb_str(&out, d_s); bb_str(&out, Str::from_cstr(" = "))
+                                }
+                                if op == IR_CALL_INDIRECT {
+                                    bb_str(&out, Str::from_cstr("(r_")); bb_str(&out, s1_s); bb_str(&out, Str::from_cstr(")("))
+                                } else {
+                                    bb_str(&out, ins.callee); bb_u8(&out, '(')
+                                }
+                                let mut ak: i32 = 0
+                                while ak < ins.arg_count {
+                                    if ak > 0 { bb_str(&out, Str::from_cstr(", ")) }
+                                    bb_str(&out, Str::from_cstr("r_"))
+                                    bb_str(&out, pool_i64_str(p, im.call_args.get((ins.arg_start + ak) as usize) as i64))
+                                    ak += 1
+                                }
+                                bb_str(&out, Str::from_cstr(");\n"))
+                            }
+                        } else if op == IR_BR {
+                            bb_str(&out, Str::from_cstr("    goto bb")); bb_str(&out, pool_i64_str(p, ins.true_bb as i64))
+                            bb_str(&out, Str::from_cstr(";\n"))
+                        } else if op == IR_CONDBR {
+                            bb_str(&out, Str::from_cstr("    if (r_")); bb_str(&out, s1_s)
+                            bb_str(&out, Str::from_cstr(") goto bb")); bb_str(&out, pool_i64_str(p, ins.true_bb as i64))
+                            bb_str(&out, Str::from_cstr("; else goto bb")); bb_str(&out, pool_i64_str(p, ins.false_bb as i64))
+                            bb_str(&out, Str::from_cstr(";\n"))
+                        } else if op == IR_RET {
+                            if ins.src1 >= 0 {
+                                bb_str(&out, Str::from_cstr("    return r_")); bb_str(&out, s1_s); bb_str(&out, Str::from_cstr(";\n"))
+                            } else if fn_d.ret_ty == TY_VOID {
+                                bb_str(&out, Str::from_cstr("    return;\n"))
+                            } else {
+                                bb_str(&out, Str::from_cstr("    { ")); bb_str(&out, cc_type_str(p, a, fn_d.ret_ty))
+                                bb_str(&out, Str::from_cstr(" _z = {0}; return _z; }\n"))
+                            }
+                        } else {
+                            let op_ty = im.reg_types.get((fn_d.reg_start + ins.src1) as usize)
+                            if op_ty >= 0 && a.stypes.get(op_ty as usize).is_simd {
+                                let ot = a.stypes.get(op_ty as usize)
+                                let vnm = sty_simd_short(ot)
+                                bb_str(&out, Str::from_cstr("    r_")); bb_str(&out, d_s)
+                                bb_str(&out, Str::from_cstr(" = nx_simd_")); bb_str(&out, vnm)
+                                if op == IR_EQ || op == IR_NEQ {
+                                    bb_str(&out, Str::from_cstr("_eq(r_")); bb_str(&out, s1_s)
+                                    bb_str(&out, Str::from_cstr(", r_")); bb_str(&out, s2_s)
+                                    if op == IR_NEQ { bb_str(&out, Str::from_cstr(", 1);\n")) } else { bb_str(&out, Str::from_cstr(", 0);\n")) }
+                                } else {
+                                    bb_str(&out, Str::from_cstr("_binop(r_")); bb_str(&out, s1_s)
+                                    bb_str(&out, Str::from_cstr(", r_")); bb_str(&out, s2_s)
+                                    bb_str(&out, Str::from_cstr(", ")); bb_str(&out, pool_i64_str(p, cc_simd_op_id(op)))
+                                    bb_str(&out, Str::from_cstr(");\n"))
+                                }
+                            } else {
+                                bb_str(&out, Str::from_cstr("    r_")); bb_str(&out, d_s)
+                                bb_str(&out, Str::from_cstr(" = (r_")); bb_str(&out, s1_s)
+                                bb_u8(&out, ' '); bb_str(&out, cc_binop_sym(op))
+                                bb_str(&out, Str::from_cstr(" r_")); bb_str(&out, s2_s); bb_str(&out, Str::from_cstr(");\n"))
+                            }
+                        }
+                    }
+                    ii = ins.next_in_blk
+                }
+                bi += 1
+            }
+            bb_str(&out, Str::from_cstr("}\n\n"))
+            fi += 1
+        }
+
+        let ok = bb_write_file(&out, out_path)
+        bb_free(&out)
+        return ok
+    }
+}

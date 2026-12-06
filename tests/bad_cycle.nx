@@ -1,0 +1,5 @@
+﻿struct BadNode {
+    val: i64
+    next: BadNode
+}
+fn main() -> i32 { return 0 }

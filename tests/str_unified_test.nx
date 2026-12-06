@@ -1,0 +1,157 @@
+// Unified Managed UTF-8 String (str) Verification Suite
+import "std/str"
+import "std/mem"
+
+extern "C" {
+    fn printf(fmt: ptr<u8>, ...) -> i32
+    fn fflush(stream: ptr<void>) -> i32
+    fn exit(code: i32) -> void
+}
+
+fn check(cond: bool, msg: ptr<u8>) {
+    if !cond {
+        unsafe {
+            printf("FAIL: %s\n", msg)
+            fflush(null)
+            exit(1)
+        }
+    }
+}
+
+struct GreetingBox {
+    who: str,
+    tag: str
+}
+
+fn greet(prefix: str, who: str) -> str {
+    return (prefix + ", ") + (who + "!")
+}
+
+fn ref_len(s: &str) -> usize {
+    return s.char_len()
+}
+
+fn make_via_branches(flag: bool, k: i32) -> str {
+    let a: str = if flag { "then-branch" } else { "else-branch" }
+    let b: str = match k {
+        1 => "one",
+        2 => "two",
+        _ => "many"
+    }
+    return (a + ":") + b
+}
+
+fn main() -> i32 {
+    // 1. Static literal coercion & zero heap allocation
+    let lit: str = "hello"
+    let lit2 = "world" as str
+    check(lit.rc() == 0, "literal rc == 0")
+    check(lit2.rc() == 0, "cast literal rc == 0")
+    check(lit.len() == 5, "lit.len() == 5")
+    check(!lit.is_empty(), "!lit.is_empty()")
+    check(("" as str).is_empty(), "empty is_empty")
+
+    // 2. Concatenation, equality, and ordering
+    let joined: str = (lit + ", ") + lit2
+    check(joined == "hello, world", "joined == hello, world")
+    check("hello, world" == joined, "lit == joined")
+    check(joined != "hello", "joined != hello")
+    check(("alpha" as str) < "beta", "alpha < beta")
+    check(("beta" as str) > "alpha", "beta > alpha")
+    check(("abc" as str) <= "abc", "abc <= abc")
+    check(("abd" as str) >= "abc", "abd >= abc")
+
+    // 3. Refcount sharing and scope drop
+    let s1: str = joined.clone()
+    check(s1.rc() == 2, "joined + s1 share rc == 2")
+    check(joined.rc() == 2, "joined.rc == 2")
+    {
+        let s2 = s1
+        let s3 = s2.clone()
+        check(s1.rc() == 4, "s1+s2+s3+joined rc == 4")
+    }
+    check(s1.rc() == 2, "after inner scope drops, rc == 2")
+
+    // 4. Composite struct with str fields auto-drops & drops field rc
+    {
+        let box = GreetingBox { who: s1, tag: "dev" }
+        check(box.tag == "dev", "struct field tag")
+        check(s1.rc() == 3, "struct holds +1 rc")
+    }
+    check(s1.rc() == 2, "struct auto-drop released s1 rc")
+
+    // 5. Reassignment overwrite drop & self-referential assign
+    let mut m: str = ("hi" as str) + "!"
+    check(m == "hi!", "init m")
+    m = m + " there"
+    check(m == "hi! there", "reassigned m")
+    m = "reset"
+    check(m.rc() == 0 && m == "reset", "literal overwrite rc == 0")
+
+    // 6. Function calls & discarded rvalue expressions
+    let g = greet("Hello", "NEXUS")
+    check(g == "Hello, NEXUS!", "greet result")
+    g + " discarded";
+    check(g.rc() == 1, "g.rc still 1 after call and discarded temp")
+
+    // 7. UTF-8 multi-byte indexing, slicing, and &str method auto-deref
+    let u: str = "café🚀!"
+    check(u.byte_len() == 10, "utf8 byte_len == 10")
+    check(u.char_len() == 6, "utf8 char_len == 6")
+    check(ref_len(&u) == 6, "ref_len(&u) == 6")
+    check(u[0] == "c", "u[0] == c")
+    check(u[3] == "é", "u[3] == é")
+    check(u[4] == "🚀", "u[4] == rocket")
+    check(u[5] == "!", "u[5] == !")
+    check((&u)[4] == "🚀", "(&u)[4] == rocket")
+    check(u[2..5] == "fé🚀", "u[2..5] == fé🚀")
+    check(u.utf8_valid(), "u is valid utf8")
+
+    // 8. String utilities
+    let raw_in: str = "  Nexus Lang 2026  "
+    let trimmed = raw_in.trim()
+    check(trimmed == "Nexus Lang 2026", "trim")
+    check(trimmed.starts_with("Nexus"), "starts_with")
+    check(trimmed.ends_with("2026"), "ends_with")
+    check(trimmed.contains("Lang"), "contains")
+    check(trimmed.index_of("Lang") == 6, "index_of")
+    check(trimmed.index_of("Rust") == -1, "index_of missing")
+    check(trimmed.to_lower() == "nexus lang 2026", "to_lower")
+    check(trimmed.to_upper() == "NEXUS LANG 2026", "to_upper")
+
+    // 9. Numeric formatting, bytes, unsafe C ptr interop
+    let n0 = str::from_int(0)
+    let n1 = str::from_int(-4205)
+    check(n0 == "0", "from_int(0)")
+    check(n1 == "-4205", "from_int(-4205)")
+    let buf: [u8; 3] = [78, 88, 33]
+    let from_b = str::from_bytes(buf[0..3])
+    check(from_b == "NX!", "from_bytes")
+    unsafe {
+        let cp: ptr<u8> = from_b as ptr<u8>
+        let back: str = cp as str
+        check(back == "NX!", "unsafe roundtrip ptr<u8> <-> str")
+    }
+
+    // 10. Conditional branches, match, array of str, and println
+    check(make_via_branches(true, 2) == "then-branch:two", "if/match branches")
+    let items: [str; 2] = ["one", "two"]
+    check(items[0] == "one" && items[1] == "two", "array of str")
+
+    // 11. std/str Str <-> str interop & StrBuilder bridge
+    let mut ar = arena_new(1024)
+    let mut sb = StrBuilder::in_arena(&ar, 64)
+    sb.push_managed(joined)
+    sb.push_cstr(" [OK]")
+    let built: str = sb.build_str()
+    check(built == "hello, world [OK]", "StrBuilder::push_managed + build_str")
+    let sl_view: Str = Str::from_str(joined)
+    check(sl_view.len() == 12 && sl_view.ends_with(Str::from_cstr("world")), "Str::from_str + ends_with")
+    let owned_back: str = sl_view.to_str()
+    check(owned_back == "hello, world", "Str::to_str")
+    arena_free(&ar)
+
+    u.println()
+    unsafe { printf("PASS: str_unified_test all checks\n") }
+    return 0
+}

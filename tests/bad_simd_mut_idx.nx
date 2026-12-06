@@ -1,0 +1,5 @@
+fn main() -> i32 {
+    let a: f32x4 = f32x4__splat(1.0)
+    a[0] = 2.0
+    return 0
+}

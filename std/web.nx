@@ -1,0 +1,116 @@
+// NEXUS v3.0.0 Standard Library: Full-Stack Web Engine (Backend Router + PHP-Style SSR Templates + HTML/CSS/JS)
+import "std/mem"
+import "std/str"
+import "std/vec"
+import "std/map"
+import "std/http"
+
+fn web_path_only(raw_path: Str) -> Str {
+    let n: usize = raw_path.len()
+    for i in 0..n {
+        if raw_path.at(i) == '?' { return raw_path.sub(0, i) }
+    }
+    return raw_path
+}
+
+fn web_query_param(raw_path: Str, key: Str, fallback: Str) -> Str {
+    let n: usize = raw_path.len()
+    let mut q: usize = n
+    for i in 0..n {
+        if raw_path.at(i) == '?' { q = i + 1; break }
+    }
+    if q >= n { return fallback }
+    let mut i: usize = q
+    while i < n {
+        let kstart: usize = i
+        while i < n && raw_path.at(i) != '=' && raw_path.at(i) != '&' { i += 1 }
+        let k = raw_path.sub(kstart, i)
+        let mut v = Str::from_cstr("")
+        if i < n && raw_path.at(i) == '=' {
+            i += 1
+            let vstart: usize = i
+            while i < n && raw_path.at(i) != '&' { i += 1 }
+            v = raw_path.sub(vstart, i)
+        }
+        if k.eq(key) { return v }
+        if i < n && raw_path.at(i) == '&' { i += 1 }
+    }
+    return fallback
+}
+
+// PHP-style & Mustache dynamic template renderer: supports BOTH <?nx var ?> and {{ var }}
+fn tpl_render(arena: ptr<Arena>, tpl: Str, ctx: ptr<StrMap<Str>>) -> Str {
+    let mut out = Vec<u8>::new(tpl.len() + 128)
+    defer out.free()
+    let n: usize = tpl.len()
+    let mut i: usize = 0
+    while i < n {
+        // Match {{ key }}
+        if i + 1 < n && tpl.at(i) == '{' && tpl.at(i + 1) == '{' {
+            let mut j: usize = i + 2
+            while j + 1 < n && !(tpl.at(j) == '}' && tpl.at(j + 1) == '}') { j += 1 }
+            if j + 1 < n {
+                let k = tpl.sub(i + 2, j).trim()
+                let mut val = Str::from_cstr("")
+                unsafe { val = ctx.get(k, Str::from_cstr("")) }
+                for b in 0..val.len() { out.push(val.at(b)) }
+                i = j + 2
+                continue
+            }
+        }
+        // Match PHP-style <?nx key ?>
+        if i + 3 < n && tpl.at(i) == '<' && tpl.at(i + 1) == '?' && tpl.at(i + 2) == 'n' && tpl.at(i + 3) == 'x' {
+            let mut j: usize = i + 4
+            while j + 1 < n && !(tpl.at(j) == '?' && tpl.at(j + 1) == '>') { j += 1 }
+            if j + 1 < n {
+                let k = tpl.sub(i + 4, j).trim()
+                let mut val = Str::from_cstr("")
+                unsafe { val = ctx.get(k, Str::from_cstr("")) }
+                for b in 0..val.len() { out.push(val.at(b)) }
+                i = j + 2
+                continue
+            }
+        }
+        out.push(tpl.at(i))
+        i += 1
+    }
+    let out_n: usize = out.count()
+    let mut sb = StrBuilder::in_arena(arena, out_n + 16)
+    unsafe {
+        let mem = malloc(out_n + 1) as ptr<u8>
+        defer free(mem as ptr<void>)
+        for k in 0..out_n { mem[k] = out.get(k) }
+        mem[out_n] = 0
+        sb.push_str(Str::from_slice(mem[0..out_n]))
+    }
+    return sb.as_str()
+}
+
+fn web_html_page(arena: ptr<Arena>, title: Str, css: Str, body: Str, js: Str) -> Str {
+    let mut sb = StrBuilder::in_arena(arena, title.len() + css.len() + body.len() + js.len() + 256)
+    sb.push_cstr("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>")
+    sb.push_str(title)
+    sb.push_cstr("</title><style>")
+    sb.push_str(css)
+    sb.push_cstr("</style></head><body>")
+    sb.push_str(body)
+    sb.push_cstr("<script>")
+    sb.push_str(js)
+    sb.push_cstr("</script></body></html>")
+    return sb.as_str()
+}
+
+fn http_send_html(sock: u64, arena: ptr<Arena>, code: i32, status: Str, html: Str) {
+    let resp = http_build_response(arena, code, status, Str::from_cstr("text/html; charset=utf-8"), html)
+    net_send_str(sock, resp)
+}
+
+fn http_send_css(sock: u64, arena: ptr<Arena>, css: Str) {
+    let resp = http_build_response(arena, 200, Str::from_cstr("OK"), Str::from_cstr("text/css"), css)
+    net_send_str(sock, resp)
+}
+
+fn http_send_js(sock: u64, arena: ptr<Arena>, js: Str) {
+    let resp = http_build_response(arena, 200, Str::from_cstr("OK"), Str::from_cstr("application/javascript"), js)
+    net_send_str(sock, resp)
+}

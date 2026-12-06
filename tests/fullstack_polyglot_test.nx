@@ -1,0 +1,185 @@
+import "std/mem"
+import "std/str"
+import "std/map"
+import "std/net"
+import "std/http"
+import "std/json"
+import "std/thread"
+import "std/dyn"
+import "std/sql"
+import "std/web"
+import "std/bridge"
+import "std/test"
+
+extern "kernel32" {
+    fn Sleep(ms: u32) -> void
+}
+
+fn fullstack_server(arg: ptr<void>) -> u32 {
+    let mut srv: u64 = 0
+    unsafe { srv = arg as u64 }
+
+    let mut db = SqlDb::open()
+    defer db.close()
+    let mut r0 = db.exec(Str::from_cstr("CREATE TABLE users (id, name, role)"))
+    r0.free()
+    let mut r1 = db.exec(Str::from_cstr("INSERT INTO users VALUES ('1', 'Sanjay', 'admin')"))
+    r1.free()
+    let mut r2 = db.exec(Str::from_cstr("INSERT INTO users VALUES ('2', 'Alex', 'editor')"))
+    r2.free()
+
+    // Handle 2 requests: 1) PHP-style dynamic HTML frontend, 2) SQL-backed JSON API
+    for req_i in 0..2 {
+        let cli = net_accept(srv)
+        if cli == INVALID_SOCK { return 1 }
+        let mut arena = arena_new(16384)
+        let mut buf: [u8; 1024] = []
+        let n = net_recv_buf(cli, &buf[0], 1023)
+        if n > 0 {
+            unsafe { buf[n as usize] = 0 }
+            let req = http_parse_request(Str::from_cstr(&buf[0]))
+            let path = web_path_only(req.path)
+
+            if path.eq(Str::from_cstr("/")) {
+                let mut ctx = StrMap<Str>::new(8)
+                ctx.set(Str::from_cstr("title"), Str::from_cstr("NEXUS v3 Full-Stack"))
+                ctx.set(Str::from_cstr("user"), Str::from_cstr("Sanjay"))
+                let tpl = Str::from_cstr("<h1><?nx title ?></h1><p>Welcome {{ user }}</p>")
+                let body = tpl_render(&arena, tpl, &ctx)
+                let html = web_html_page(&arena, Str::from_cstr("NEXUS"), Str::from_cstr("body{color:#fff}"), body, Str::from_cstr("console.log('ready')"))
+                http_send_html(cli, &arena, 200, Str::from_cstr("OK"), html)
+                ctx.free()
+            } else if path.eq(Str::from_cstr("/api/users")) {
+                let role = web_query_param(req.path, Str::from_cstr("role"), Str::from_cstr("admin"))
+                let mut sb = StrBuilder::in_arena(&arena, 128)
+                sb.push_cstr("SELECT id, name FROM users WHERE role = '")
+                sb.push_str(role)
+                sb.push_cstr("'")
+                let mut q = db.exec(sb.as_str())
+                let jstr = q.to_json(&db.pool)
+                http_send_json(cli, &arena, 200, Str::from_cstr("OK"), jstr)
+                q.free()
+            }
+        }
+        arena_free(&arena)
+        net_close(cli)
+    }
+    return 0
+}
+
+fn main() -> i32 {
+    // 1. Dynamic Typing Engine (std/dyn)
+    let mut dp = DynPool::new(65536)
+    defer dp.free()
+
+    let a = Dyn::from_int(10)
+    let b = Dyn::from_float(2.5)
+    let c = a.add(&dp, b)
+    assert_true(c.type_name().eq(Str::from_cstr("float")), "Dyn int + float -> float")
+    assert_near_f64(c.as_f64(), 12.5, 0.0001, "Dyn 10 + 2.5 == 12.5")
+
+    let s = Dyn::from_str(Str::from_cstr("NEXUS-")).add(&dp, Dyn::from_int(3))
+    assert_true(s.as_str().eq(Str::from_cstr("NEXUS-3")), "Dyn str + int concat")
+
+    let obj = Dyn::dict(&dp)
+    let lst = Dyn::list(&dp)
+    lst.push(&dp, Dyn::from_int(100))
+    lst.push(&dp, Dyn::from_str(Str::from_cstr("ok")))
+    obj.set(&dp, Str::from_cstr("engine"), s)
+    obj.set(&dp, Str::from_cstr("items"), lst)
+    assert_eq_i64(obj.get(Str::from_cstr("items")).at(0).as_i64(), 100, "Dyn nested dict/list")
+    assert_true(obj.to_json(&dp).contains(Str::from_cstr("\"NEXUS-3\"")), "Dyn to_json")
+
+    // 2. Embedded Relational SQL Engine + Disk Persistence (std/sql)
+    let mut db = SqlDb::open()
+    defer db.close()
+    let mut cr = db.exec(Str::from_cstr("CREATE TABLE products (id, name, price)"))
+    assert_true(cr.ok, "SQL CREATE TABLE")
+    cr.free()
+
+    let mut i1 = db.exec(Str::from_cstr("INSERT INTO products VALUES ('1', 'NexusCore', '99')"))
+    let mut i2 = db.exec(Str::from_cstr("INSERT INTO products VALUES ('2', 'WasmPack', '49')"))
+    let mut i3 = db.exec(Str::from_cstr("INSERT INTO products VALUES ('3', 'TempItem', '10')"))
+    assert_true(i1.ok && i2.ok && i3.ok, "SQL INSERT x3")
+    i1.free(); i2.free(); i3.free()
+
+    let mut up = db.exec(Str::from_cstr("UPDATE products SET price = '120' WHERE id = '1'"))
+    assert_eq_i64(up.affected, 1, "SQL UPDATE affected")
+    up.free()
+
+    let mut dl = db.exec(Str::from_cstr("DELETE FROM products WHERE id = '3'"))
+    assert_eq_i64(dl.affected, 1, "SQL DELETE affected")
+    dl.free()
+
+    assert_true(db.save("build\\v3_test.nxdb"), "SQL save to disk")
+
+    let mut db2 = SqlDb::open()
+    defer db2.close()
+    assert_true(db2.load("build\\v3_test.nxdb"), "SQL load from disk")
+    let mut sel = db2.exec(Str::from_cstr("SELECT name, price FROM products WHERE id = '1'"))
+    assert_eq_u64(sel.row_count as u64, 1, "SQL reloaded row_count")
+    assert_true(sel.get(0, 0).eq(Str::from_cstr("NexusCore")), "SQL reloaded name")
+    assert_true(sel.get(0, 1).eq(Str::from_cstr("120")), "SQL reloaded updated price")
+    sel.free()
+
+    // 3. Full-Stack Web Server: PHP-Style HTML SSR + SQL JSON API (std/web)
+    assert_true(net_init(), "net_init")
+    defer net_cleanup()
+    let port: u16 = 18873
+    let srv = net_tcp_listen(port)
+    assert_true(srv != INVALID_SOCK, "listen")
+    defer net_close(srv)
+
+    let mut th: ptr<void> = null
+    unsafe {
+        th = thread_spawn(fullstack_server, srv as ptr<void>)
+        Sleep(40)
+    }
+
+    let mut arena = arena_new(32768)
+    defer arena_free(&arena)
+
+    let html_resp = http_get_localhost(&arena, port, Str::from_cstr("/"))
+    let html_body = http_response_body(html_resp)
+    assert_true(html_body.contains(Str::from_cstr("<h1>NEXUS v3 Full-Stack</h1><p>Welcome Sanjay</p>")), "PHP-style SSR template HTML")
+
+    let api_resp = http_get_localhost(&arena, port, Str::from_cstr("/api/users?role=admin"))
+    let api_body = http_response_body(api_resp)
+    thread_join(th)
+
+    let mut jpool = JsonPool::new(16384)
+    defer jpool.free()
+    let rows = json_parse(&jpool, api_body)
+    assert_eq_u64(rows.len() as u64, 1, "Full-stack SQL API row count")
+    assert_true(rows.at(0).get(Str::from_cstr("name")).as_str().eq(Str::from_cstr("Sanjay")), "Full-stack SQL API name")
+
+    // 4. Polyglot Bridge: Live JavaScript (Node.js) + Live C++ Native DLL FFI + Python (if installed)
+    let js_out = js_eval(&arena, Str::from_cstr("console.log(JSON.stringify({sum: [10,20,30].reduce((a,b)=>a+b,0)}));"))
+    let js_doc = json_parse(&jpool, js_out)
+    assert_eq_i64(js_doc.get(Str::from_cstr("sum")).as_i64(), 60, "Polyglot Node.js eval -> JSON -> NEXUS")
+
+    if bridge_has_tool(Str::from_cstr("g++")) {
+        let cpp_dll_src = Str::from_cstr(
+            "#include <cstdint>\n#include <vector>\nextern \"C\" __declspec(dllexport) int64_t cpp_dot(int64_t a, int64_t b) { std::vector<int64_t> v = {a, b}; return v[0]*v[0] + v[1]*v[1]; }\n"
+        )
+        assert_true(cpp_compile_dll(cpp_dll_src, Str::from_cstr("build\\cpp_plugin.dll")), "Polyglot C++ DLL compile")
+        let lib = dll_load(Str::from_cstr("build\\cpp_plugin.dll"))
+        assert_true(lib != null, "LoadLibraryA C++ DLL")
+        defer dll_unload(lib)
+        let raw_sym = dll_symbol(lib, Str::from_cstr("cpp_dot"))
+        assert_true(raw_sym != null, "GetProcAddress C++ symbol")
+        let mut cpp_res: i64 = 0
+        unsafe {
+            let f = raw_sym as fn(i64, i64) -> i64
+            cpp_res = f(3, 4)
+        }
+        assert_eq_i64(cpp_res, 25, "Direct in-process C++ DLL call (3^2 + 4^2 = 25)")
+    }
+
+    if bridge_has_tool(Str::from_cstr("python")) {
+        let py_out = py_eval(&arena, Str::from_cstr("print(sum(x*x for x in range(1, 6)))"))
+        assert_true(py_out.eq(Str::from_cstr("55")), "Polyglot Python eval -> NEXUS (sum of squares = 55)")
+    }
+
+    return 0
+}

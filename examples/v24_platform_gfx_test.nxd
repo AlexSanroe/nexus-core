@@ -1,0 +1,32 @@
+// NEXUS v24.0.0 -- Stage 4: Cross-Platform Architecture Telemetry, ARM64 JIT Encoder Verification, Native Canvas & WebGPU
+
+info = arch_info()
+assert(len(info.arch) > 0 and len(info.os) > 0 and info.arm64_jit_ready == true, "arch_info() verified")
+assert(jit_verify_arm64(), "ARM64 (AArch64) ARMv8-A machine-code encoder verified bit-for-bit")
+
+w = win_open(320, 240, "NEXUS v24 Canvas", true)
+assert(w > 0, "win_open (headless) succeeded")
+win_clear(w, 0x09090B)
+win_rect(w, 20, 20, 120, 80, 0xFF5500)
+win_circle(w, 220, 120, 45, 0xFFFFFF)
+win_line(w, 0, 0, 319, 239, 0xFF5500)
+win_present(w)
+assert(win_poll(w), "win_poll active")
+assert(win_get_pixel(w, 5, 200) == 0x09090B, "Background Obsidian Black pixel exact")
+assert(win_get_pixel(w, 50, 50) == 0xFF5500, "Rectangle Blaze Orange pixel exact")
+assert(win_get_pixel(w, 220, 120) == 0xFFFFFF, "Circle White center pixel exact")
+
+bmp_path = "build/v24_canvas_frame.bmp"
+assert(win_save_bmp(w, bmp_path), "win_save_bmp exported lossless frame")
+win_close(w)
+
+bmp = bytes_read_file(bmp_path)
+assert(len(bmp) == 54 + 320 * 240 * 4 and bmp[0] == 66 and bmp[1] == 77, "BMP header magic 'BM' & exact 307,254-byte payload verified")
+
+wgsl = "@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) gid: vec3<u32>) {}"
+gpu_path = "build/v24_webgpu_app.html"
+assert(gpu_export_webgpu(gpu_path, "NEXUS Tensor Shader", wgsl), "gpu_export_webgpu succeeded")
+html = read_file(gpu_path)
+assert(str_contains(html, "navigator.gpu") and str_contains(html, "@workgroup_size(64)") and str_contains(html, "#FF5500"), "WebGPU WGSL HTML app verified")
+
+print("[PASS] v24 Stage-4 Cross-Platform & Graphics Suite (${info.os}/${info.arch}, ARM64_JIT=verified, BMP=${len(bmp)} B, WebGPU=OK)")

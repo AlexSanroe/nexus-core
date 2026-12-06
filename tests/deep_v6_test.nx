@@ -1,0 +1,211 @@
+import "std/mem"
+import "std/str"
+import "std/fs"
+import "std/autograd"
+import "std/db"
+import "std/engine"
+import "os/nexus_kernel"
+import "std/test"
+
+fn main() -> i32 {
+    // =========================================================================
+    // 1. Subsystem 20: Reverse-Mode Autograd Numerical Gradient Verification + Adam + BitNet b1.58
+    // =========================================================================
+    let mut tape = Tape::new()
+    defer tape.free()
+
+    let x_id = tape.tensor(2, 2, false)
+    let w_id = tape.tensor(2, 2, true)
+    let b_id = tape.tensor(1, 2, true)
+    let t_id = tape.tensor(2, 2, false)
+
+    // Input X, Weights W, Bias b, Target T
+    tape.set(x_id, 0, 1.0);  tape.set(x_id, 1, -0.5)
+    tape.set(x_id, 2, 0.25); tape.set(x_id, 3, 2.0)
+    tape.set(w_id, 0, 0.4);  tape.set(w_id, 1, -0.3)
+    tape.set(w_id, 2, 0.7);  tape.set(w_id, 3, 0.5)
+    tape.set(b_id, 0, 0.1);  tape.set(b_id, 1, -0.2)
+    tape.set(t_id, 0, 1.0);  tape.set(t_id, 1, 0.0)
+    tape.set(t_id, 2, 0.0);  tape.set(t_id, 3, 1.0)
+
+    let h0 = tape.matmul(x_id, w_id)
+    let h1 = tape.add_bias(h0, b_id)
+    let h2 = tape.sigmoid(h1)
+    let loss_id = tape.mse_loss(h2, t_id)
+    tape.zero_grad()
+    tape.backward(loss_id)
+    let analytic_gw0: f64 = tape.grad_at(w_id, 0)
+    let analytic_gb1: f64 = tape.grad_at(b_id, 1)
+
+    // Finite-difference check on W[0]
+    let eps: f64 = 0.00001
+    let orig_w0: f64 = tape.get(w_id, 0)
+    tape.truncate(4)
+    tape.set(w_id, 0, orig_w0 + eps)
+    let lp = tape.get(tape.mse_loss(tape.sigmoid(tape.add_bias(tape.matmul(x_id, w_id), b_id)), t_id), 0)
+    tape.truncate(4)
+    tape.set(w_id, 0, orig_w0 - eps)
+    let lm = tape.get(tape.mse_loss(tape.sigmoid(tape.add_bias(tape.matmul(x_id, w_id), b_id)), t_id), 0)
+    tape.set(w_id, 0, orig_w0)
+    tape.truncate(4)
+    let numeric_gw0: f64 = (lp - lm) / (2.0 * eps)
+    assert_near_f64(analytic_gw0, numeric_gw0, 0.0001, "Autograd exact dL/dW[0] matches finite difference")
+
+    // Finite-difference check on bias b[1]
+    let orig_b1: f64 = tape.get(b_id, 1)
+    tape.set(b_id, 1, orig_b1 + eps)
+    let bp = tape.get(tape.mse_loss(tape.sigmoid(tape.add_bias(tape.matmul(x_id, w_id), b_id)), t_id), 0)
+    tape.truncate(4)
+    tape.set(b_id, 1, orig_b1 - eps)
+    let bm = tape.get(tape.mse_loss(tape.sigmoid(tape.add_bias(tape.matmul(x_id, w_id), b_id)), t_id), 0)
+    tape.set(b_id, 1, orig_b1)
+    tape.truncate(4)
+    let numeric_gb1: f64 = (bp - bm) / (2.0 * eps)
+    assert_near_f64(analytic_gb1, numeric_gb1, 0.0001, "Autograd exact dL/db[1] matches finite difference")
+
+    // Train dynamic 2 -> 6 -> 1 XOR model with Autograd + Adam + Graph Truncation
+    let mut xt = Tape::new()
+    defer xt.free()
+    let xin = xt.tensor(4, 2, false)
+    let ygt = xt.tensor(4, 1, false)
+    let w1  = xt.tensor(2, 6, true)
+    let b1  = xt.tensor(1, 6, true)
+    let w2  = xt.tensor(6, 1, true)
+    let b2  = xt.tensor(1, 1, true)
+
+    xt.set(xin, 0, 0.0); xt.set(xin, 1, 0.0); xt.set(ygt, 0, 0.0)
+    xt.set(xin, 2, 0.0); xt.set(xin, 3, 1.0); xt.set(ygt, 1, 1.0)
+    xt.set(xin, 4, 1.0); xt.set(xin, 5, 0.0); xt.set(ygt, 2, 1.0)
+    xt.set(xin, 6, 1.0); xt.set(xin, 7, 1.0); xt.set(ygt, 3, 0.0)
+
+    let init_w1: [f64; 12] = [0.9, -0.8, 0.7, -0.6, 0.5, 0.8, -0.8, 0.9, 0.7, -0.6, -0.9, 0.5]
+    let init_b1: [f64; 6]  = [0.2, 0.2, -0.3, 0.6, 0.3, -0.4]
+    let init_w2: [f64; 6]  = [0.6, 0.6, -0.7, -0.5, 0.5, -0.5]
+    let mut wi: usize = 0
+    while wi < 12 { xt.set(w1, wi, init_w1[wi]); wi += 1 }
+    wi = 0
+    while wi < 6 { xt.set(w2, wi, init_w2[wi]); xt.set(b1, wi, init_b1[wi]); wi += 1 }
+
+    let mut final_loss: f64 = 1.0
+    let mut ep: usize = 0
+    while ep < 400 {
+        let z1 = xt.add_bias(xt.matmul(xin, w1), b1)
+        let a1 = xt.relu2(z1)
+        let z2 = xt.add_bias(xt.matmul(a1, w2), b2)
+        let pr = xt.sigmoid(z2)
+        let ls = xt.mse_loss(pr, ygt)
+        final_loss = xt.get(ls, 0)
+        xt.zero_grad()
+        xt.backward(ls)
+        xt.adam_step(0.03)
+        xt.truncate(6)
+        ep += 1
+    }
+    assert_true(final_loss < 0.02, "Autograd + BitNet ReLU2 + Adam converged on XOR (loss < 0.02)")
+
+    // BitNet b1.58 Absmean 2-bit Packed Ternary GEMV Verification
+    let bw: [f64; 8] = [0.8, -0.9, 0.05, 0.7, -0.6, 0.02, 0.9, -0.8] // 2 x 4
+    let bx: [f64; 4] = [2.0, 1.0, 100.0, 3.0]
+    let mut by: [f64; 2] = []
+    let mut bl = BitLinear::from_f64(2, 4, &bw[0])
+    defer bl.free()
+    assert_eq_u64(bl.packed_len as u64, 2, "BitNet b1.58 packs 8 ternary weights into 2 bytes")
+    bl.matvec(&bx[0], &by[0])
+    // Row 0 ternary = [+1, -1, 0, +1] -> dot = 2 - 1 + 0 + 3 = 4.0 * gamma
+    // Row 1 ternary = [-1, 0, +1, -1] -> dot = -2 + 0 + 100 - 3 = 95.0 * gamma
+    assert_near_f64(by[0], 4.0 * bl.gamma, 0.0001, "BitNet b1.58 Row 0 multiplication-free GEMV")
+    assert_near_f64(by[1], 95.0 * bl.gamma, 0.0001, "BitNet b1.58 Row 1 multiplication-free GEMV")
+
+    // =========================================================================
+    // 2. Subsystem 21: Typed Indexed Relational DB + JOIN + ORDER BY + 4KB Binary Pages
+    // =========================================================================
+    let mut users = DbTable::new(Str::from_cstr("users"))
+    defer users.free()
+    users.add_col(Str::from_cstr("id"), DB_INT)
+    users.add_col(Str::from_cstr("name"), DB_TEXT)
+    users.add_col(Str::from_cstr("score"), DB_FLOAT)
+
+    let r0: [DbVal; 3] = [DbVal::int(10), DbVal::txt(Str::from_cstr("Sanjay")), DbVal::flt(98.5)]
+    let r1: [DbVal; 3] = [DbVal::int(20), DbVal::txt(Str::from_cstr("Alex")),   DbVal::flt(84.0)]
+    let r2: [DbVal; 3] = [DbVal::int(30), DbVal::txt(Str::from_cstr("Maya")),   DbVal::flt(92.25)]
+    users.insert_row(r0[0..3])
+    users.insert_row(r1[0..3])
+    users.insert_row(r2[0..3])
+
+    // O(1) primary key index lookup
+    let pk_row = users.find_by_pk(20)
+    assert_eq_i64(pk_row, 1, "DB O(1) PK hash index lookup")
+    assert_true(users.cell(pk_row as usize, 1).sval.eq(Str::from_cstr("Alex")), "DB PK cell value")
+
+    // Typed WHERE (> 90.0) + ORDER BY DESC + SUM aggregate
+    let mut hi = users.filter(2, DB_GT, DbVal::flt(90.0))
+    defer hi.free()
+    assert_eq_u64(hi.count() as u64, 2, "DB filter score > 90.0")
+    users.sort_rows(&hi, 2, true)
+    assert_true(users.cell(hi.get(0), 1).sval.eq(Str::from_cstr("Sanjay")), "DB ORDER BY DESC top row")
+    assert_near_f64(users.agg_sum(&hi, 2), 190.75, 0.001, "DB SUM aggregate")
+
+    // INNER JOIN with orders table
+    let mut orders = DbTable::new(Str::from_cstr("orders"))
+    defer orders.free()
+    orders.add_col(Str::from_cstr("oid"), DB_INT)
+    orders.add_col(Str::from_cstr("uid"), DB_INT)
+    let o0: [DbVal; 2] = [DbVal::int(1), DbVal::int(10)]
+    let o1: [DbVal; 2] = [DbVal::int(2), DbVal::int(10)]
+    let o2: [DbVal; 2] = [DbVal::int(3), DbVal::int(30)]
+    orders.insert_row(o0[0..2]); orders.insert_row(o1[0..2]); orders.insert_row(o2[0..2])
+    let mut joined = db_inner_join(&users, 0, &orders, 1)
+    defer joined.free()
+    assert_eq_u64(joined.count() as u64, 3, "DB INNER JOIN count == 3")
+
+    // 4KB Binary Page Persistence + Checksum Verification
+    assert_true(users.save_pages("build\\v6_users.nxp"), "DB 4KB binary page write")
+    let mut users2 = DbTable::new(Str::from_cstr("users_reloaded"))
+    defer users2.free()
+    assert_true(users2.load_pages("build\\v6_users.nxp"), "DB 4KB binary page reload + FNV-1a checksum")
+    let r_sanjay = users2.find_by_pk(10)
+    assert_true(r_sanjay >= 0 && users2.cell(r_sanjay as usize, 1).sval.eq(Str::from_cstr("Sanjay")), "DB reloaded PK & text")
+    assert_near_f64(users2.cell(r_sanjay as usize, 2).fval, 98.5, 0.001, "DB reloaded float")
+
+    // =========================================================================
+    // 3. Subsystems 18 & 19: Z-Buffered 3D Software Rasterizer + BMP Frame Output
+    // =========================================================================
+    let mut eng = Engine3D::new_headless(320, 240)
+    defer eng.free()
+    eng.clear(eng_rgb(11, 17, 32))
+    eng.draw_cube(0.55, 0.38, 4.0)
+    assert_true(eng.save_bmp("build\\v6_3d_cube.bmp"), "Engine3D Z-buffered 3D cube BMP")
+    assert_true(fs_exists("build\\v6_3d_cube.bmp"), "Engine3D BMP exists")
+
+    // =========================================================================
+    // 4. Subsystem 23: Bare-Metal OS Kernel Primitives (Multiboot2 + VGA + PMM + Scheduler)
+    // =========================================================================
+    let mb2 = mb2_make_header()
+    assert_true(mb2_verify_checksum(mb2), "OS Multiboot2 header zero-sum checksum valid")
+
+    let mut fake_vga: [u16; 2000] = []
+    let mut vga = VgaConsole::attach(&fake_vga[0], 0x0A)
+    vga.clear()
+    vga.puts("NEXUS")
+    assert_eq_u64((fake_vga[0] & 0xFF) as u64, 'N' as u64, "OS VGA text cell[0] == 'N'")
+    assert_eq_u64((fake_vga[4] & 0xFF) as u64, 'S' as u64, "OS VGA text cell[4] == 'S'")
+
+    let mut pmm = PmmAllocator::init(0x100000)
+    let pg0 = pmm.alloc_page()
+    let pg1 = pmm.alloc_page()
+    assert_eq_u64(pg0, 0x100000, "OS PMM page 0 == 1MB")
+    assert_eq_u64(pg1, 0x101000, "OS PMM page 1 == 1MB + 4KB")
+    assert_true(pmm.free_page(pg0), "OS PMM free page 0")
+    assert_eq_u64(pmm.alloc_page(), 0x100000, "OS PMM reuses freed page 0")
+
+    let mut sched = KernelSched::init()
+    let p_a = sched.spawn(0x400000)
+    let p_b = sched.spawn(0x410000)
+    assert_eq_u64(p_a as u64, 1, "OS Scheduler spawn PID 1")
+    assert_eq_u64(p_b as u64, 2, "OS Scheduler spawn PID 2")
+    let t1 = sched.tick()
+    let t2 = sched.tick()
+    assert_true(t1 != t2, "OS Scheduler round-robin switches PIDs")
+
+    return 0
+}

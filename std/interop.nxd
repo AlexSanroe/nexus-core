@@ -1,0 +1,157 @@
+// NEXUS Standard Library: std/interop -- Polyglot Ecosystem Bridges (Python, Node.js, Native C & Shared Libraries)
+
+fn _is_windows() {
+    info = str_lower(str(arch_info()))
+    return str_contains(info, "win")
+}
+
+fn _capture_str(cmd) {
+    res = exec_capture(cmd)
+    if res == nil { return "" }
+    if type(res) == "map" {
+        if map_has(res, "stdout") { return str(res["stdout"]) }
+        if map_has(res, "out") { return str(res["out"]) }
+        if map_has(res, "output") { return str(res["output"]) }
+        return str(res)
+    }
+    return str(res)
+}
+
+fn _tmp_tag() {
+    return str_replace(uuid_v4(), "-", "")
+}
+
+// Detect an available Python executable name on this host
+fn py_cmd() {
+    if str_contains(str_lower(_capture_str("python --version")), "python") { return "python" }
+    if str_contains(str_lower(_capture_str("python3 --version")), "python") { return "python3" }
+    if _is_windows() and str_contains(str_lower(_capture_str("py --version")), "python") { return "py" }
+    return ""
+}
+
+// Returns true if a Python interpreter is available on PATH
+fn py_available() {
+    return len(py_cmd()) > 0
+}
+
+// Execute Python code with a JSON input payload (exposed as `data`) and read back `result`
+fn py_run(py_code, input_data) {
+    exe = py_cmd()
+    if len(exe) == 0 { return { ok: false, result: nil, error: "python_not_found" } }
+    tag = _tmp_tag()
+    f_wrap = ".nx_py_wrap_${tag}.py"
+    f_code = ".nx_py_code_${tag}.py"
+    f_in   = ".nx_py_in_${tag}.json"
+    f_out  = ".nx_py_out_${tag}.json"
+
+    wrapper = "import json, sys\n" +
+        "with open(sys.argv[1], 'r', encoding='utf-8') as f:\n" +
+        "    data = json.load(f)\n" +
+        "with open(sys.argv[2], 'r', encoding='utf-8') as f:\n" +
+        "    code = f.read()\n" +
+        "ns = {'data': data, 'result': None}\n" +
+        "try:\n" +
+        "    exec(code, ns)\n" +
+        "    out = {'ok': True, 'result': ns.get('result'), 'error': ''}\n" +
+        "except Exception as e:\n" +
+        "    out = {'ok': False, 'result': None, 'error': str(e)}\n" +
+        "with open(sys.argv[3], 'w', encoding='utf-8') as f:\n" +
+        "    json.dump(out, f)\n"
+
+    write_file(f_wrap, wrapper)
+    write_file(f_code, py_code)
+    write_file(f_in, json_stringify(input_data))
+
+    _capture_str("${exe} \"${f_wrap}\" \"${f_in}\" \"${f_code}\" \"${f_out}\"")
+    parsed = { ok: false, result: nil, error: "python_execution_failed" }
+    if fs_exists(f_out) {
+        try { parsed = json_parse(read_file(f_out)) } catch e { parsed = { ok: false, result: nil, error: str(e) } }
+    }
+    fs_remove(f_wrap); fs_remove(f_code); fs_remove(f_in); fs_remove(f_out)
+    return parsed
+}
+
+// Returns true if Node.js is available on PATH
+fn node_available() {
+    v = str_trim(_capture_str("node -v"))
+    return str_starts_with(v, "v")
+}
+
+// Execute JavaScript code in Node.js with `data` and `require`; return value becomes `result`
+fn node_run(js_code, input_data) {
+    if !node_available() { return { ok: false, result: nil, error: "node_not_found" } }
+    tag = _tmp_tag()
+    f_wrap = ".nx_js_wrap_${tag}.js"
+    f_code = ".nx_js_code_${tag}.js"
+    f_in   = ".nx_js_in_${tag}.json"
+    f_out  = ".nx_js_out_${tag}.json"
+
+    wrapper = "const fs = require('fs');\n" +
+        "const data = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));\n" +
+        "const code = fs.readFileSync(process.argv[3], 'utf8');\n" +
+        "let out;\n" +
+        "try {\n" +
+        "  const fn = new Function('data', 'require', code);\n" +
+        "  const res = fn(data, require);\n" +
+        "  out = { ok: true, result: res === undefined ? null : res, error: '' };\n" +
+        "} catch (e) {\n" +
+        "  out = { ok: false, result: null, error: String(e && e.message ? e.message : e) };\n" +
+        "}\n" +
+        "fs.writeFileSync(process.argv[4], JSON.stringify(out), 'utf8');\n"
+
+    write_file(f_wrap, wrapper)
+    write_file(f_code, js_code)
+    write_file(f_in, json_stringify(input_data))
+
+    _capture_str("node \"${f_wrap}\" \"${f_in}\" \"${f_code}\" \"${f_out}\"")
+    parsed = { ok: false, result: nil, error: "node_execution_failed" }
+    if fs_exists(f_out) {
+        try { parsed = json_parse(read_file(f_out)) } catch e { parsed = { ok: false, result: nil, error: str(e) } }
+    }
+    fs_remove(f_wrap); fs_remove(f_code); fs_remove(f_in); fs_remove(f_out)
+    return parsed
+}
+
+// Detect a native C compiler (gcc or cc) on PATH
+fn c_compiler() {
+    if str_contains(str_lower(_capture_str("gcc --version")), "gcc") { return "gcc" }
+    if len(str_trim(_capture_str("cc --version"))) > 0 { return "cc" }
+    return ""
+}
+
+// Returns true if a native C compiler is available
+fn c_available() {
+    return len(c_compiler()) > 0
+}
+
+// Compile and run native C source code on the fly and capture its stdout
+fn c_run(c_source) {
+    cc = c_compiler()
+    if len(cc) == 0 { return { ok: false, output: "", error: "c_compiler_not_found" } }
+    tag = _tmp_tag()
+    f_src = ".nx_c_${tag}.c"
+    f_bin = _is_windows() ? ".nx_c_${tag}.exe" : "./.nx_c_${tag}.out"
+    write_file(f_src, c_source)
+    comp_out = _capture_str("${cc} -O2 -std=c11 \"${f_src}\" -o \"${f_bin}\" -lm")
+    if !fs_exists(f_bin) {
+        fs_remove(f_src)
+        return { ok: false, output: "", error: len(comp_out) > 0 ? comp_out : "compile_failed" }
+    }
+    run_cmd = _is_windows() ? f_bin : "./${f_bin}"
+    out = str_trim(_capture_str(run_cmd))
+    fs_remove(f_src); fs_remove(f_bin)
+    return { ok: true, output: out, error: "" }
+}
+
+// Return the standard C library filename for the current OS
+fn default_libc() {
+    info = str_lower(str(arch_info()))
+    if str_contains(info, "win") { return "msvcrt.dll" }
+    if str_contains(info, "mac") or str_contains(info, "darwin") { return "libSystem.B.dylib" }
+    return "libc.so.6"
+}
+
+// Open a native shared library (.dll / .so / .dylib) via NEXUS FFI
+fn open_shared_lib(path) {
+    return ffi_open_lib(path)
+}

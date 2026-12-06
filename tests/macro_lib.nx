@@ -1,0 +1,10 @@
+// Imported helper module defining cross-module hygienic macros
+macro lib_add_mul(a, b, c) {
+    ((a) + (b)) * (c)
+}
+
+macro lib_swap($x: expr, $y: expr) {
+    let tmp = $x
+    $x = $y
+    $y = tmp
+}

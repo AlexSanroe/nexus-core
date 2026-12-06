@@ -1,0 +1,12 @@
+// Reusable NEXUS Module (imported via `import "task_lib.nxd"`)
+fn validate_title(raw) {
+    t = str_trim(raw)
+    if len(t) == 0 {
+        throw "Task title cannot be empty"
+    }
+    return t
+}
+
+fn format_slug(title) {
+    return str_replace(str_lower(str_trim(title)), " ", "-")
+}

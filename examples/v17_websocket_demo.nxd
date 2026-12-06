@@ -1,0 +1,9 @@
+fn ws_echo(msg) { return "WS-ACK:${str_upper(msg)}" }
+args = cli_args()
+if len(args) >= 1 and args[0] == "--server" {
+    ws_serve(8795, 1, "ws_echo")
+} else {
+    reply = ws_exchange("127.0.0.1", 8795, "/ws", "hello-nexus-v17")
+    assert(reply == "WS-ACK:HELLO-NEXUS-V17", "RFC-6455 WebSocket echo failed: ${reply}")
+    print("[PASS] Live RFC-6455 WebSocket Server <-> Client Round-Trip: ${reply}")
+}

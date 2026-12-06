@@ -1,0 +1,89 @@
+// NEXUS v23.0.0 -- Stage 3: Crash-Safe CRC-32 WAL Storage (ACID + Torn-Write Recovery) + Indexed/GROUP BY/Transactional SQL
+
+// 1. Crash-Safe CRC-32 Write-Ahead Log (WAL) + ACID Transactions + Torn-Write Power-Loss Recovery
+base = "build/v23_ledger"
+fs_remove(base + ".snap")
+fs_remove(base + ".wal")
+
+w = wal_open(base)
+assert(w > 0, "wal_open succeeded")
+assert(wal_set(w, "acct:1", { owner: "Ada", balance: 1000 }), "wal_set acct:1")
+assert(wal_set(w, "acct:2", { owner: "Alan", balance: 500 }), "wal_set acct:2")
+
+// Transaction rollback test (must leave committed balances untouched)
+assert(wal_begin(w), "wal_begin rollback tx")
+wal_set(w, "acct:1", { owner: "Ada", balance: 0 })
+assert(wal_get(w, "acct:1").balance == 0, "Read-your-own-writes inside TX verified")
+assert(wal_rollback(w), "wal_rollback succeeded")
+assert(wal_get(w, "acct:1").balance == 1000, "Rollback restored acct:1 balance cleanly")
+
+// Transaction commit test (atomic transfer of 250)
+assert(wal_begin(w), "wal_begin commit tx")
+wal_set(w, "acct:1", { owner: "Ada", balance: 750 })
+wal_set(w, "acct:2", { owner: "Alan", balance: 750 })
+wal_set(w, "temp", "ephemeral")
+wal_del(w, "temp")
+assert(wal_commit(w), "wal_commit succeeded")
+wal_close(w)
+
+// SIMULATE SUDDEN POWER LOSS: append corrupted/truncated torn WAL bytes to disk!
+raw_wal = bytes_read_file(base + ".wal")
+torn = bytes_new(len(raw_wal) + 19)
+ti = 0
+while ti < len(raw_wal) { torn[ti] = raw_wal[ti]; ti += 1 }
+torn[len(raw_wal) + 0] = 78; torn[len(raw_wal) + 1] = 88; torn[len(raw_wal) + 2] = 87; torn[len(raw_wal) + 3] = 76 // "NXWL"
+torn[len(raw_wal) + 4] = 99; torn[len(raw_wal) + 5] = 0; torn[len(raw_wal) + 8] = 0xDE // corrupt CRC + truncated body
+assert(bytes_write_file(base + ".wal", torn), "Simulated torn WAL frame written")
+
+// Reopen after simulated crash: must recover 100% of committed keys & report 1 torn frame discarded!
+w2 = wal_open(base)
+st = wal_stats(w2)
+assert(st.torn_recovered == 1 and st.replayed == 6, "WAL crash recovery detected & truncated torn tail (replayed=${st.replayed}, torn=${st.torn_recovered})")
+assert(wal_get(w2, "acct:1").balance == 750 and wal_get(w2, "acct:2").balance == 750 and wal_get(w2, "temp") == nil, "100% committed ACID state recovered")
+
+// Atomic Checkpoint & Compaction
+assert(wal_checkpoint(w2), "wal_checkpoint compacted snapshot + truncated WAL")
+wal_close(w2)
+wal_after = bytes_read_file(base + ".wal")
+assert(len(wal_after) == 0, "WAL log compacted to 0 bytes after checkpoint")
+w3 = wal_open(base)
+assert(wal_get(w3, "acct:1").balance == 750 and wal_get(w3, "acct:2").balance == 750, "Post-checkpoint snapshot reload exact")
+wal_close(w3)
+
+// 2. SQL Engine v23: O(1) CREATE INDEX (2,000 rows) + GROUP BY Aggregates + BEGIN/ROLLBACK Transactions
+db = sql_open("build/v23_emp.nxsql")
+sql_exec(db, "CREATE TABLE emp (id, dept, salary)")
+sql_exec(db, "DELETE FROM emp")
+depts = ["eng", "ai", "ops", "sec"]
+ei = 0
+while ei < 2000 {
+    d = depts[ei % 4]
+    sal = 100 + (ei % 4) * 50
+    sql_exec(db, "INSERT INTO emp (id, dept, salary) VALUES (${ei}, '${d}', ${sal})")
+    ei += 1
+}
+
+assert(sql_exec(db, "CREATE INDEX idx_emp_id ON emp (id)"), "CREATE INDEX succeeded")
+tq0 = time_ms()
+qi = 0
+while qi < 200 {
+    r = sql_exec(db, "SELECT * FROM emp WHERE id = 1777")
+    assert(len(r) == 1 and r[0].id == 1777 and r[0].dept == "ai", "Indexed lookup exact")
+    qi += 1
+}
+tq1 = time_ms()
+
+// GROUP BY with COUNT, SUM, AVG
+grp = sql_exec(db, "SELECT dept, COUNT(*) AS headcount, SUM(salary) AS payroll, AVG(salary) AS avg_sal FROM emp GROUP BY dept ORDER BY payroll DESC")
+assert(len(grp) == 4 and grp[0].dept == "sec" and grp[0].headcount == 500 and grp[0].payroll == 125000 and grp[0].avg_sal == 250, "SQL GROUP BY + COUNT/SUM/AVG verified")
+
+// SQL ACID BEGIN / ROLLBACK / COMMIT
+sql_exec(db, "BEGIN")
+sql_exec(db, "DELETE FROM emp WHERE dept = 'ops'")
+assert(sql_exec(db, "SELECT COUNT(*) AS c FROM emp")[0].c == 1500, "In-TX delete visible")
+sql_exec(db, "ROLLBACK")
+assert(sql_exec(db, "SELECT COUNT(*) AS c FROM emp")[0].c == 2000, "SQL ROLLBACK restored all 2,000 rows")
+
+print("[PASS] v23 Stage-3 Storage & SQL Suite:")
+print("  CRC-32 WAL Crash Recovery: replayed=${st.replayed} frames, recovered ${st.torn_recovered} torn tail, compacted to 0 B")
+print("  SQL O(1) Indexed Lookup (200 queries over 2,000 rows) in ${tq1 - tq0} ms + GROUP BY + ROLLBACK verified")

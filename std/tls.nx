@@ -1,0 +1,83 @@
+// NEXUS Standard Library: Native HTTPS / TLS 1.2 & 1.3 Client (Direct WinHTTP ABI)
+import "std/mem"
+import "std/str"
+
+const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0
+const WINHTTP_FLAG_SECURE: u32               = 0x00800000
+const HTTPS_PORT: u16                        = 443
+
+extern "winhttp" {
+    fn WinHttpOpen(agent: ptr<u16>, access_type: u32, proxy: ptr<u16>, bypass: ptr<u16>, flags: u32) -> ptr<void>
+    fn WinHttpConnect(session: ptr<void>, host: ptr<u16>, port: u16, reserved: u32) -> ptr<void>
+    fn WinHttpOpenRequest(conn: ptr<void>, verb: ptr<u16>, path: ptr<u16>, ver: ptr<u16>, ref_hdr: ptr<u16>, accept: ptr<void>, flags: u32) -> ptr<void>
+    fn WinHttpSendRequest(req: ptr<void>, hdrs: ptr<u16>, hdr_len: u32, opt: ptr<void>, opt_len: u32, total_len: u32, ctx: usize) -> i32
+    fn WinHttpReceiveResponse(req: ptr<void>, reserved: ptr<void>) -> i32
+    fn WinHttpQueryDataAvailable(req: ptr<void>, avail: ptr<u32>) -> i32
+    fn WinHttpReadData(req: ptr<void>, buf: ptr<u8>, to_read: u32, read_out: ptr<u32>) -> i32
+    fn WinHttpCloseHandle(h: ptr<void>) -> i32
+}
+
+fn tls_to_wide(s: Str) -> ptr<u16> {
+    let n: usize = s.len()
+    unsafe {
+        let w = malloc((n + 1) * 2) as ptr<u16>
+        let mut i: usize = 0
+        while i < n {
+            w[i] = s.at(i) as u16
+            i += 1
+        }
+        w[n] = 0
+        return w
+    }
+}
+
+fn tls_self_check() -> bool {
+    let w_agent = tls_to_wide(Str::from_cstr("NEXUS-TLS/1.2"))
+    unsafe {
+        defer free(w_agent as ptr<void>)
+        let h = WinHttpOpen(w_agent, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, null, null, 0)
+        if h == null { return false }
+        WinHttpCloseHandle(h)
+        return true
+    }
+}
+
+fn https_get(arena: ptr<Arena>, host: Str, path: Str) -> Str {
+    let w_agent = tls_to_wide(Str::from_cstr("NEXUS-TLS/1.2"))
+    let w_host  = tls_to_wide(host)
+    let w_verb  = tls_to_wide(Str::from_cstr("GET"))
+    let w_path  = tls_to_wide(path)
+    unsafe {
+        defer free(w_agent as ptr<void>)
+        defer free(w_host as ptr<void>)
+        defer free(w_verb as ptr<void>)
+        defer free(w_path as ptr<void>)
+
+        let h_sess = WinHttpOpen(w_agent, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, null, null, 0)
+        if h_sess == null { return Str::from_cstr("") }
+        defer WinHttpCloseHandle(h_sess)
+
+        let h_conn = WinHttpConnect(h_sess, w_host, HTTPS_PORT, 0)
+        if h_conn == null { return Str::from_cstr("") }
+        defer WinHttpCloseHandle(h_conn)
+
+        let h_req = WinHttpOpenRequest(h_conn, w_verb, w_path, null, null, null, WINHTTP_FLAG_SECURE)
+        if h_req == null { return Str::from_cstr("") }
+        defer WinHttpCloseHandle(h_req)
+
+        if WinHttpSendRequest(h_req, null, 0, null, 0, 0, 0) == 0 { return Str::from_cstr("") }
+        if WinHttpReceiveResponse(h_req, null) == 0 { return Str::from_cstr("") }
+
+        let mut sb = StrBuilder::in_arena(arena, 65536)
+        let mut chunk: [u8; 4096] = []
+        let mut avail: u32 = 0
+        let mut got: u32 = 0
+        while WinHttpQueryDataAvailable(h_req, &avail) != 0 && avail > 0 {
+            let mut want: u32 = avail
+            if want > 4096 { want = 4096 }
+            if WinHttpReadData(h_req, &chunk[0], want, &got) == 0 || got == 0 { break }
+            sb.push_str(Str::from_slice(chunk[0..(got as usize)]))
+        }
+        return sb.as_str()
+    }
+}

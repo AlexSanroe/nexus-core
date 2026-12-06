@@ -1,0 +1,64 @@
+// NEXUS v17.0.0 -- Direct Native x86_64 SSE2 Tensor-Loop JIT + Default Params + Ternary + Match Ranges + HMAC/JWT + KV Store
+
+// 1. Default Function/Method Parameters + Ternary Expressions + Match Ranges
+fn make_url(host, port = 443, tls = true) {
+    scheme = tls ? "https" : "http"
+    return "${scheme}://${host}:${port}"
+}
+assert(make_url("nexus.dev") == "https://nexus.dev:443", "Default params (all defaults)")
+assert(make_url("localhost", 8080, false) == "http://localhost:8080", "Default params (overridden)")
+
+fn grade(score) {
+    return match score {
+        90..100 => "A"
+        80..89  => "B"
+        70..79  => "C"
+        _       => "F"
+    }
+}
+assert(grade(95) == "A" and grade(80) == "B" and grade(73) == "C" and grade(50) == "F", "match range patterns (a..b) verified")
+
+// 2. RFC-2104 HMAC-SHA256 & HS256 JWT Auth Round-Trip
+mac = hmac_sha256("key", "The quick brown fox jumps over the lazy dog")
+assert(mac == "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8", "RFC-2104 HMAC-SHA256 exact test vector")
+
+tok = jwt_sign({ sub: "user_42", role: "admin" }, "super-secret-key")
+claims = jwt_verify(tok, "super-secret-key")
+bad = jwt_verify(tok, "wrong-secret")
+assert(claims != nil and claims.sub == "user_42" and claims.role == "admin" and bad == nil, "HS256 JWT sign & verify verified")
+
+// 3. Indexed Persistent KV Store Round-Trip
+kv = kv_open("build/v17_kv_store.json")
+kv_set(kv, "engine", "NEXUS-v17")
+kv_set(kv, "ports", [80, 443])
+assert(kv_save(kv, "build/v17_kv_store.json"), "kv_save succeeded")
+kv2 = kv_open("build/v17_kv_store.json")
+assert(kv_get(kv2, "engine") == "NEXUS-v17" and kv_get(kv2, "missing", "fallback") == "fallback", "kv_open + kv_get verified")
+assert(kv_del(kv2, "engine") and kv_get(kv2, "engine") == nil, "kv_del verified")
+
+// 4. Direct Native x86_64 SSE2 JIT for User-Written Tensor Loops (2,000,000 elements!)
+fn saxpy_transform(dst, a, b, alpha) {
+    n = len(a)
+    i = 0
+    acc = 0.0
+    while i < n {
+        v = a[i] * alpha + b[i]
+        dst[i] = v
+        acc += v
+        i += 1
+    }
+    return acc
+}
+
+N = 2000000
+ta = tensor_new(N, 2.0)
+tb = tensor_new(N, 1.5)
+td = tensor_new(N, 0.0)
+t0 = time_ms()
+total = saxpy_transform(td, ta, tb, 3.0)
+t1 = time_ms()
+assert(td[0] == 7.5 and td[-1] == 7.5 and total == 15000000.0, "Direct SSE2 Tensor-Loop JIT math exact (2M * 7.5 == 15M)")
+
+print("[PASS] v17 Complete Suite: Default Params + Ternary + Match Ranges + RFC HMAC-SHA256 + HS256 JWT + KV Store + Direct SSE2 Tensor JIT:")
+print("  User-Written Tensor Loop (2,000,000 elems: dst[i]=a[i]*3+b[i] & sum) in ${t1 - t0} ms")
+jit_stats()

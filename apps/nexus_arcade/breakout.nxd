@@ -1,0 +1,82 @@
+// NEXUS 1.0 Flagship Desktop Game: Playable 60 FPS Breakout Arcade (Obsidian Black + Blaze Orange + White)
+// Play live: .\build\nexus-dyn.exe apps\nexus_arcade\breakout.nxd  (Move paddle with Mouse or A/D, ESC to quit)
+import "std/game" as game
+
+args = cli_args()
+ci_mode = (len(args) >= 1 and args[0] == "--ci")
+
+W = 640; H = 400
+g = game.Game(W, H, "NEXUS 1.0 Arcade -- Breakout (A/D or Mouse, ESC to quit)", ci_mode)
+
+paddle = game.Entity(270, 366, 100, 14, 0xFFFFFF)
+ball   = game.Entity(315, 220, 12, 12, 0xFF5500)
+ball.vx = 4; ball.vy = -5
+
+// Build 3x8 brick grid
+bricks = []
+row = 0
+while row < 3 {
+    col = 0
+    while col < 8 {
+        bx = 28 + col * 74
+        by = 52 + row * 28
+        bcol = (row == 1) ? 0xFFFFFF : 0xFF5500
+        list_push(bricks, game.Entity(bx, by, 66, 20, bcol))
+        col += 1
+    }
+    row += 1
+}
+
+score = 0
+frame = 0
+max_frames = ci_mode ? 120 : 9999999
+
+while g.poll() and frame < max_frames {
+    if !ci_mode {
+        if g.key("ESC") { break }
+        if g.key("A") { paddle.x -= 8 }
+        if g.key("D") { paddle.x += 8 }
+        m = g.mouse()
+        if m.x > 0 and m.x < W { paddle.x = m.x - paddle.w / 2 }
+    } else {
+        // AI auto-paddle in CI mode
+        paddle.x = ball.x - paddle.w / 2
+    }
+    paddle.x = game.clamp(paddle.x, 12, W - paddle.w - 12)
+
+    ball.step(1.0)
+    if ball.x <= 8 or ball.x + ball.w >= W - 8 { ball.vx = -ball.vx }
+    if ball.y <= 8 { ball.vy = -ball.vy }
+    if ball.y > H { ball.x = 315; ball.y = 220; ball.vy = -5 }
+    if ball.hits(paddle) and ball.vy > 0 { ball.vy = -ball.vy }
+
+    bi = 0
+    while bi < len(bricks) {
+        if ball.hits(bricks[bi]) {
+            bricks[bi].alive = false
+            ball.vy = -ball.vy
+            score += 10
+            break
+        }
+        bi += 1
+    }
+
+    g.clear(0x09090B)
+    g.rect(8, 8, W - 16, H - 16, 0x141418)
+    paddle.draw(g.win)
+    ball.draw(g.win)
+    bi = 0
+    while bi < len(bricks) { bricks[bi].draw(g.win); bi += 1 }
+    g.draw_number(20, 16, score, 4, 0xFFFFFF)
+    g.present()
+
+    frame += 1
+    if !ci_mode { sleep_ms(16) }
+}
+
+if ci_mode {
+    assert(score >= 10, "CI arcade simulation must break at least one brick (score=${score})")
+    assert(g.save_bmp("build/v28_arcade_frame.bmp"), "Failed to save arcade screenshot")
+    print("[PASS] App 3 (nexus_arcade): 120-frame 60 FPS Breakout simulation OK | Score=${score} | Screenshot saved!")
+}
+g.close()

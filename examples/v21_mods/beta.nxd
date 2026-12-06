@@ -1,0 +1,3 @@
+SCALE = 100
+fn helper(x) { return x * SCALE }
+fn compute(x) { return helper(x) + 7 }

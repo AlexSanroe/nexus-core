@@ -1,0 +1,90 @@
+// NEXUS Standard Library: Native Contiguous f32 Tensor Compute Engine (Zero GC, -O3 Native)
+import "std/mem"
+
+struct Tensor2D {
+    rows: usize
+    cols: usize
+    data: ptr<f32>
+}
+
+fn tensor_alloc(arena: ptr<Arena>, rows: usize, cols: usize) -> Tensor2D {
+    let bytes: usize = rows * cols * sizeof(f32)
+    let raw = arena_alloc(arena, bytes, 64)
+    let mut buf: ptr<f32> = null
+    unsafe {
+        buf = raw as ptr<f32>
+    }
+    return Tensor2D { rows: rows, cols: cols, data: buf }
+}
+
+fn tensor_fill_pattern(t: Tensor2D, scale: f32, bias: f32) {
+    let total: usize = t.rows * t.cols
+    let mut i: usize = 0
+    unsafe {
+        while i < total {
+            let m: usize = i % 17
+            t.data[i] = (m as f32) * scale + bias
+            i += 1
+        }
+    }
+}
+
+// Cache-friendly i-k-j row-major matrix multiplication: C = A * B
+fn tensor_matmul(a: Tensor2D, b: Tensor2D, out: Tensor2D) {
+    let m: usize = a.rows
+    let k_dim: usize = a.cols
+    let n: usize = b.cols
+
+    let total: usize = m * n
+    let mut idx: usize = 0
+    unsafe {
+        while idx < total {
+            out.data[idx] = 0.0
+            idx += 1
+        }
+
+        let mut i: usize = 0
+        while i < m {
+            let row_a: usize = i * k_dim
+            let row_c: usize = i * n
+            let mut k: usize = 0
+            while k < k_dim {
+                let a_ik: f32 = a.data[row_a + k]
+                let row_b: usize = k * n
+                let mut j: usize = 0
+                while j < n {
+                    out.data[row_c + j] += a_ik * b.data[row_b + j]
+                    j += 1
+                }
+                k += 1
+            }
+            i += 1
+        }
+    }
+}
+
+fn tensor_relu(t: Tensor2D) {
+    let total: usize = t.rows * t.cols
+    let mut i: usize = 0
+    unsafe {
+        while i < total {
+            if t.data[i] < 0.0 {
+                t.data[i] = 0.0
+            }
+            i += 1
+        }
+    }
+}
+
+fn tensor_checksum(t: Tensor2D) -> f64 {
+    let total: usize = t.rows * t.cols
+    let mut acc: f64 = 0.0
+    let mut i: usize = 0
+    unsafe {
+        while i < total {
+            acc += t.data[i] as f64
+            i += 1
+        }
+    }
+    return acc
+}

@@ -1,0 +1,20 @@
+fn api_handler(req) {
+    if req.path == "/health" {
+        return { status: 200, type: "application/json", body: json_stringify({ ok: true, engine: "NEXUS-v23-EventLoop", query: req.query }) }
+    }
+    return { status: 200, type: "text/plain", body: "ECHO:${req.method}:${req.path}:${req.body}" }
+}
+
+args = cli_args()
+if len(args) >= 1 and args[0] == "--server" {
+    http_serve_async(8798, 65, "api_handler")
+} else {
+    // Raw TCP client proof against the Event-Loop server
+    s = tcp_connect("127.0.0.1", 8798)
+    assert(s > 0, "tcp_connect succeeded")
+    tcp_send(s, "POST /tcp-check HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNEXUS-TCP")
+    resp = tcp_recv(s, 4096)
+    tcp_close(s)
+    assert(str_contains(resp, "ECHO:POST:/tcp-check:NEXUS-TCP") and str_contains(resp, "NEXUS-v23-EventLoop"), "Raw TCP client round-trip failed: ${resp}")
+    print("[PASS] Raw TCP Client <-> Event-Loop Server Verified")
+}

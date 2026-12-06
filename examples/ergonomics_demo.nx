@@ -1,0 +1,82 @@
+// NEXUS 0.7.3 -- Modern Ergonomics: impl Methods + Safe Slices + Pure NEXUS std/str
+import "std/mem"
+import "std/math"
+import "std/str"
+
+struct Vec3 {
+    x: f64
+    y: f64
+    z: f64
+}
+
+impl Vec3 {
+    fn new(x: f64, y: f64, z: f64) -> Vec3 {
+        return Vec3 { x: x, y: y, z: z }
+    }
+
+    fn dot(self, other: Vec3) -> f64 {
+        return self.x * other.x + self.y * other.y + self.z * other.z
+    }
+
+    fn length(self) -> f64 {
+        return math_sqrt(self.dot(self))
+    }
+
+    fn scale(mut self, factor: f64) {
+        self.x *= factor
+        self.y *= factor
+        self.z *= factor
+    }
+}
+
+fn sum_slice(nums: slice<i64>) -> i64 {
+    let mut total: i64 = 0
+    for i in 0..nums.len {
+        total += nums[i]
+    }
+    return total
+}
+
+fn main() -> i32 {
+    // 1. Struct impl methods + safe mutable receivers
+    let mut v = Vec3::new(3.0, 4.0, 0.0)
+    let len0 = v.length()
+    v.scale(2.5)
+    let len1 = v.length()
+
+    // 2. Zero-copy safe slicing & sub-slicing
+    let data: [i64; 6] = [10, 20, 30, 40, 50, 60]
+    let mid = data[1..5]        // [20, 30, 40, 50] -> sum = 140
+    let inner = mid[1..3]       // [30, 40] -> sum = 70
+    let s1 = sum_slice(mid)
+    let s2 = sum_slice(inner)
+
+    // 3. Pure NEXUS zero-copy Str + Arena StrBuilder (zero GC!)
+    let raw = Str::from_cstr("   NEXUS Universal Language v0.7.3   ")
+    let clean = raw.trim()
+    let has_univ = clean.contains(Str::from_cstr("Universal"))
+    let starts_nx = clean.starts_with(Str::from_cstr("NEXUS"))
+    let sub_word = clean.sub(6, 15)
+
+    let mut arena = arena_new(4096)
+    defer arena_free(&arena)
+
+    let mut sb = StrBuilder::in_arena(&arena, 256)
+    sb.push_cstr("[Built in Arena] ")
+    sb.push_str(sub_word)
+    sb.push_cstr(" | sum(mid)=")
+    sb.push_i64(s1)
+    sb.push_cstr(" | sum(inner)=")
+    sb.push_i64(s2)
+
+    unsafe {
+        printf("1. impl Vec3 : len0=%.2f -> scale(2.5) -> len1=%.2f\n", len0, len1)
+        printf("2. slice<i64>: mid.len=%llu (sum=%lld) | inner.len=%llu (sum=%lld)\n",
+               mid.len as u64, s1, inner.len as u64, s2)
+        printf("3. std/str   : starts_nx=%d | contains_univ=%d | trimmed=",
+               starts_nx as i32, has_univ as i32)
+    }
+    clean.println()
+    sb.as_str().println()
+    return 0
+}

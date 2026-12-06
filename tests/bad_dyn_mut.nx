@@ -1,0 +1,23 @@
+trait Counter {
+    fn get(self) -> i64
+    fn inc(mut self)
+}
+
+struct Val {
+    n: i64
+}
+
+impl Counter for Val {
+    fn get(self) -> i64 { return self.n }
+    fn inc(mut self) { self.n += 1 }
+}
+
+fn bad_call(c: &dyn Counter) {
+    c.inc()
+}
+
+fn main() -> i32 {
+    let v = Val { n: 1 }
+    bad_call(&v)
+    return 0
+}

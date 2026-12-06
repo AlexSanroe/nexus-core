@@ -1,0 +1,14 @@
+// Bare-Metal x86_64 Freestanding OS Kernel (Zero stdlib, Zero GC)
+
+fn vga_write(row: usize, col: usize, ch: u8, attr: u8) {
+    unsafe {
+        let vga = 0xB8000 as ptr<u16>
+        let cell: u16 = (ch as u16) | ((attr as u16) << 8)
+        vga[row * 80 + col] = cell
+    }
+}
+
+fn kernel_main() {
+    vga_write(0, 0, 78, 15) // 'N'
+    vga_write(0, 1, 88, 15) // 'X'
+}

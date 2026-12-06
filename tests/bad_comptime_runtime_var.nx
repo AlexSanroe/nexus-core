@@ -1,0 +1,5 @@
+fn main() -> i32 {
+    let runtime_x: i64 = 10
+    let y: i64 = comptime { runtime_x + 5 }
+    return y as i32
+}

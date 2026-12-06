@@ -1,0 +1,421 @@
+// ============================================================================
+// selfhost/dbg_emit.nx -- DWARF-4 Line/Info/Abbrev & ELF64 Symtab Emitter
+// ============================================================================
+import "ir_opt.nx"
+
+struct ShDbgLine {
+    code_off: u64
+    line: i32
+}
+
+struct ShDbgFunc {
+    name: Str
+    code_off: u64
+    code_size: u64
+}
+
+const SH_MREL_FN: i32   = 0
+const SH_MREL_STR: i32  = 1
+const SH_MREL_GLOB: i32 = 2
+
+struct ShMachReloc {
+    patch_off: usize
+    kind: i32
+    index: usize
+}
+
+struct ShMachRawImg {
+    code: ByteBuf
+    rodata: ByteBuf
+    data: ByteBuf
+    fn_offs: Vec<usize>
+    str_offs: Vec<usize>
+    glob_offs: Vec<usize>
+    rels: Vec<ShMachReloc>
+    dbg_funcs: Vec<ShDbgFunc>
+    dbg_lines: Vec<ShDbgLine>
+}
+
+fn sh_raw_img_new() -> ShMachRawImg {
+    return ShMachRawImg {
+        code: bb_new(4096),
+        rodata: bb_new(512),
+        data: bb_new(512),
+        fn_offs: Vec<usize>::new(64),
+        str_offs: Vec<usize>::new(32),
+        glob_offs: Vec<usize>::new(32),
+        rels: Vec<ShMachReloc>::new(256),
+        dbg_funcs: Vec<ShDbgFunc>::new(64),
+        dbg_lines: Vec<ShDbgLine>::new(512)
+    }
+}
+
+fn sh_raw_img_free(img: ptr<ShMachRawImg>) {
+    unsafe {
+        bb_free(&img.code)
+        bb_free(&img.rodata)
+        bb_free(&img.data)
+        img.fn_offs.free()
+        img.str_offs.free()
+        img.glob_offs.free()
+        img.rels.free()
+        img.dbg_funcs.free()
+        img.dbg_lines.free()
+    }
+}
+
+fn sh_bb_patch_u32(b: ptr<ByteBuf>, off: usize, v: u32) {
+    bb_patch_i32(b, off, v as i32)
+}
+
+fn sh_uleb128(b: ptr<ByteBuf>, val_in: u64) {
+    let mut v: u64 = val_in
+    while true {
+        let mut bt: u8 = (v & 0x7F) as u8
+        v = v >> 7
+        if v != 0 { bt = (bt | 0x80) as u8 }
+        bb_u8(b, bt)
+        if v == 0 { break }
+    }
+}
+
+fn sh_sleb128(b: ptr<ByteBuf>, val_in: i64) {
+    let mut v: i64 = val_in
+    let mut more: bool = true
+    while more {
+        let mut bt: u8 = (v & 0x7F) as u8
+        v = v >> 7
+        let sign: bool = (bt & 0x40) != 0
+        if (v == 0 && !sign) || (v == -1 && sign) {
+            more = false
+        } else {
+            bt = (bt | 0x80) as u8
+        }
+        bb_u8(b, bt)
+    }
+}
+
+fn sh_strtab_add(st: ptr<ByteBuf>, s: Str) -> u32 {
+    let off: u32 = bb_len(st) as u32
+    bb_str0(st, s)
+    return off
+}
+
+fn sh_dbg_push_line(lines: ptr<Vec<ShDbgLine> >, code_off: u64, line: i32) {
+    if line <= 0 { return }
+    unsafe {
+        let n = lines.count()
+        if n > 0 {
+            let last = lines.get(n - 1)
+            if last.line == line { return }
+            if last.code_off == code_off {
+                lines.set(n - 1, ShDbgLine { code_off: code_off, line: line })
+                return
+            }
+        }
+        lines.push(ShDbgLine { code_off: code_off, line: line })
+    }
+}
+
+fn sh_dbg_basename(p: ptr<MemPool>, s: Str) -> Str {
+    if s.len() == 0 { return Str::from_cstr("module.nx") }
+    let mut last_sep: i64 = -1
+    let mut i: usize = 0
+    while i < s.len() {
+        let c = s.at(i)
+        if c == '/' || c == '\\' { last_sep = i as i64 }
+        i += 1
+    }
+    if last_sep < 0 { return s }
+    let start: usize = (last_sep + 1) as usize
+    if start >= s.len() { return Str::from_cstr("module.nx") }
+    let n: usize = s.len() - start
+    unsafe {
+        let buf: ptr<u8> = pool_alloc(p, n + 1, 1) as ptr<u8>
+        let mut j: usize = 0
+        while j < n { buf[j] = s.at(start + j); j += 1 }
+        buf[n] = 0
+        return Str { bytes: buf[0..n] }
+    }
+}
+
+fn sh_build_dwarf4(p: ptr<MemPool>, src_path: Str, text_va: u64, text_size: u64,
+                   lines: ptr<Vec<ShDbgLine> >, funcs: ptr<Vec<ShDbgFunc> >,
+                   min_insn_len: u8,
+                   out_abbrev: ptr<ByteBuf>, out_info: ptr<ByteBuf>, out_line: ptr<ByteBuf>) {
+    let mut mil: u8 = min_insn_len
+    if mil == 0 { mil = 1 }
+    let base = sh_dbg_basename(p, src_path)
+
+    // 1. .debug_abbrev
+    sh_uleb128(out_abbrev, 1); sh_uleb128(out_abbrev, 0x11); bb_u8(out_abbrev, 1)
+    sh_uleb128(out_abbrev, 0x25); sh_uleb128(out_abbrev, 0x08)
+    sh_uleb128(out_abbrev, 0x13); sh_uleb128(out_abbrev, 0x05)
+    sh_uleb128(out_abbrev, 0x03); sh_uleb128(out_abbrev, 0x08)
+    sh_uleb128(out_abbrev, 0x11); sh_uleb128(out_abbrev, 0x01)
+    sh_uleb128(out_abbrev, 0x12); sh_uleb128(out_abbrev, 0x07)
+    sh_uleb128(out_abbrev, 0x10); sh_uleb128(out_abbrev, 0x17)
+    bb_u8(out_abbrev, 0); bb_u8(out_abbrev, 0)
+
+    sh_uleb128(out_abbrev, 2); sh_uleb128(out_abbrev, 0x2E); bb_u8(out_abbrev, 0)
+    sh_uleb128(out_abbrev, 0x03); sh_uleb128(out_abbrev, 0x08)
+    sh_uleb128(out_abbrev, 0x11); sh_uleb128(out_abbrev, 0x01)
+    sh_uleb128(out_abbrev, 0x12); sh_uleb128(out_abbrev, 0x07)
+    bb_u8(out_abbrev, 0); bb_u8(out_abbrev, 0)
+    bb_u8(out_abbrev, 0)
+
+    // 2. .debug_info
+    let info_len_off = bb_len(out_info)
+    bb_u32(out_info, 0)
+    bb_u16(out_info, 4)
+    bb_u32(out_info, 0)
+    bb_u8(out_info, 8)
+
+    sh_uleb128(out_info, 1)
+    bb_str0(out_info, Str::from_cstr("nexus_self 2.0"))
+    bb_u16(out_info, 0x000C)
+    bb_str0(out_info, base)
+    bb_u64(out_info, text_va)
+    bb_u64(out_info, text_size)
+    bb_u32(out_info, 0)
+
+    unsafe {
+        let mut fi: usize = 0
+        while fi < funcs.count() {
+            let fn_s = funcs.get(fi)
+            sh_uleb128(out_info, 2)
+            bb_str0(out_info, fn_s.name)
+            bb_u64(out_info, text_va + fn_s.code_off)
+            let mut fsz = fn_s.code_size
+            if fsz == 0 { fsz = 1 }
+            bb_u64(out_info, fsz)
+            fi += 1
+        }
+    }
+    bb_u8(out_info, 0)
+    sh_bb_patch_u32(out_info, info_len_off, (bb_len(out_info) - info_len_off - 4) as u32)
+
+    // 3. .debug_line
+    let line_len_off = bb_len(out_line)
+    bb_u32(out_line, 0)
+    bb_u16(out_line, 4)
+    let hdr_len_off = bb_len(out_line)
+    bb_u32(out_line, 0)
+    let hdr_body_start = bb_len(out_line)
+
+    bb_u8(out_line, mil)
+    bb_u8(out_line, 1)
+    bb_u8(out_line, 1)
+    bb_u8(out_line, (-5 as i8) as u8)
+    bb_u8(out_line, 14)
+    bb_u8(out_line, 13)
+    bb_u8(out_line, 0); bb_u8(out_line, 1); bb_u8(out_line, 1); bb_u8(out_line, 1)
+    bb_u8(out_line, 1); bb_u8(out_line, 0); bb_u8(out_line, 0); bb_u8(out_line, 0)
+    bb_u8(out_line, 1); bb_u8(out_line, 0); bb_u8(out_line, 0); bb_u8(out_line, 1)
+    bb_u8(out_line, 0)
+    bb_str0(out_line, base)
+    sh_uleb128(out_line, 0); sh_uleb128(out_line, 0); sh_uleb128(out_line, 0)
+    bb_u8(out_line, 0)
+
+    sh_bb_patch_u32(out_line, hdr_len_off, (bb_len(out_line) - hdr_body_start) as u32)
+
+    unsafe {
+        let lcnt = lines.count()
+        let mut start_va: u64 = text_va
+        if lcnt > 0 { start_va = text_va + lines.get(0).code_off }
+        bb_u8(out_line, 0); sh_uleb128(out_line, 9); bb_u8(out_line, 2); bb_u64(out_line, start_va)
+
+        let mut cur_va: u64 = start_va
+        let mut cur_line: i64 = 1
+        let mut li: usize = 0
+        while li < lcnt {
+            let rec = lines.get(li)
+            let va: u64 = text_va + rec.code_off
+            if va >= cur_va {
+                let dpc: u64 = (va - cur_va) / (mil as u64)
+                let dln: i64 = (rec.line as i64) - cur_line
+                if !(dpc == 0 && dln == 0 && li > 0) {
+                    if dpc > 0 {
+                        bb_u8(out_line, 2)
+                        sh_uleb128(out_line, dpc)
+                        cur_va += dpc * (mil as u64)
+                    }
+                    if dln != 0 {
+                        bb_u8(out_line, 3)
+                        sh_sleb128(out_line, dln)
+                        cur_line += dln
+                    }
+                    bb_u8(out_line, 1)
+                }
+            }
+            li += 1
+        }
+        if lcnt == 0 { bb_u8(out_line, 1) }
+
+        let mut esz: u64 = text_size
+        if esz == 0 { esz = mil as u64 }
+        let end_va: u64 = text_va + esz
+        if end_va > cur_va {
+            let dpc: u64 = (end_va - cur_va) / (mil as u64)
+            if dpc > 0 { bb_u8(out_line, 2); sh_uleb128(out_line, dpc) }
+        }
+        bb_u8(out_line, 0); sh_uleb128(out_line, 1); bb_u8(out_line, 1)
+        sh_bb_patch_u32(out_line, line_len_off, (bb_len(out_line) - line_len_off - 4) as u32)
+    }
+}
+
+fn sh_add_elf_shdr(b: ptr<ByteBuf>, name_off: u32, sh_type: u32, flags: u64,
+                   addr: u64, off: u64, size: u64,
+                   link: u32, info: u32, align: u64, entsize: u64) {
+    bb_u32(b, name_off)
+    bb_u32(b, sh_type)
+    bb_u64(b, flags)
+    bb_u64(b, addr)
+    bb_u64(b, off)
+    bb_u64(b, size)
+    bb_u32(b, link)
+    bb_u32(b, info)
+    bb_u64(b, align)
+    bb_u64(b, entsize)
+}
+
+fn sh_write_elf64_file(p: ptr<MemPool>, src_path: Str, img: ptr<ShMachRawImg>, out_path: ptr<u8>, debug_info: bool) -> bool {
+    let BASE_VA: u64  = 0x400000
+    let TEXT_OFF: u64 = 0x1000
+    let TEXT_VA: u64  = BASE_VA + TEXT_OFF
+
+    unsafe {
+        let raw_code_size: u64 = bb_len(&img.code) as u64
+        bb_align(&img.code, 16)
+        let ro_in_text: u64 = bb_len(&img.code) as u64
+        let ro_off: u64     = TEXT_OFF + ro_in_text
+        let ro_va: u64      = TEXT_VA + ro_in_text
+        let rx_size: u64    = ro_in_text + (bb_len(&img.rodata) as u64)
+
+        let data_off: u64   = nx_align_up((TEXT_OFF + rx_size) as usize, 0x1000) as u64
+        let data_va: u64    = BASE_VA + data_off
+
+        let mut i: usize = 0
+        while i < img.rels.count() {
+            let rl = img.rels.get(i)
+            let mut tgt_va: u64 = 0
+            if rl.kind == SH_MREL_FN        { tgt_va = TEXT_VA + (img.fn_offs.get(rl.index) as u64) }
+            else if rl.kind == SH_MREL_STR  { tgt_va = ro_va + (img.str_offs.get(rl.index) as u64) }
+            else if rl.kind == SH_MREL_GLOB { tgt_va = data_va + (img.glob_offs.get(rl.index) as u64) }
+            let next_rip: u64 = TEXT_VA + (rl.patch_off as u64) + 4
+            bb_patch_i32(&img.code, rl.patch_off, ((tgt_va as i64) - (next_rip as i64)) as i32)
+            i += 1
+        }
+
+        let mut strtab = bb_new(256)
+        let mut symtab = bb_new(256)
+        bb_u8(&strtab, 0)
+        bb_zeros(&symtab, 24)
+        let mut si: usize = 0
+        while si < img.dbg_funcs.count() {
+            let fn_s = img.dbg_funcs.get(si)
+            let nm = sh_strtab_add(&strtab, fn_s.name)
+            bb_u32(&symtab, nm)
+            bb_u8(&symtab, 0x12)
+            bb_u8(&symtab, 0)
+            bb_u16(&symtab, 1)
+            bb_u64(&symtab, TEXT_VA + fn_s.code_off)
+            bb_u64(&symtab, fn_s.code_size)
+            si += 1
+        }
+
+        let mut dbg_abbrev = bb_new(64)
+        let mut dbg_info = bb_new(256)
+        let mut dbg_line = bb_new(256)
+        if debug_info {
+            sh_build_dwarf4(p, src_path, TEXT_VA, raw_code_size, &img.dbg_lines, &img.dbg_funcs, 1,
+                            &dbg_abbrev, &dbg_info, &dbg_line)
+        }
+
+        let mut shstrtab = bb_new(128)
+        bb_u8(&shstrtab, 0)
+        let sh_text = sh_strtab_add(&shstrtab, Str::from_cstr(".text"))
+        let sh_ro   = sh_strtab_add(&shstrtab, Str::from_cstr(".rodata"))
+        let sh_data = sh_strtab_add(&shstrtab, Str::from_cstr(".data"))
+        let sh_sym  = sh_strtab_add(&shstrtab, Str::from_cstr(".symtab"))
+        let sh_str  = sh_strtab_add(&shstrtab, Str::from_cstr(".strtab"))
+        let mut sh_da: u32 = 0
+        let mut sh_di: u32 = 0
+        let mut sh_dl: u32 = 0
+        if debug_info {
+            sh_da = sh_strtab_add(&shstrtab, Str::from_cstr(".debug_abbrev"))
+            sh_di = sh_strtab_add(&shstrtab, Str::from_cstr(".debug_info"))
+            sh_dl = sh_strtab_add(&shstrtab, Str::from_cstr(".debug_line"))
+        }
+        let sh_shstr = sh_strtab_add(&shstrtab, Str::from_cstr(".shstrtab"))
+
+        let mut e_shnum: u16 = 7
+        if debug_info { e_shnum = 10 }
+        let e_shstrndx: u16 = e_shnum - 1
+
+        let mut elf = bb_new((data_off as usize) + bb_len(&img.data) + 2048)
+        bb_u8(&elf, 0x7F); bb_u8(&elf, 'E'); bb_u8(&elf, 'L'); bb_u8(&elf, 'F')
+        bb_u8(&elf, 2); bb_u8(&elf, 1); bb_u8(&elf, 1); bb_zeros(&elf, 9)
+        bb_u16(&elf, 2); bb_u16(&elf, 62); bb_u32(&elf, 1)
+        bb_u64(&elf, TEXT_VA); bb_u64(&elf, 64)
+        let shoff_patch = bb_len(&elf)
+        bb_u64(&elf, 0); bb_u32(&elf, 0)
+        bb_u16(&elf, 64); bb_u16(&elf, 56); bb_u16(&elf, 2)
+        bb_u16(&elf, 64); bb_u16(&elf, e_shnum); bb_u16(&elf, e_shstrndx)
+
+        // PHDR 0: RX
+        bb_u32(&elf, 1); bb_u32(&elf, 5)
+        bb_u64(&elf, TEXT_OFF); bb_u64(&elf, TEXT_VA); bb_u64(&elf, TEXT_VA)
+        bb_u64(&elf, rx_size); bb_u64(&elf, rx_size); bb_u64(&elf, 0x1000)
+
+        // PHDR 1: RW
+        bb_u32(&elf, 1); bb_u32(&elf, 6)
+        bb_u64(&elf, data_off); bb_u64(&elf, data_va); bb_u64(&elf, data_va)
+        bb_u64(&elf, bb_len(&img.data) as u64); bb_u64(&elf, bb_len(&img.data) as u64); bb_u64(&elf, 0x1000)
+
+        bb_align(&elf, 0x1000)
+        bb_append_buf(&elf, &img.code)
+        bb_append_buf(&elf, &img.rodata)
+        bb_align(&elf, 0x1000)
+        bb_append_buf(&elf, &img.data)
+
+        bb_align(&elf, 8)
+        let sym_off: u64 = bb_len(&elf) as u64
+        bb_append_buf(&elf, &symtab)
+        let str_off: u64 = bb_len(&elf) as u64
+        bb_append_buf(&elf, &strtab)
+
+        let mut da_off: u64 = 0
+        let mut di_off: u64 = 0
+        let mut dl_off: u64 = 0
+        if debug_info {
+            da_off = bb_len(&elf) as u64; bb_append_buf(&elf, &dbg_abbrev)
+            di_off = bb_len(&elf) as u64; bb_append_buf(&elf, &dbg_info)
+            dl_off = bb_len(&elf) as u64; bb_append_buf(&elf, &dbg_line)
+        }
+        let shstr_off: u64 = bb_len(&elf) as u64
+        bb_append_buf(&elf, &shstrtab)
+
+        bb_align(&elf, 8)
+        let shoff: u64 = bb_len(&elf) as u64
+        bb_patch_u64(&elf, shoff_patch, shoff)
+
+        sh_add_elf_shdr(&elf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        sh_add_elf_shdr(&elf, sh_text, 1, 6, TEXT_VA, TEXT_OFF, raw_code_size, 0, 0, 16, 0)
+        sh_add_elf_shdr(&elf, sh_ro, 1, 2, ro_va, ro_off, bb_len(&img.rodata) as u64, 0, 0, 4, 0)
+        sh_add_elf_shdr(&elf, sh_data, 1, 3, data_va, data_off, bb_len(&img.data) as u64, 0, 0, 8, 0)
+        sh_add_elf_shdr(&elf, sh_sym, 2, 0, 0, sym_off, bb_len(&symtab) as u64, 5, 1, 8, 24)
+        sh_add_elf_shdr(&elf, sh_str, 3, 0, 0, str_off, bb_len(&strtab) as u64, 0, 0, 1, 0)
+        if debug_info {
+            sh_add_elf_shdr(&elf, sh_da, 1, 0, 0, da_off, bb_len(&dbg_abbrev) as u64, 0, 0, 1, 0)
+            sh_add_elf_shdr(&elf, sh_di, 1, 0, 0, di_off, bb_len(&dbg_info) as u64, 0, 0, 1, 0)
+            sh_add_elf_shdr(&elf, sh_dl, 1, 0, 0, dl_off, bb_len(&dbg_line) as u64, 0, 0, 1, 0)
+        }
+        sh_add_elf_shdr(&elf, sh_shstr, 3, 0, 0, shstr_off, bb_len(&shstrtab) as u64, 0, 0, 1, 0)
+
+        let ok = bb_write_file(&elf, out_path)
+        bb_free(&elf); bb_free(&strtab); bb_free(&symtab)
+        bb_free(&dbg_abbrev); bb_free(&dbg_info); bb_free(&dbg_line); bb_free(&shstrtab)
+        return ok
+    }
+}

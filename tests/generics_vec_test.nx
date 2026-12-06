@@ -1,0 +1,45 @@
+import "std/vec"
+import "std/test"
+
+struct Vec2 {
+    x: f64
+    y: f64
+}
+
+struct Pair<A, B> {
+    first: A
+    second: B
+}
+
+impl Pair<A, B> {
+    fn make(a: A, b: B) -> Pair<A, B> {
+        return Pair<A, B> { first: a, second: b }
+    }
+}
+
+fn main() -> i32 {
+    let mut vi = Vec<i64>::new(2)
+    defer vi.free()
+    for i in 1..21 { vi.push(i) }
+    assert_eq_u64(vi.count() as u64, 20, "Vec<i64> count after auto-growth")
+    assert_eq_i64(vi.pop(), 20, "Vec<i64> pop")
+    vi.set(0, 100)
+    assert_eq_i64(vi.get(0), 100, "Vec<i64> set/get")
+
+    let sl = vi.as_slice()
+    assert_eq_u64(sl.len as u64, 19, "Vec<i64> as_slice len")
+
+    let mut vp = Vec<Vec2>::new(2)
+    defer vp.free()
+    vp.push(Vec2 { x: 1.5, y: 2.5 })
+    vp.push(Vec2 { x: 3.5, y: 4.5 })
+    vp.push(Vec2 { x: 9.0, y: 12.0 })
+    let last = vp.get(2)
+    assert_near_f64(last.x + last.y, 21.0, 0.0001, "Vec<Vec2> element")
+
+    let pr = Pair<i64, f64>::make(77, 2.71828)
+    assert_eq_i64(pr.first, 77, "Pair.first")
+    assert_near_f64(pr.second, 2.71828, 0.0001, "Pair.second")
+    assert_eq_u64(sizeof(Pair<i64, f64>) as u64, 16, "sizeof(Pair<i64,f64>)")
+    return 0
+}

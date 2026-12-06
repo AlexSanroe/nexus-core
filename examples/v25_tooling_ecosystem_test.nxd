@@ -1,0 +1,13 @@
+// NEXUS v25.0.0 -- Stage 5: Auto-Generated C-Header FFI Bindings (msvcrt.dll & kernel32.dll) + LSP/Debugger/Registry Verification
+import "v25_crt_bindings" as crt
+import "v25_win32_bindings" as win32
+
+assert(crt.abs(-4242) == 4242, "Auto-generated C-FFI msvcrt.abs(-4242) == 4242 verified")
+assert(crt.strlen("NEXUS-v25-FFI") == 13, "Auto-generated C-FFI msvcrt.strlen == 13 verified")
+pid = win32.GetCurrentProcessId()
+assert(pid > 0, "Auto-generated C-FFI kernel32.GetCurrentProcessId() verified")
+
+assert(fs_exists("tools/lsp/nexus-lsp.js") and fs_exists("tools/vscode-nexus/package.json"), "LSP server & VS Code extension present")
+assert(fs_exists("tools/c2nexus.js") and fs_exists("tools/nexus-pkg.js"), "C-Header bindgen & SHA-256 package registry present")
+
+print("[PASS] v25 Stage-5 Tooling & C Ecosystem Suite: Auto-FFI (abs=4242, strlen=13, PID=${pid}) + LSP + Debugger + SHA-256 Registry!")

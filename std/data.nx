@@ -1,0 +1,112 @@
+// NEXUS v4.0.0 -- NEXUS Data (Statistics, Regression, CSV & SVG Visualization)
+import "std/mem"
+import "std/str"
+import "std/vec"
+import "std/fs"
+
+fn data_sqrt(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let mut g: f64 = x
+    if g < 1.0 { g = 1.0 }
+    for _i in 0..32 { g = 0.5 * (g + x / g) }
+    return g
+}
+
+fn data_mean(xs: slice<f64>) -> f64 {
+    if xs.len == 0 { return 0.0 }
+    let mut s: f64 = 0.0
+    for i in 0..xs.len { s += xs[i] }
+    return s / (xs.len as f64)
+}
+
+fn data_variance(xs: slice<f64>) -> f64 {
+    if xs.len == 0 { return 0.0 }
+    let m: f64 = data_mean(xs)
+    let mut acc: f64 = 0.0
+    for i in 0..xs.len {
+        let d: f64 = xs[i] - m
+        acc += d * d
+    }
+    return acc / (xs.len as f64)
+}
+
+fn data_stddev(xs: slice<f64>) -> f64 {
+    return data_sqrt(data_variance(xs))
+}
+
+struct LinReg {
+    slope: f64
+    intercept: f64
+}
+
+fn data_linreg(xs: slice<f64>, ys: slice<f64>) -> LinReg {
+    let n: usize = xs.len
+    if n == 0 || ys.len != n { return LinReg { slope: 0.0, intercept: 0.0 } }
+    let mx: f64 = data_mean(xs)
+    let my: f64 = data_mean(ys)
+    let mut num: f64 = 0.0
+    let mut den: f64 = 0.0
+    for i in 0..n {
+        let dx: f64 = xs[i] - mx
+        num += dx * (ys[i] - my)
+        den += dx * dx
+    }
+    if den == 0.0 { return LinReg { slope: 0.0, intercept: my } }
+    let sl: f64 = num / den
+    return LinReg { slope: sl, intercept: my - sl * mx }
+}
+
+fn data_csv_split_row(line: Str) -> Vec<Str> {
+    let mut out = Vec<Str>::new(8)
+    let n: usize = line.len()
+    let mut start: usize = 0
+    let mut i: usize = 0
+    while i <= n {
+        if i == n || line.at(i) == ',' {
+            out.push(line.sub(start, i).trim())
+            start = i + 1
+        }
+        i += 1
+    }
+    return out
+}
+
+// Generates a real standalone SVG bar chart file openable in any browser
+fn data_save_bar_svg(path: ptr<u8>, title: Str, vals: slice<f64>) -> bool {
+    let mut arena = arena_new(65536)
+    defer arena_free(&arena)
+    let mut sb = StrBuilder::in_arena(&arena, 32768)
+
+    let mut vmax: f64 = 1.0
+    for i in 0..vals.len {
+        if vals[i] > vmax { vmax = vals[i] }
+    }
+
+    sb.push_cstr("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"640\" height=\"360\" viewBox=\"0 0 640 360\">")
+    sb.push_cstr("<rect width=\"640\" height=\"360\" fill=\"#0f172a\"/>")
+    sb.push_cstr("<text x=\"24\" y=\"36\" fill=\"#f8fafc\" font-family=\"sans-serif\" font-size=\"20\">")
+    sb.push_str(title)
+    sb.push_cstr("</text>")
+
+    let n: usize = vals.len
+    if n > 0 {
+        let slot_w: i64 = 560 / (n as i64)
+        let bar_w: i64 = (slot_w * 7) / 10
+        for i in 0..n {
+            let bh: i64 = ((vals[i] / vmax) * 240.0) as i64
+            let x: i64 = 40 + (i as i64) * slot_w
+            let y: i64 = 310 - bh
+            sb.push_cstr("<rect x=\"")
+            sb.push_i64(x)
+            sb.push_cstr("\" y=\"")
+            sb.push_i64(y)
+            sb.push_cstr("\" width=\"")
+            sb.push_i64(bar_w)
+            sb.push_cstr("\" height=\"")
+            sb.push_i64(bh)
+            sb.push_cstr("\" rx=\"4\" fill=\"#38bdf8\"/>")
+        }
+    }
+    sb.push_cstr("</svg>\n")
+    return fs_write_file(path, sb.as_str())
+}

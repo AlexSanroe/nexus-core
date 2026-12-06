@@ -1,0 +1,97 @@
+import "std/test"
+
+struct Point {
+    x: i64
+    y: i64
+}
+
+impl Point {
+    fn sum(self) -> i64 { return self.x + self.y }
+    fn shift(mut self, dx: i64, dy: i64) {
+        self.x += dx
+        self.y += dy
+    }
+}
+
+struct OwnedRes {
+    val: i64
+}
+
+impl OwnedRes {
+    fn drop(mut self) {
+        self.val = 0
+    }
+}
+
+fn consume_res(r: OwnedRes) -> i64 {
+    return r.val
+}
+
+fn read_two(a: &i64, b: &i64) -> i64 {
+    return *a + *b
+}
+
+fn add_mut(dst: &mut i64, delta: i64) {
+    *dst += delta
+}
+
+fn id_ref(r: &i64) -> &i64 {
+    return r
+}
+
+fn main() -> i32 {
+    // 1. Multiple simultaneous shared borrows & two shared args in call
+    let mut a: i64 = 10
+    {
+        let r1: &i64 = &a
+        let r2: &i64 = &a
+        assert_eq_i64(read_two(r1, r2), 20, "two simultaneous immutable borrows")
+    }
+
+    // 2. Scoped &mut borrow releases cleanly on block exit, then mutates/re-borrows
+    {
+        let rm: &mut i64 = &mut a
+        *rm += 5
+    }
+    a += 3
+    assert_eq_i64(a, 18, "mutation allowed after scoped mut borrow ends")
+
+    // 3. Safe covariant downgrade &mut T -> &T
+    let mut p = Point { x: 3, y: 4 }
+    {
+        let rm_p: &mut Point = &mut p
+        rm_p.x += 7
+        rm_p.shift(1, 2)
+    }
+    assert_eq_i64(p.sum(), 17, "field write & mut method through &mut without unsafe")
+    assert_eq_i64(read_two(&mut a, &p.y), 24, "covariant &mut T -> &T call argument")
+
+    // 4. Rebinding mutable ref releases old borrow target
+    let mut x: i64 = 100
+    let mut y: i64 = 200
+    {
+        let mut ref_var: &mut i64 = &mut x
+        *ref_var += 1
+        ref_var = &mut y
+        *ref_var += 2
+        x += 9
+        assert_eq_i64(x, 110, "old target mutable once ref rebound")
+    }
+    assert_eq_i64(y, 202, "rebound target modified cleanly")
+
+    // 5. Caller-propagated reference return + borrow release before move of owned RAII struct
+    let out_r: &i64 = id_ref(&x)
+    assert_eq_i64(*out_r, 110, "lifetime-safe return of parameter ref")
+
+    let res = OwnedRes { val: 77 }
+    {
+        let rr: &OwnedRes = &res
+        assert_eq_i64(rr.val, 77, "shared ref field read on owned struct")
+    }
+    assert_eq_i64(consume_res(res), 77, "owned struct movable after borrow scope ends")
+
+    let mut acc: i64 = 5
+    add_mut(&mut acc, 37)
+    assert_eq_i64(acc, 42, "add_mut via &mut")
+    return 0
+}

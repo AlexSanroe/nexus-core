@@ -1,0 +1,73 @@
+import "std/str"
+import "std/test"
+
+// Top-level global mutable & immutable variables
+let mut G_HITS: i64 = 10
+let G_OFFSET: i64 = 5
+
+// Concrete tagged union (sum type with payloads)
+enum Shape {
+    Empty
+    Circle(f64)
+    Square(i64)
+}
+
+// Generic tagged union (monomorphized sum type!)
+enum Maybe<T> {
+    None
+    Some(T)
+}
+
+fn shape_score(s: Shape) -> f64 {
+    match s {
+        Shape::Empty => return 0.0
+        Shape::Circle(r) => return 3.0 * r * r
+        Shape::Square(side) => return (side * side) as f64
+        _ => return -1.0
+    }
+}
+
+fn bump_global(delta: i64) -> i64 {
+    G_HITS += delta
+    return G_HITS + G_OFFSET
+}
+
+fn unwrap_maybe_i64(m: Maybe<i64>, fallback: i64) -> i64 {
+    match m {
+        Maybe<i64>::Some(v) => return v
+        Maybe<i64>::None => return fallback
+        _ => return fallback
+    }
+}
+
+fn main() -> i32 {
+    // 1. Global mut & immutability
+    assert_eq_i64(G_HITS, 10, "initial global mut")
+    assert_eq_i64(bump_global(32), 47, "mutated global + immutable global")
+    assert_eq_i64(G_HITS, 42, "global persisted across calls")
+
+    // 2. Concrete tagged union + match payload destructuring
+    let s0 = Shape::Empty
+    let s1 = Shape::Circle(4.0)
+    let s2 = Shape::Square(9)
+    assert_near_f64(shape_score(s0), 0.0, 0.0001, "Shape::Empty")
+    assert_near_f64(shape_score(s1), 48.0, 0.0001, "Shape::Circle(4.0)")
+    assert_near_f64(shape_score(s2), 81.0, 0.0001, "Shape::Square(9)")
+
+    // 3. Generic tagged union Maybe<i64> & Maybe<Str>
+    let m1 = Maybe<i64>::Some(777)
+    let m2 = Maybe<i64>::None
+    assert_eq_i64(unwrap_maybe_i64(m1, -1), 777, "Maybe<i64>::Some destructure")
+    assert_eq_i64(unwrap_maybe_i64(m2, -1), -1, "Maybe<i64>::None destructure")
+
+    let ms = Maybe<Str>::Some(Str::from_cstr("NEXUS_SUM_TYPE"))
+    let mut ok_str: bool = false
+    match ms {
+        Maybe<Str>::Some(txt) => {
+            ok_str = txt.eq(Str::from_cstr("NEXUS_SUM_TYPE"))
+        }
+        Maybe<Str>::None => { ok_str = false }
+    }
+    assert_true(ok_str, "Maybe<Str>::Some destructure")
+    return 0
+}

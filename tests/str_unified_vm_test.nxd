@@ -1,0 +1,44 @@
+// Unified Managed UTF-8 String (.nxd VM Parity & 24-Byte ABI Bridge Verification)
+
+u = "café🚀!"
+assert(len(u) == 10, "byte length matches __NxStr.len == 10")
+assert(str_byte_len(u) == 10, "str_byte_len(u) == 10")
+assert(str_char_len(u) == 6, "str_char_len(u) == 6")
+assert(str_utf8_len(u) == 6, "str_utf8_len(u) == 6")
+
+// Codepoint indexing matches .nx str[i]
+assert(u[0] == "c", "u[0] == c")
+assert(u[3] == "é", "u[3] == é")
+assert(u[4] == "🚀", "u[4] == rocket")
+assert(u[5] == "!", "u[5] == !")
+assert(u[-1] == "!", "u[-1] == !")
+
+// UTF-8 slicing & validation & byte inspection
+assert(str_utf8_slice(u, 2, 5) == "fé🚀", "str_utf8_slice(u, 2, 5)")
+assert(str_utf8_valid(u), "str_utf8_valid(u)")
+assert(str_byte_at(u, 0) == 99, "str_byte_at('c') == 99")
+
+// String query & transform helpers
+s = "  Nexus Lang 2026  "
+t = str_trim(s)
+assert(t == "Nexus Lang 2026", "str_trim")
+assert(str_starts_with(t, "Nexus"), "str_starts_with")
+assert(str_ends_with(t, "2026"), "str_ends_with")
+assert(str_contains(t, "Lang"), "str_contains")
+assert(str_index_of(t, "Lang") == 6, "str_index_of")
+assert(str_lower(t) == "nexus lang 2026", "str_lower")
+assert(str_upper(t) == "NEXUS LANG 2026", "str_upper")
+
+// Ordering & equality & concatenation
+a = "alpha"
+b = "beta"
+assert((a + ":" + b) == "alpha:beta", "concat")
+assert("alpha" < "beta", "str ordering <")
+
+// 24-byte C ABI ({ ptr, len, cap } + 16B [rc, cap] header) roundtrip
+h = str_abi_pack(u)
+assert(str_abi_rc(h) == 1, "initial ABI refcount == 1")
+assert(str_abi_unpack(h) == u, "ABI unpack preserves UTF-8 payload")
+str_abi_free(h)
+
+print("PASS: str_unified_vm_test all checks")

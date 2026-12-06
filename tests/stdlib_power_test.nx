@@ -1,0 +1,99 @@
+import "std/option"
+import "std/map"
+import "std/json"
+import "std/regex"
+import "std/cli"
+import "std/async"
+import "std/test"
+
+struct Counter {
+    val: i64
+    limit: i64
+}
+
+fn count_task(ctx: ptr<void>, step: i64) -> bool {
+    unsafe {
+        let c = ctx as ptr<Counter>
+        c.val += step + 1
+        return step + 1 >= c.limit
+    }
+}
+
+fn safe_div(a: i64, b: i64) -> Result<i64, Str> {
+    if b == 0 { return Result<i64, Str>::err(Str::from_cstr("div_by_zero")) }
+    return Result<i64, Str>::ok(a / b)
+}
+
+fn main() -> i32 {
+    // 1. Option<T> & Result<T, E>
+    let o1 = Option<i64>::some(42)
+    let o2 = Option<i64>::none()
+    assert_true(o1.is_some() && o2.is_none(), "Option some/none")
+    assert_eq_i64(o1.unwrap(), 42, "Option unwrap")
+    assert_eq_i64(o2.unwrap_or(99), 99, "Option unwrap_or")
+
+    let r1 = safe_div(84, 2)
+    let r2 = safe_div(10, 0)
+    assert_true(r1.is_ok() && r2.is_err(), "Result ok/err")
+    assert_eq_i64(r1.unwrap(), 42, "Result unwrap")
+    assert_true(r2.unwrap_err().eq(Str::from_cstr("div_by_zero")), "Result unwrap_err")
+
+    // 2. Generic StrMap<V>
+    let mut sm = StrMap<i64>::new(8)
+    defer sm.free()
+    sm.set(Str::from_cstr("alpha"), 10)
+    sm.set(Str::from_cstr("beta"), 20)
+    sm.set(Str::from_cstr("gamma"), 30)
+    assert_eq_i64(sm.get(Str::from_cstr("beta"), -1), 20, "StrMap get")
+    assert_true(sm.remove(Str::from_cstr("alpha")), "StrMap remove")
+    assert_true(!sm.has(Str::from_cstr("alpha")), "StrMap removed")
+    assert_eq_u64(sm.count() as u64, 2, "StrMap count")
+
+    // 3. JSON Parse + Access + Stringify Round-Trip
+    let mut jpool = JsonPool::new(65536)
+    defer jpool.free()
+    let doc = json_parse(&jpool, Str::from_cstr("{\"lang\":\"NEXUS\",\"ver\":12,\"pi\":3.14,\"ok\":true,\"nums\":[10,20,30]}"))
+    assert_true(doc.has(Str::from_cstr("lang")), "JSON has key")
+    assert_true(doc.get(Str::from_cstr("lang")).as_str().eq(Str::from_cstr("NEXUS")), "JSON str field")
+    assert_eq_i64(doc.get(Str::from_cstr("ver")).as_i64(), 12, "JSON int field")
+    assert_near_f64(doc.get(Str::from_cstr("pi")).as_f64(), 3.14, 0.001, "JSON float field")
+    assert_true(doc.get(Str::from_cstr("ok")).as_bool(), "JSON bool field")
+    let arr = doc.get(Str::from_cstr("nums"))
+    assert_eq_u64(arr.len() as u64, 3, "JSON array len")
+    assert_eq_i64(arr.at(2).as_i64(), 30, "JSON array[2]")
+
+    let re_str = json_stringify(&jpool, doc)
+    let doc2 = json_parse(&jpool, re_str)
+    assert_eq_i64(doc2.get(Str::from_cstr("ver")).as_i64(), 12, "JSON stringify round-trip")
+
+    // 4. Regex Engine
+    assert_true(regex_match(Str::from_cstr("^NEXUS-[0-9]+\\.[0-9]+$"), Str::from_cstr("NEXUS-1.2")), "regex anchored version")
+    assert_true(!regex_match(Str::from_cstr("^NEXUS-[0-9]+$"), Str::from_cstr("NEXUS-abc")), "regex reject non-digits")
+    assert_eq_i64(regex_find(Str::from_cstr("\\d+"), Str::from_cstr("port=8080!")), 5, "regex_find \\d+")
+    assert_true(regex_match(Str::from_cstr("ab+c?d*"), Str::from_cstr("abbb")), "regex quantifiers")
+
+    // 5. CLI Parser (synthetic + live OS)
+    let mut args = CliArgs::parse_line(Str::from_cstr("nexusc build --target wasm --out \"my app.wasm\" -O3"))
+    defer args.free()
+    assert_true(args.has_flag(Str::from_cstr("-O3")), "CLI has_flag")
+    assert_true(args.get_opt(Str::from_cstr("--target"), Str::from_cstr("")).eq(Str::from_cstr("wasm")), "CLI get_opt")
+    assert_true(args.get_opt(Str::from_cstr("--out"), Str::from_cstr("")).eq(Str::from_cstr("my app.wasm")), "CLI quoted opt")
+    let mut os_args = CliArgs::from_os()
+    defer os_args.free()
+    assert_true(os_args.len() >= 1, "CLI from_os")
+
+    // 6. Cooperative Async Executor
+    let mut ex = Executor::new()
+    defer ex.free()
+    let mut c1 = Counter { val: 0, limit: 4 }
+    let mut c2 = Counter { val: 0, limit: 3 }
+    unsafe {
+        ex.spawn(count_task, (&c1) as ptr<void>)
+        ex.spawn(count_task, (&c2) as ptr<void>)
+    }
+    let ticks = ex.run()
+    assert_eq_i64(ticks, 7, "Async cooperative ticks")
+    assert_eq_i64(c1.val, 10, "Async task 1 sum 1+2+3+4")
+    assert_eq_i64(c2.val, 6, "Async task 2 sum 1+2+3")
+    return 0
+}

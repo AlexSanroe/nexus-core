@@ -1,0 +1,8 @@
+_private_secret = 999
+SCALE = 10
+fn helper(x) { return x * SCALE }
+fn compute(x) { return helper(x) + 1 }
+class Counter {
+    fn init(v) { this.v = v }
+    fn bump() { this.v += 1; return this.v }
+}

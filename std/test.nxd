@@ -1,0 +1,118 @@
+// NEXUS Standard Library: std/test -- Native Unit Testing & Micro-Benchmarking Framework
+
+_LAST_ERR = [nil]
+
+fn _abs_val(x) {
+    return x < 0 ? -x : x
+}
+
+fn _fail(label) {
+    _LAST_ERR[0] = label
+    throw label
+}
+
+fn assert_true(cond, msg) {
+    if !cond { _fail(msg ?? "assert_true failed") }
+}
+
+fn assert_false(cond, msg) {
+    if cond { _fail(msg ?? "assert_false failed") }
+}
+
+fn assert_eq(actual, expected, msg) {
+    if actual != expected {
+        label = msg ?? "assert_eq failed"
+        _fail("${label}: expected '${expected}', got '${actual}'")
+    }
+}
+
+fn assert_ne(actual, unexpected, msg) {
+    if actual == unexpected {
+        label = msg ?? "assert_ne failed"
+        _fail("${label}: did not expect '${unexpected}'")
+    }
+}
+
+fn assert_near(actual, expected, eps, msg) {
+    tol = eps ?? 0.000001
+    if _abs_val(actual - expected) > tol {
+        label = msg ?? "assert_near failed"
+        _fail("${label}: expected ${expected} (+/- ${tol}), got ${actual}")
+    }
+}
+
+fn assert_throws(fn_block, msg) {
+    threw = false
+    try {
+        fn_block()
+    } catch e {
+        threw = true
+    }
+    if !threw { _fail(msg ?? "assert_throws failed: expected error") }
+}
+
+class Suite {
+    fn init(name) {
+        this.name = name
+        this.cases = []
+        this.quiet = false
+    }
+
+    fn test(label, fn_body) {
+        list_push(this.cases, { label: label, run: fn_body })
+        return this
+    }
+
+    fn run() {
+        passed = 0
+        failed = 0
+        failures = []
+        t_start = time_ms()
+        i = 0
+        while i < len(this.cases) {
+            c = this.cases[i]
+            _LAST_ERR[0] = nil
+            c0 = time_ms()
+            ok = true
+            err_msg = ""
+            try {
+                c.run()
+            } catch e {
+                ok = false
+                err_msg = (_LAST_ERR[0] != nil) ? _LAST_ERR[0] : str(e)
+            }
+            dt = time_ms() - c0
+            if ok {
+                passed += 1
+                if !this.quiet { print("  [OK]   ${c.label} (${dt} ms)") }
+            } else {
+                failed += 1
+                list_push(failures, { label: c.label, error: err_msg })
+                if !this.quiet { print("  [FAIL] ${c.label}: ${err_msg}") }
+            }
+            i += 1
+        }
+        total_ms = time_ms() - t_start
+        if !this.quiet {
+            print("[SUITE ${this.name}] passed=${passed} failed=${failed} total=${len(this.cases)} time=${total_ms} ms")
+        }
+        return { suite: this.name, passed: passed, failed: failed, total: len(this.cases), ms: total_ms, failures: failures }
+    }
+}
+
+fn suite(name) { return Suite(name) }
+
+fn bench(label, iterations, fn_body) {
+    n = iterations > 0 ? iterations : 1
+    warmup = n > 10 ? 10 : 1
+    w = 0
+    while w < warmup { fn_body(); w += 1 }
+    t0 = time_ms()
+    i = 0
+    while i < n { fn_body(); i += 1 }
+    elapsed = time_ms() - t0
+    per_op_us = (elapsed * 1000.0) / n
+    ops_sec = elapsed > 0.0 ? (n * 1000.0) / elapsed : 0.0
+    print("[BENCH] ${label}: ${n} iters in ${elapsed} ms (${per_op_us} us/op, ${ops_sec} ops/sec)")
+    return { label: label, iterations: n, ms: elapsed, us_per_op: per_op_us, ops_per_sec: ops_sec }
+}

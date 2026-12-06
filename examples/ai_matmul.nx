@@ -1,0 +1,45 @@
+import "std/mem"
+import "std/time"
+import "std/tensor"
+
+extern "C" {
+    fn printf(fmt: ptr<u8>, ...) -> i32
+}
+
+fn main() -> i32 {
+    let mut arena = arena_new(2 * 1024 * 1024)
+    defer arena_free(&arena)
+
+    let n: usize = 256
+    let a = tensor_alloc(&arena, n, n)
+    let b = tensor_alloc(&arena, n, n)
+    let c = tensor_alloc(&arena, n, n)
+
+    tensor_fill_pattern(a, 0.125, -0.5)
+    tensor_fill_pattern(b, 0.0625, -0.25)
+
+    let iters: u64 = 10
+    let t0: u64 = time_ms()
+    let mut r: u64 = 0
+    while r < iters {
+        tensor_matmul(a, b, c)
+        tensor_relu(c)
+        r += 1
+    }
+    let t1: u64 = time_ms()
+    let elapsed_ms: u64 = t1 - t0
+
+    let chk: f64 = tensor_checksum(c)
+    let total_flops: f64 = 2.0 * (n as f64) * (n as f64) * (n as f64) * (iters as f64)
+    let mut gflops: f64 = 0.0
+    if elapsed_ms > 0 {
+        gflops = total_flops / ((elapsed_ms as f64) * 1000000.0)
+    }
+
+    unsafe {
+        printf("NEXUS 0.5.0 Native Tensor Kernel (%llux%llu f32 x %llu runs)\n", n as u64, n as u64, iters)
+        printf("Arena used: %llu / %llu bytes | sizeof(Tensor2D) = %llu bytes\n", arena.offset as u64, arena.cap as u64, sizeof(Tensor2D) as u64)
+        printf("Checksum: %.2f | Elapsed: %llu ms | Throughput: %.2f GFLOPS\n", chk, elapsed_ms, gflops)
+    }
+    return 0
+}

@@ -1,0 +1,49 @@
+// NEXUS 1.0.0 Pre-Release Security & Concurrency Hardening Suite
+
+db = sql_open("build/v26_sqli_test.nxsql")
+sql_exec(db, "CREATE TABLE users (id, username, role)")
+sql_exec(db, "DELETE FROM users")
+sql_exec(db, "INSERT INTO users (id, username, role) VALUES (?, ?, ?)", [1, "admin", "super"])
+sql_exec(db, "INSERT INTO users (id, username, role) VALUES (?, ?, ?)", [2, "alice", "user"])
+
+evil1 = "' OR '1'='1"
+evil2 = "admin'; DELETE FROM users; --"
+r1 = sql_exec(db, "SELECT * FROM users WHERE username = ?", [evil1])
+assert(len(r1) == 0, "SQLi payload 1 returned 0 rows (immune)")
+
+sql_exec(db, "INSERT INTO users (id, username, role) VALUES (?, ?, ?)", [3, evil2, "guest"])
+r2 = sql_exec(db, "SELECT * FROM users WHERE username = ?", [evil2])
+assert(len(r2) == 1 and r2[0].id == 3 and r2[0].username == evil2, "SQLi payload 2 stored & queried verbatim safely")
+assert(sql_exec(db, "SELECT COUNT(*) AS c FROM users")[0].c == 3, "Users table intact (no injected DELETE executed)")
+
+sql_exec(db, "UPDATE users SET role = ? WHERE id = ?", ["verified_user", 2])
+r3 = sql_exec(db, "SELECT * FROM users WHERE username LIKE ?", ["ali%"])
+assert(len(r3) == 1 and r3[0].role == "verified_user", "Parameterized UPDATE & LIKE verified")
+
+wb = "build/v26_mt_wal"
+fs_remove(wb + ".snap"); fs_remove(wb + ".wal")
+W = wal_open(wb)
+
+fn wal_worker(wid) {
+    i = 0
+    while i < 15 {
+        wal_set(W, "w${wid}:k${i}", wid * 100 + i)
+        i += 1
+    }
+    return 15
+}
+
+t1 = spawn(wal_worker, 1)
+t2 = spawn(wal_worker, 2)
+t3 = spawn(wal_worker, 3)
+t4 = spawn(wal_worker, 4)
+assert(await(t1) + await(t2) + await(t3) + await(t4) == 60, "4-thread concurrent WAL writes completed")
+wal_close(W)
+
+W2 = wal_open(wb)
+st = wal_stats(W2)
+assert(st.keys == 60 and st.torn_recovered == 0, "All 60 concurrent WAL frames verified intact on reopen (keys=${st.keys})")
+assert(wal_get(W2, "w1:k0") == 100 and wal_get(W2, "w4:k14") == 414, "Concurrent WAL key integrity exact")
+wal_close(W2)
+
+print("[PASS] v26 Hardening Audit Suite: Parameterized SQL ? (SQLi-Immune) + 4-Core Thread-Safe WAL (60/60 frames intact)!")

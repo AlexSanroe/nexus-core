@@ -1,0 +1,1293 @@
+// NEXUS v10.1.0 -- Production Dynamic Garbage-Collected Runtime
+// Features: Multi-file import, try/catch/throw, JSON codec, String stdlib, Live HTTP Server, AI/ML, 3D, DB, Auto Mark-and-Sweep GC
+import "std/mem"
+import "std/str"
+import "std/vec"
+import "std/fs"
+import "std/cli"
+import "std/math"
+import "std/crypto"
+import "std/ws"
+import "std/engine"
+import "std/gc"
+import "std/simple"
+
+extern "C" { fn system(cmd: ptr<u8>) -> i32 }
+extern "kernel32" { fn GetModuleFileNameA(h: ptr<void>, buf: ptr<u8>, sz: u32) -> u32 }
+extern "kernel32" { fn GetTickCount64() -> u64 }
+extern "user32" { fn MessageBoxExA(hwnd: ptr<void>, text: ptr<u8>, cap: ptr<u8>, typ: u32, lang: u16) -> i32 }
+extern "ws2_32" {
+    fn WSAStartup(ver: u16, data: ptr<u8>) -> i32
+    fn socket(af: i32, typ: i32, proto: i32) -> usize
+    fn setsockopt(s: usize, level: i32, optname: i32, optval: ptr<u8>, optlen: i32) -> i32
+    fn bind(s: usize, addr: ptr<u8>, namelen: i32) -> i32
+    fn listen(s: usize, backlog: i32) -> i32
+    fn accept(s: usize, addr: ptr<u8>, addrlen: ptr<i32>) -> usize
+    fn recv(s: usize, buf: ptr<u8>, len: i32, flags: i32) -> i32
+    fn send(s: usize, buf: ptr<u8>, len: i32, flags: i32) -> i32
+    fn closesocket(s: usize) -> i32
+}
+const DT_EOF: i32 = 0
+const DT_IDENT: i32 = 1
+const DT_INT: i32 = 2
+const DT_FLOAT: i32 = 3
+const DT_STR: i32 = 4
+const DT_FN: i32 = 5
+const DT_VAR: i32 = 6
+const DT_IF: i32 = 7
+const DT_ELSE: i32 = 8
+const DT_WHILE: i32 = 9
+const DT_FOR: i32 = 10
+const DT_IN: i32 = 11
+const DT_RET: i32 = 12
+const DT_TRUE: i32 = 13
+const DT_FALSE: i32 = 14
+const DT_NIL: i32 = 15
+const DT_TRY: i32 = 16
+const DT_CATCH: i32 = 17
+const DT_THROW: i32 = 18
+const DT_IMPORT: i32 = 19
+const DT_LP: i32 = 20
+const DT_RP: i32 = 21
+const DT_LB: i32 = 22
+const DT_RB: i32 = 23
+const DT_LBRK: i32 = 24
+const DT_RBRK: i32 = 25
+const DT_COMMA: i32 = 26
+const DT_COLON: i32 = 27
+const DT_DOT: i32 = 28
+const DT_ASSIGN: i32 = 29
+const DT_PLUSEQ: i32 = 30
+const DT_MINUSEQ: i32 = 31
+const DT_PLUS: i32 = 32
+const DT_MINUS: i32 = 33
+const DT_STAR: i32 = 34
+const DT_SLASH: i32 = 35
+const DT_MOD: i32 = 36
+const DT_EQ: i32 = 37
+const DT_NEQ: i32 = 38
+const DT_LT: i32 = 39
+const DT_LTE: i32 = 40
+const DT_GT: i32 = 41
+const DT_GTE: i32 = 42
+const DT_AND: i32 = 43
+const DT_OR: i32 = 44
+const DT_BANG: i32 = 45
+
+struct DTok { kind: i32, text: Str, ival: i64, fval: f64, line: i64 }
+fn d_alpha(c: u8) -> bool { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+fn d_digit(c: u8) -> bool { return c >= '0' && c <= '9' }
+fn d_alnum(c: u8) -> bool { return d_alpha(c) || d_digit(c) }
+
+fn dyn_lex_raw(src: Str) -> Vec<DTok> {
+    let mut out = Vec<DTok>::new(256)
+    let n: usize = src.len()
+    let mut i: usize = 0
+    let mut line: i64 = 1
+    while i < n {
+        let c: u8 = src.at(i)
+        if c == 10 { line += 1; i += 1 }
+        else if c == 32 || c == 9 || c == 13 || c == ';' { i += 1 }
+        else if (c == '/' && i + 1 < n && src.at(i + 1) == '/') || c == '#' { while i < n && src.at(i) != 10 { i += 1 } }
+        else if c == 34 {
+            i += 1
+            let st: usize = i
+            while i < n && src.at(i) != 34 {
+                if src.at(i) == 10 { line += 1 }
+                if src.at(i) == 92 && i + 1 < n { i += 2 } else { i += 1 }
+            }
+            out.push(DTok { kind: DT_STR, text: src.sub(st, i), ival: 0, fval: 0.0, line: line })
+            if i < n { i += 1 }
+        } else if d_alpha(c) {
+            let st: usize = i
+            while i < n && d_alnum(src.at(i)) { i += 1 }
+            let w = src.sub(st, i)
+            let mut k: i32 = DT_IDENT
+            if w.eq(Str::from_cstr("fn")) || w.eq(Str::from_cstr("def")) { k = DT_FN }
+            else if w.eq(Str::from_cstr("var")) || w.eq(Str::from_cstr("let")) { k = DT_VAR }
+            else if w.eq(Str::from_cstr("if"))     { k = DT_IF }
+            else if w.eq(Str::from_cstr("else"))   { k = DT_ELSE }
+            else if w.eq(Str::from_cstr("while"))  { k = DT_WHILE }
+            else if w.eq(Str::from_cstr("for"))    { k = DT_FOR }
+            else if w.eq(Str::from_cstr("in"))     { k = DT_IN }
+            else if w.eq(Str::from_cstr("return")) { k = DT_RET }
+            else if w.eq(Str::from_cstr("true"))   { k = DT_TRUE }
+            else if w.eq(Str::from_cstr("false"))  { k = DT_FALSE }
+            else if w.eq(Str::from_cstr("nil")) || w.eq(Str::from_cstr("null")) { k = DT_NIL }
+            else if w.eq(Str::from_cstr("try"))    { k = DT_TRY }
+            else if w.eq(Str::from_cstr("catch"))  { k = DT_CATCH }
+            else if w.eq(Str::from_cstr("throw"))  { k = DT_THROW }
+            else if w.eq(Str::from_cstr("import")) { k = DT_IMPORT }
+            else if w.eq(Str::from_cstr("and"))    { k = DT_AND }
+            else if w.eq(Str::from_cstr("or"))     { k = DT_OR }
+            else if w.eq(Str::from_cstr("not"))    { k = DT_BANG }
+            out.push(DTok { kind: k, text: w, ival: 0, fval: 0.0, line: line })
+        } else if d_digit(c) {
+            let st: usize = i
+            let mut iv: i64 = 0
+            while i < n && d_digit(src.at(i)) { iv = iv * 10 + ((src.at(i) - '0') as i64); i += 1 }
+            if i + 1 < n && src.at(i) == '.' && d_digit(src.at(i + 1)) {
+                i += 1
+                let mut fv: f64 = iv as f64
+                let mut div: f64 = 10.0
+                while i < n && d_digit(src.at(i)) { fv += ((src.at(i) - '0') as f64) / div; div = div * 10.0; i += 1 }
+                out.push(DTok { kind: DT_FLOAT, text: src.sub(st, i), ival: iv, fval: fv, line: line })
+            } else {
+                out.push(DTok { kind: DT_INT, text: src.sub(st, i), ival: iv, fval: iv as f64, line: line })
+            }
+        } else if c == '+' && i + 1 < n && src.at(i + 1) == '=' { out.push(DTok { kind: DT_PLUSEQ, text: src.sub(i, i + 2), ival: 0, fval: 0.0, line: line }); i += 2 }
+        else if c == '-' && i + 1 < n && src.at(i + 1) == '='   { out.push(DTok { kind: DT_MINUSEQ, text: src.sub(i, i + 2), ival: 0, fval: 0.0, line: line }); i += 2 }
+        else if c == '=' && i + 1 < n && src.at(i + 1) == '='   { out.push(DTok { kind: DT_EQ, text: src.sub(i, i + 2), ival: 0, fval: 0.0, line: line }); i += 2 }
+        else if c == '!' && i + 1 < n && src.at(i + 1) == '='   { out.push(DTok { kind: DT_NEQ, text: src.sub(i, i + 2), ival: 0, fval: 0.0, line: line }); i += 2 }
+        else if c == '<' && i + 1 < n && src.at(i + 1) == '='   { out.push(DTok { kind: DT_LTE, text: src.sub(i, i + 2), ival: 0, fval: 0.0, line: line }); i += 2 }
+        else if c == '>' && i + 1 < n && src.at(i + 1) == '='   { out.push(DTok { kind: DT_GTE, text: src.sub(i, i + 2), ival: 0, fval: 0.0, line: line }); i += 2 }
+        else if c == '&' && i + 1 < n && src.at(i + 1) == '&'   { out.push(DTok { kind: DT_AND, text: src.sub(i, i + 2), ival: 0, fval: 0.0, line: line }); i += 2 }
+        else if c == '|' && i + 1 < n && src.at(i + 1) == '|'   { out.push(DTok { kind: DT_OR, text: src.sub(i, i + 2), ival: 0, fval: 0.0, line: line }); i += 2 }
+        else {
+            let mut k: i32 = DT_EOF
+            if c == '('      { k = DT_LP }   else if c == ')' { k = DT_RP }
+            else if c == '{' { k = DT_LB }   else if c == '}' { k = DT_RB }
+            else if c == '[' { k = DT_LBRK } else if c == ']' { k = DT_RBRK }
+            else if c == ',' { k = DT_COMMA }else if c == ':' { k = DT_COLON }
+            else if c == '.' { k = DT_DOT }  else if c == '=' { k = DT_ASSIGN }
+            else if c == '+' { k = DT_PLUS } else if c == '-' { k = DT_MINUS }
+            else if c == '*' { k = DT_STAR } else if c == '/' { k = DT_SLASH }
+            else if c == '%' { k = DT_MOD }  else if c == '<' { k = DT_LT }
+            else if c == '>' { k = DT_GT }   else if c == '!' { k = DT_BANG }
+            if k != DT_EOF { out.push(DTok { kind: k, text: src.sub(i, i + 1), ival: 0, fval: 0.0, line: line }) }
+            i += 1
+        }
+    }
+    return out
+}
+
+fn vm_cstr(s: Str) -> ptr<u8> {
+    unsafe {
+        let p = malloc(s.len() + 1) as ptr<u8>
+        let mut i: usize = 0
+        while i < s.len() { p[i] = s.at(i); i += 1 }
+        p[s.len()] = 0
+        return p
+    }
+}
+fn vm_free_cstr(p: ptr<u8>) { unsafe { if p != null { free(p as ptr<void>) } } }
+
+fn dirname_of(p: Str) -> Str {
+    let mut i: i64 = (p.len() as i64) - 1
+    while i >= 0 {
+        let c: u8 = p.at(i as usize)
+        if c == '/' || c == 92 { return p.sub(0, (i as usize) + 1) }
+        i -= 1
+    }
+    return Str::from_cstr("")
+}
+
+fn load_module_tokens(arena: ptr<Arena>, src: Str, base_dir: Str, out: ptr<Vec<DTok>>, seen: ptr<Vec<Str>>) {
+    let mut raw = dyn_lex_raw(src)
+    defer raw.free()
+    let n: usize = raw.count()
+    let mut i: usize = 0
+    unsafe {
+        while i < n {
+            let t = raw.get(i)
+            if t.kind == DT_IMPORT && i + 1 < n && raw.get(i + 1).kind == DT_STR {
+                let rel = raw.get(i + 1).text
+                let mut sb = StrBuilder::in_arena(arena, base_dir.len() + rel.len() + 16)
+                sb.push_str(base_dir); sb.push_str(rel)
+                let mut full = sb.as_str()
+                let pc1 = vm_cstr(full)
+                let mut mod_src = fs_read_file(arena, pc1)
+                vm_free_cstr(pc1)
+                if mod_src.len() == 0 {
+                    full = rel
+                    let pc2 = vm_cstr(rel)
+                    mod_src = fs_read_file(arena, pc2)
+                    vm_free_cstr(pc2)
+                }
+                let mut already: bool = false
+                let mut si: usize = 0
+                while si < seen.count() { if seen.get(si).eq(full) { already = true; break }
+ si += 1 }
+                if !already && mod_src.len() > 0 {
+                    seen.push(full)
+                    load_module_tokens(arena, mod_src, dirname_of(full), out, seen)
+                }
+                i += 2
+            } else {
+                out.push(t)
+                i += 1
+            }
+        }
+    }
+}
+
+struct VarBind { name: Str, root_idx: usize, frame: i64 }
+struct DynFnDef { name: Str, param_tok: usize, param_cnt: usize, body_tok: usize }
+
+struct DynVm {
+    toks: Vec<DTok>
+    pos: usize
+    gc: GcHeap
+    vars: Vec<VarBind>
+    fns: Vec<DynFnDef>
+    gfx: Engine3D
+    cli_list: GcVal
+    frame: i64
+    returning: bool
+    throwing: bool
+    failed: bool
+}
+
+fn vm_peek(vm: ptr<DynVm>) -> DTok { unsafe { return vm.toks.get(vm.pos) } }
+fn vm_adv(vm: ptr<DynVm>) -> DTok {
+    unsafe { let t = vm.toks.get(vm.pos); if t.kind != DT_EOF { vm.pos += 1 }
+ return t }
+}
+fn vm_match(vm: ptr<DynVm>, k: i32) -> bool { if vm_peek(vm).kind == k { vm_adv(vm); return true }
+ return false }
+
+fn vm_skip_block(vm: ptr<DynVm>) {
+    if !vm_match(vm, DT_LB) { return }
+    let mut depth: i64 = 1
+    while depth > 0 && vm_peek(vm).kind != DT_EOF {
+        let t = vm_adv(vm)
+        if t.kind == DT_LB { depth += 1 } else if t.kind == DT_RB { depth -= 1 }
+    }
+}
+
+fn vm_get_var(vm: ptr<DynVm>, name: Str) -> GcVal {
+    unsafe {
+        let mut i: i64 = (vm.vars.count() as i64) - 1
+        while i >= 0 {
+            let vb = vm.vars.get(i as usize)
+            if (vb.frame == vm.frame || vb.frame == 0) && vb.name.eq(name) { return vm.gc.get_root(vb.root_idx) }
+            i -= 1
+        }
+    }
+    return GcVal::nil()
+}
+
+fn vm_set_var(vm: ptr<DynVm>, name: Str, val: GcVal, force_local: bool) {
+    unsafe {
+        let mut i: i64 = (vm.vars.count() as i64) - 1
+        while i >= 0 {
+            let vb = vm.vars.get(i as usize)
+            if vb.name.eq(name) && (vb.frame == vm.frame || (!force_local && vb.frame == 0)) {
+                vm.gc.set_root(vb.root_idx, val); return
+            }
+            i -= 1
+        }
+        let ridx: usize = vm.gc.push_root(val)
+        vm.vars.push(VarBind { name: name, root_idx: ridx, frame: vm.frame })
+    }
+}
+
+fn vm_unescape_str(vm: ptr<DynVm>, raw: Str) -> GcVal {
+    let mut arena = arena_new(raw.len() + 64); defer arena_free(&arena)
+    let mut sb = StrBuilder::in_arena(&arena, raw.len() + 32)
+    let mut i: usize = 0
+    while i < raw.len() {
+        let c: u8 = raw.at(i)
+        if c == 92 && i + 1 < raw.len() {
+            let nx: u8 = raw.at(i + 1)
+            if nx == 'n' { sb.push_cstr("\n") }
+            else if nx == 'r' { sb.push_cstr("\r") }
+            else if nx == 't' { sb.push_cstr("\t") }
+            else { let mut ch: [u8; 1] = [nx]; sb.push_str(Str::from_slice(ch[0..1])) }
+            i += 2
+        } else { let mut ch: [u8; 1] = [c]; sb.push_str(Str::from_slice(ch[0..1])); i += 1 }
+    }
+    unsafe { return vm.gc.new_str(sb.as_str()) }
+}
+
+// ---------------- Native JSON Serializer & Recursive-Descent Parser ----------------
+fn json_push_esc(sb: ptr<StrBuilder>, s: Str) {
+    unsafe {
+        sb.push_cstr("\"")
+        let mut i: usize = 0
+        while i < s.len() {
+            let c: u8 = s.at(i)
+            if c == 34      { sb.push_cstr("\\\"") }
+            else if c == 92 { sb.push_cstr("\\\\") }
+            else if c == 10 { sb.push_cstr("\\n") }
+            else if c == 13 { sb.push_cstr("\\r") }
+            else if c == 9  { sb.push_cstr("\\t") }
+            else { let mut ch: [u8; 1] = [c]; sb.push_str(Str::from_slice(ch[0..1])) }
+            i += 1
+        }
+        sb.push_cstr("\"")
+    }
+}
+
+fn vm_json_fmt(vm: ptr<DynVm>, sb: ptr<StrBuilder>, v: GcVal, depth: i32) {
+    unsafe {
+        if depth > 12 { sb.push_cstr("null"); return }
+        if v.tag == GC_NIL { sb.push_cstr("null"); return }
+        if v.tag == GC_BOOL || v.tag == GC_INT || v.tag == GC_FLOAT { vm.gc.fmt_val(sb, v, depth); return }
+        let k: i32 = vm.gc.obj_kind(v)
+        if k == OBJ_STR { json_push_esc(sb, vm.gc.as_str(v)); return }
+        if k == OBJ_LIST {
+            sb.push_cstr("[")
+            let n: usize = vm.gc.list_len(v)
+            let mut i: usize = 0
+            while i < n { if i > 0 { sb.push_cstr(",") }
+ vm_json_fmt(vm, sb, vm.gc.list_get(v, i), depth + 1); i += 1 }
+            sb.push_cstr("]"); return
+        }
+        if k == OBJ_MAP {
+            let sr: usize = vm.gc.root_count()
+            let ks = vm.gc.map_keys(v); vm.gc.push_root(ks)
+            sb.push_cstr("{")
+            let n: usize = vm.gc.list_len(ks)
+            let mut i: usize = 0
+            while i < n {
+                if i > 0 { sb.push_cstr(",") }
+                let kstr = vm.gc.as_str(vm.gc.list_get(ks, i))
+                json_push_esc(sb, kstr); sb.push_cstr(":")
+                vm_json_fmt(vm, sb, vm.gc.map_get(v, kstr), depth + 1)
+                i += 1
+            }
+            sb.push_cstr("}"); vm.gc.pop_roots(sr); return
+        }
+        sb.push_cstr("null")
+    }
+}
+
+fn jp_ws(s: Str, p: ptr<usize>) {
+    unsafe {
+        while *p < s.len() {
+            let c: u8 = s.at(*p)
+            if c == 32 || c == 9 || c == 10 || c == 13 { *p = *p + 1 } else { break }
+        }
+    }
+}
+
+fn jp_str(vm: ptr<DynVm>, s: Str, p: ptr<usize>) -> GcVal {
+    unsafe {
+        if *p < s.len() && s.at(*p) == 34 { *p = *p + 1 }
+        let st: usize = *p
+        while *p < s.len() && s.at(*p) != 34 {
+            if s.at(*p) == 92 && *p + 1 < s.len() { *p = *p + 2 } else { *p = *p + 1 }
+        }
+        let raw = s.sub(st, *p)
+        if *p < s.len() && s.at(*p) == 34 { *p = *p + 1 }
+        return vm_unescape_str(vm, raw)
+    }
+}
+
+fn jp_val(vm: ptr<DynVm>, s: Str, p: ptr<usize>) -> GcVal {
+    unsafe {
+        jp_ws(s, p)
+        if *p >= s.len() { return GcVal::nil() }
+        let c: u8 = s.at(*p)
+        if c == 34 { return jp_str(vm, s, p) }
+        if c == '{' {
+            *p = *p + 1
+            let sr: usize = vm.gc.root_count()
+            let mp = vm.gc.new_map(); vm.gc.push_root(mp)
+            jp_ws(s, p)
+            while *p < s.len() && s.at(*p) != '}' {
+                let kv = jp_str(vm, s, p); vm.gc.push_root(kv)
+                jp_ws(s, p); if *p < s.len() && s.at(*p) == ':' { *p = *p + 1 }
+                let vv = jp_val(vm, s, p)
+                vm.gc.map_set(mp, vm.gc.as_str(kv), vv)
+                jp_ws(s, p); if *p < s.len() && s.at(*p) == ',' { *p = *p + 1 }
+ jp_ws(s, p)
+            }
+            if *p < s.len() && s.at(*p) == '}' { *p = *p + 1 }
+            vm.gc.pop_roots(sr); return mp
+        }
+        if c == '[' {
+            *p = *p + 1
+            let sr: usize = vm.gc.root_count()
+            let lst = vm.gc.new_list(); vm.gc.push_root(lst)
+            jp_ws(s, p)
+            while *p < s.len() && s.at(*p) != ']' {
+                let ev = jp_val(vm, s, p)
+                vm.gc.list_push(lst, ev)
+                jp_ws(s, p); if *p < s.len() && s.at(*p) == ',' { *p = *p + 1 }
+ jp_ws(s, p)
+            }
+            if *p < s.len() && s.at(*p) == ']' { *p = *p + 1 }
+            vm.gc.pop_roots(sr); return lst
+        }
+        if *p + 4 <= s.len() && s.sub(*p, *p + 4).eq(Str::from_cstr("true"))  { *p = *p + 4; return GcVal::bool_v(true) }
+        if *p + 5 <= s.len() && s.sub(*p, *p + 5).eq(Str::from_cstr("false")) { *p = *p + 5; return GcVal::bool_v(false) }
+        if *p + 4 <= s.len() && s.sub(*p, *p + 4).eq(Str::from_cstr("null"))  { *p = *p + 4; return GcVal::nil() }
+        let mut sign: i64 = 1
+        if c == '-' { sign = -1; *p = *p + 1 }
+        let mut iv: i64 = 0
+        while *p < s.len() && d_digit(s.at(*p)) { iv = iv * 10 + ((s.at(*p) - '0') as i64); *p = *p + 1 }
+        if *p < s.len() && s.at(*p) == '.' {
+            *p = *p + 1
+            let mut fv: f64 = iv as f64; let mut div: f64 = 10.0
+            while *p < s.len() && d_digit(s.at(*p)) { fv += ((s.at(*p) - '0') as f64) / div; div = div * 10.0; *p = *p + 1 }
+            return GcVal::float_v((sign as f64) * fv)
+        }
+        return GcVal::int_v(sign * iv)
+    }
+}
+
+// ---------------- Neural Net MLP (Dynamic AI) ----------------
+fn dyn_sig(x: f64) -> f64 {
+    let cx: f64 = if x > 20.0 { 20.0 } else if x < -20.0 { -20.0 } else { x }
+    return 1.0 / (1.0 + math_exp(-cx))
+}
+
+fn vm_ai_train_mlp(vm: ptr<DynVm>, x_list: GcVal, y_list: GcVal, hid_i: i64, epochs_i: i64, lr: f64) -> GcVal {
+    unsafe {
+        let ns: usize = vm.gc.list_len(x_list)
+        if ns == 0 || vm.gc.list_len(y_list) != ns { return GcVal::nil() }
+        let in_d: usize = vm.gc.list_len(vm.gc.list_get(x_list, 0))
+        let out_d: usize = vm.gc.list_len(vm.gc.list_get(y_list, 0))
+        let hid: usize = if hid_i > 0 { hid_i as usize } else { 4 }
+        let epochs: usize = if epochs_i > 0 { epochs_i as usize } else { 1000 }
+        let xbuf = malloc(ns * in_d * sizeof(f64)) as ptr<f64>
+        let ybuf = malloc(ns * out_d * sizeof(f64)) as ptr<f64>
+        let w1   = malloc(in_d * hid * sizeof(f64)) as ptr<f64>
+        let b1   = malloc(hid * sizeof(f64)) as ptr<f64>
+        let w2   = malloc(hid * out_d * sizeof(f64)) as ptr<f64>
+        let b2   = malloc(out_d * sizeof(f64)) as ptr<f64>
+        let hact = malloc(hid * sizeof(f64)) as ptr<f64>
+        let dh   = malloc(hid * sizeof(f64)) as ptr<f64>
+        let do_  = malloc(out_d * sizeof(f64)) as ptr<f64>
+        defer free(xbuf as ptr<void>); defer free(ybuf as ptr<void>)
+        defer free(w1 as ptr<void>);   defer free(b1 as ptr<void>)
+        defer free(w2 as ptr<void>);   defer free(b2 as ptr<void>)
+        defer free(hact as ptr<void>); defer free(dh as ptr<void>); defer free(do_ as ptr<void>)
+
+        let mut s: usize = 0
+        while s < ns {
+            let xr = vm.gc.list_get(x_list, s); let yr = vm.gc.list_get(y_list, s)
+            let mut i: usize = 0; while i < in_d { xbuf[s * in_d + i] = vm.gc.list_get(xr, i).as_f64(); i += 1 }
+            let mut o: usize = 0; while o < out_d { ybuf[s * out_d + o] = vm.gc.list_get(yr, o).as_f64(); o += 1 }
+            s += 1
+        }
+        let mut seed: u64 = 1337
+        let mut k: usize = 0
+        while k < in_d * hid { seed = seed * 6364136223846793005 + 1442695040888963407; w1[k] = ((((seed >> 33) % 2000) as f64) / 1000.0) - 1.0; k += 1 }
+        k = 0; while k < hid { b1[k] = 0.1 * ((k as f64) - 1.5); k += 1 }
+        k = 0; while k < hid * out_d { seed = seed * 6364136223846793005 + 1442695040888963407; w2[k] = ((((seed >> 33) % 2000) as f64) / 1000.0) - 1.0; k += 1 }
+        k = 0; while k < out_d { b2[k] = 0.0; k += 1 }
+
+        let mut final_loss: f64 = 0.0
+        let mut ep: usize = 0
+        while ep < epochs {
+            let mut terr: f64 = 0.0
+            s = 0
+            while s < ns {
+                let mut j: usize = 0
+                while j < hid {
+                    let mut sum: f64 = b1[j]
+                    let mut i: usize = 0; while i < in_d { sum += xbuf[s * in_d + i] * w1[i * hid + j]; i += 1 }
+                    hact[j] = dyn_sig(sum); j += 1
+                }
+                let mut o: usize = 0
+                while o < out_d {
+                    let mut sum: f64 = b2[o]
+                    j = 0; while j < hid { sum += hact[j] * w2[j * out_d + o]; j += 1 }
+                    let yp: f64 = dyn_sig(sum); let df: f64 = yp - ybuf[s * out_d + o]
+                    terr += df * df; do_[o] = df * yp * (1.0 - yp); o += 1
+                }
+                j = 0
+                while j < hid {
+                    let mut acc: f64 = 0.0
+                    o = 0; while o < out_d { acc += do_[o] * w2[j * out_d + o]; o += 1 }
+                    dh[j] = acc * hact[j] * (1.0 - hact[j]); j += 1
+                }
+                j = 0
+                while j < hid {
+                    o = 0; while o < out_d { w2[j * out_d + o] -= lr * hact[j] * do_[o]; o += 1 }
+                    let mut i: usize = 0; while i < in_d { w1[i * hid + j] -= lr * xbuf[s * in_d + i] * dh[j]; i += 1 }
+                    b1[j] -= lr * dh[j]; j += 1
+                }
+                o = 0; while o < out_d { b2[o] -= lr * do_[o]; o += 1 }
+                s += 1
+            }
+            final_loss = terr / ((ns * out_d) as f64); ep += 1
+        }
+        let sr: usize = vm.gc.root_count()
+        let mdl = vm.gc.new_map(); vm.gc.push_root(mdl)
+        vm.gc.map_set(mdl, Str::from_cstr("in_dim"), GcVal::int_v(in_d as i64))
+        vm.gc.map_set(mdl, Str::from_cstr("hid"), GcVal::int_v(hid as i64))
+        vm.gc.map_set(mdl, Str::from_cstr("out_dim"), GcVal::int_v(out_d as i64))
+        vm.gc.map_set(mdl, Str::from_cstr("loss"), GcVal::float_v(final_loss))
+        let lw1 = vm.gc.new_list(); vm.gc.push_root(lw1); k = 0; while k < in_d * hid { vm.gc.list_push(lw1, GcVal::float_v(w1[k])); k += 1 }
+        vm.gc.map_set(mdl, Str::from_cstr("w1"), lw1)
+        let lb1 = vm.gc.new_list(); vm.gc.push_root(lb1); k = 0; while k < hid { vm.gc.list_push(lb1, GcVal::float_v(b1[k])); k += 1 }
+        vm.gc.map_set(mdl, Str::from_cstr("b1"), lb1)
+        let lw2 = vm.gc.new_list(); vm.gc.push_root(lw2); k = 0; while k < hid * out_d { vm.gc.list_push(lw2, GcVal::float_v(w2[k])); k += 1 }
+        vm.gc.map_set(mdl, Str::from_cstr("w2"), lw2)
+        let lb2 = vm.gc.new_list(); vm.gc.push_root(lb2); k = 0; while k < out_d { vm.gc.list_push(lb2, GcVal::float_v(b2[k])); k += 1 }
+        vm.gc.map_set(mdl, Str::from_cstr("b2"), lb2)
+        vm.gc.pop_roots(sr); return mdl
+    }
+}
+
+fn vm_ai_predict_mlp(vm: ptr<DynVm>, mdl: GcVal, x_row: GcVal) -> GcVal {
+    unsafe {
+        let in_d: usize = vm.gc.map_get(mdl, Str::from_cstr("in_dim")).ival as usize
+        let hid: usize = vm.gc.map_get(mdl, Str::from_cstr("hid")).ival as usize
+        let out_d: usize = vm.gc.map_get(mdl, Str::from_cstr("out_dim")).ival as usize
+        let lw1 = vm.gc.map_get(mdl, Str::from_cstr("w1")); let lb1 = vm.gc.map_get(mdl, Str::from_cstr("b1"))
+        let lw2 = vm.gc.map_get(mdl, Str::from_cstr("w2")); let lb2 = vm.gc.map_get(mdl, Str::from_cstr("b2"))
+        let hact = malloc(hid * sizeof(f64)) as ptr<f64>
+        defer free(hact as ptr<void>)
+        let mut j: usize = 0
+        while j < hid {
+            let mut sum: f64 = vm.gc.list_get(lb1, j).as_f64()
+            let mut i: usize = 0; while i < in_d { sum += vm.gc.list_get(x_row, i).as_f64() * vm.gc.list_get(lw1, i * hid + j).as_f64(); i += 1 }
+            hact[j] = dyn_sig(sum); j += 1
+        }
+        let sr: usize = vm.gc.root_count()
+        let out = vm.gc.new_list(); vm.gc.push_root(out)
+        let mut o: usize = 0
+        while o < out_d {
+            let mut sum: f64 = vm.gc.list_get(lb2, o).as_f64()
+            j = 0; while j < hid { sum += hact[j] * vm.gc.list_get(lw2, j * out_d + o).as_f64(); j += 1 }
+            vm.gc.list_push(out, GcVal::float_v(dyn_sig(sum))); o += 1
+        }
+        vm.gc.pop_roots(sr); return out
+    }
+}
+
+// ---------------- Live WinSock2 HTTP/1.1 REST Server inside Dynamic GC ----------------
+fn vm_http_serve(vm: ptr<DynVm>, port: i64, max_reqs: i64, handler_name: Str) -> i64 {
+    let mut wsa: [u8; 512] = []
+    let mut addr: [u8; 16] = []
+    addr[0] = 2; addr[1] = 0
+    addr[2] = ((port >> 8) & 0xFF) as u8
+    addr[3] = (port & 0xFF) as u8
+    let mut one: [u8; 4] = [1, 0, 0, 0]
+    let mut served: i64 = 0
+    unsafe {
+        if WSAStartup(0x0202, &wsa[0]) != 0 { return -1 }
+        let srv: usize = socket(2, 1, 6)
+        setsockopt(srv, 0xFFFF, 4, &one[0], 4)
+        if bind(srv, &addr[0], 16) != 0 { closesocket(srv); return -2 }
+        if listen(srv, 16) != 0 { closesocket(srv); return -3 }
+
+        let rbuf = malloc(16384) as ptr<u8>
+        defer free(rbuf as ptr<void>)
+
+        while max_reqs <= 0 || served < max_reqs {
+            let cli: usize = accept(srv, null, null)
+            let got: i32 = recv(cli, rbuf, 16380, 0)
+            if got > 0 {
+                rbuf[got as usize] = 0
+                let raw = Str::from_slice(rbuf[0..(got as usize)])
+                // Parse method, path, body
+                let mut sp1: usize = 0
+                while sp1 < raw.len() && raw.at(sp1) != 32 { sp1 += 1 }
+                let mut sp2: usize = sp1 + 1
+                while sp2 < raw.len() && raw.at(sp2) != 32 && raw.at(sp2) != 13 { sp2 += 1 }
+                let method = raw.sub(0, sp1)
+                let path = if sp2 > sp1 + 1 { raw.sub(sp1 + 1, sp2) } else { Str::from_cstr("/") }
+                let mut body = Str::from_cstr("")
+                let mut bi: usize = 0
+                while bi + 3 < raw.len() {
+                    if raw.at(bi) == 13 && raw.at(bi + 1) == 10 && raw.at(bi + 2) == 13 && raw.at(bi + 3) == 10 {
+                        body = raw.sub(bi + 4, raw.len()); break
+                    }
+                    bi += 1
+                }
+
+                let sr: usize = vm.gc.root_count()
+                let req_map = vm.gc.new_map(); vm.gc.push_root(req_map)
+                vm.gc.map_set(req_map, Str::from_cstr("method"), vm.gc.new_str(method))
+                vm.gc.map_set(req_map, Str::from_cstr("path"), vm.gc.new_str(path))
+                vm.gc.map_set(req_map, Str::from_cstr("body"), vm.gc.new_str(body))
+
+                let mut hargs = Vec<GcVal>::new(2); hargs.push(req_map)
+                let resp_v = vm_call_fn(vm, handler_name, &hargs)
+                hargs.free()
+                vm.gc.push_root(resp_v)
+
+                let mut arena = arena_new(65536)
+                let mut status: i64 = 200
+                let mut ctype = Str::from_cstr("text/plain; charset=utf-8")
+                let mut rbody = Str::from_cstr("")
+                if vm.gc.obj_kind(resp_v) == OBJ_MAP {
+                    let stv = vm.gc.map_get(resp_v, Str::from_cstr("status"))
+                    if stv.tag == GC_INT { status = stv.ival }
+                    let ctv = vm.gc.map_get(resp_v, Str::from_cstr("content_type"))
+                    if vm.gc.obj_kind(ctv) == OBJ_STR { ctype = vm.gc.as_str(ctv) }
+                    rbody = vm.gc.to_str(&arena, vm.gc.map_get(resp_v, Str::from_cstr("body")))
+                } else {
+                    rbody = vm.gc.to_str(&arena, resp_v)
+                }
+
+                let mut sb = StrBuilder::in_arena(&arena, rbody.len() + 512)
+                sb.push_cstr("HTTP/1.1 "); sb.push_i64(status); sb.push_cstr(" OK\r\nContent-Type: ")
+                sb.push_str(ctype); sb.push_cstr("\r\nContent-Length: ")
+                sb.push_i64(rbody.len() as i64); sb.push_cstr("\r\nConnection: close\r\n\r\n")
+                sb.push_str(rbody)
+                let full_resp = sb.as_str()
+                let rc_buf = vm_cstr(full_resp)
+                send(cli, rc_buf, full_resp.len() as i32, 0)
+                vm_free_cstr(rc_buf)
+                arena_free(&arena)
+                vm.gc.pop_roots(sr)
+                served += 1
+            }
+            closesocket(cli)
+            if vm.throwing { break }
+        }
+        closesocket(srv)
+    }
+    return served
+}
+
+fn vm_call_fn(vm: ptr<DynVm>, name: Str, args: ptr<Vec<GcVal>>) -> GcVal {
+    unsafe {
+        let argc: usize = args.count()
+        if name.eq(Str::from_cstr("print")) {
+            let mut arena = arena_new(16384); defer arena_free(&arena)
+            let mut sb = StrBuilder::in_arena(&arena, 8192)
+            let mut i: usize = 0
+            while i < argc { if i > 0 { sb.push_cstr(" ") }
+ vm.gc.fmt_val(&sb, args.get(i), 0); i += 1 }
+            show_str(sb.as_str()); return GcVal::nil()
+        }
+        if name.eq(Str::from_cstr("assert")) && argc >= 1 {
+            if !args.get(0).is_truthy() {
+                let mut arena = arena_new(2048); defer arena_free(&arena)
+                let msg = if argc >= 2 { vm.gc.to_str(&arena, args.get(1)) } else { Str::from_cstr("assertion failed") }
+                show("[ASSERT FAIL]"); show_str(msg); vm.failed = true; vm.returning = true
+            }
+            return GcVal::bool_v(!vm.failed)
+        }
+        if name.eq(Str::from_cstr("len"))   && argc >= 1 { return GcVal::int_v(vm.gc.val_len(args.get(0)) as i64) }
+        if name.eq(Str::from_cstr("type"))  && argc >= 1 { return vm.gc.new_str(vm.gc.type_name(args.get(0))) }
+        if name.eq(Str::from_cstr("int"))   && argc >= 1 { return GcVal::int_v(args.get(0).as_f64() as i64) }
+        if name.eq(Str::from_cstr("float")) && argc >= 1 { return GcVal::float_v(args.get(0).as_f64()) }
+        if name.eq(Str::from_cstr("str"))   && argc >= 1 {
+            let mut arena = arena_new(8192); defer arena_free(&arena)
+            return vm.gc.new_str(vm.gc.to_str(&arena, args.get(0)))
+        }
+        if name.eq(Str::from_cstr("push")) && argc >= 2 { vm.gc.list_push(args.get(0), args.get(1)); return args.get(0) }
+        if name.eq(Str::from_cstr("pop"))  && argc >= 1 { return vm.gc.list_pop(args.get(0)) }
+        if name.eq(Str::from_cstr("keys")) && argc >= 1 { return vm.gc.map_keys(args.get(0)) }
+        if name.eq(Str::from_cstr("cli_args")) { return vm.cli_list }
+        if name.eq(Str::from_cstr("time_ms"))  { return GcVal::int_v(GetTickCount64() as i64) }
+        if name.eq(Str::from_cstr("range")) && argc >= 1 {
+            let n: i64 = args.get(0).ival
+            let lst = vm.gc.new_list(); let sr: usize = vm.gc.root_count(); vm.gc.push_root(lst)
+            let mut i: i64 = 0; while i < n { vm.gc.list_push(lst, GcVal::int_v(i)); i += 1 }
+            vm.gc.pop_roots(sr); return lst
+        }
+        if name.eq(Str::from_cstr("gc_collect")) { return GcVal::int_v(vm.gc.collect() as i64) }
+        if name.eq(Str::from_cstr("gc_stats")) {
+            let mut arena = arena_new(1024); defer arena_free(&arena)
+            let mut sb = StrBuilder::in_arena(&arena, 256)
+            sb.push_cstr("[GC] live="); sb.push_i64(vm.gc.live_count as i64)
+            sb.push_cstr(" collections="); sb.push_i64(vm.gc.collections as i64)
+            sb.push_cstr(" freed="); sb.push_i64(vm.gc.freed_total as i64)
+            show_str(sb.as_str()); return GcVal::int_v(vm.gc.live_count as i64)
+        }
+
+        // ---- JSON Codec ----
+        if name.eq(Str::from_cstr("json_stringify")) && argc >= 1 {
+            let mut arena = arena_new(32768); defer arena_free(&arena)
+            let mut sb = StrBuilder::in_arena(&arena, 16384)
+            vm_json_fmt(vm, &sb, args.get(0), 0)
+            return vm.gc.new_str(sb.as_str())
+        }
+        if name.eq(Str::from_cstr("json_parse")) && argc >= 1 {
+            let s = vm.gc.as_str(args.get(0))
+            let mut p: usize = 0
+            return jp_val(vm, s, &p)
+        }
+
+        // ---- String Standard Library ----
+        if name.eq(Str::from_cstr("str_contains")) && argc >= 2 {
+            return GcVal::bool_v(vm.gc.as_str(args.get(0)).contains(vm.gc.as_str(args.get(1))))
+        }
+        if name.eq(Str::from_cstr("str_starts_with")) && argc >= 2 {
+            let a = vm.gc.as_str(args.get(0)); let b = vm.gc.as_str(args.get(1))
+            return GcVal::bool_v(a.len() >= b.len() && a.sub(0, b.len()).eq(b))
+        }
+        if name.eq(Str::from_cstr("str_trim")) && argc >= 1 {
+            let s = vm.gc.as_str(args.get(0))
+            let mut a: usize = 0; let mut b: usize = s.len()
+            while a < b && (s.at(a) == 32 || s.at(a) == 9 || s.at(a) == 10 || s.at(a) == 13) { a += 1 }
+            while b > a && (s.at(b - 1) == 32 || s.at(b - 1) == 9 || s.at(b - 1) == 10 || s.at(b - 1) == 13) { b -= 1 }
+            return vm.gc.new_str(s.sub(a, b))
+        }
+        if name.eq(Str::from_cstr("str_upper")) && argc >= 1 {
+            let s = vm.gc.as_str(args.get(0))
+            let mut arena = arena_new(s.len() + 64); defer arena_free(&arena)
+            let mut sb = StrBuilder::in_arena(&arena, s.len() + 16)
+            let mut i: usize = 0
+            while i < s.len() {
+                let mut c: u8 = s.at(i); if c >= 'a' && c <= 'z' { c = c - 32 }
+                let mut ch: [u8; 1] = [c]; sb.push_str(Str::from_slice(ch[0..1])); i += 1
+            }
+            return vm.gc.new_str(sb.as_str())
+        }
+        if name.eq(Str::from_cstr("str_lower")) && argc >= 1 {
+            let s = vm.gc.as_str(args.get(0))
+            let mut arena = arena_new(s.len() + 64); defer arena_free(&arena)
+            let mut sb = StrBuilder::in_arena(&arena, s.len() + 16)
+            let mut i: usize = 0
+            while i < s.len() {
+                let mut c: u8 = s.at(i); if c >= 'A' && c <= 'Z' { c = c + 32 }
+                let mut ch: [u8; 1] = [c]; sb.push_str(Str::from_slice(ch[0..1])); i += 1
+            }
+            return vm.gc.new_str(sb.as_str())
+        }
+        if name.eq(Str::from_cstr("str_sub")) && argc >= 3 {
+            let s = vm.gc.as_str(args.get(0))
+            let mut a: usize = if args.get(1).ival > 0 { args.get(1).ival as usize } else { 0 }
+            let mut b: usize = if args.get(2).ival > 0 { args.get(2).ival as usize } else { 0 }
+            if a > s.len() { a = s.len() }
+ if b > s.len() { b = s.len() }
+ if b < a { b = a }
+            return vm.gc.new_str(s.sub(a, b))
+        }
+        if name.eq(Str::from_cstr("str_split")) && argc >= 2 {
+            let s = vm.gc.as_str(args.get(0)); let d = vm.gc.as_str(args.get(1))
+            let sr: usize = vm.gc.root_count(); let out = vm.gc.new_list(); vm.gc.push_root(out)
+            let mut st: usize = 0; let mut i: usize = 0; let dl: usize = d.len()
+            if dl > 0 {
+                while i + dl <= s.len() {
+                    if s.sub(i, i + dl).eq(d) {
+                        vm.gc.list_push(out, vm.gc.new_str(s.sub(st, i)))
+                        i += dl; st = i
+                    } else { i += 1 }
+                }
+            }
+            vm.gc.list_push(out, vm.gc.new_str(s.sub(st, s.len())))
+            vm.gc.pop_roots(sr); return out
+        }
+        if name.eq(Str::from_cstr("str_join")) && argc >= 2 {
+            let lst = args.get(0); let sep = vm.gc.as_str(args.get(1))
+            let mut arena = arena_new(16384); defer arena_free(&arena)
+            let mut sb = StrBuilder::in_arena(&arena, 8192)
+            let n: usize = vm.gc.list_len(lst); let mut i: usize = 0
+            while i < n { if i > 0 { sb.push_str(sep) }
+ vm.gc.fmt_val(&sb, vm.gc.list_get(lst, i), 0); i += 1 }
+            return vm.gc.new_str(sb.as_str())
+        }
+        if name.eq(Str::from_cstr("str_replace")) && argc >= 3 {
+            let s = vm.gc.as_str(args.get(0)); let old = vm.gc.as_str(args.get(1)); let rep = vm.gc.as_str(args.get(2))
+            let mut arena = arena_new(s.len() * 2 + 1024); defer arena_free(&arena)
+            let mut sb = StrBuilder::in_arena(&arena, s.len() * 2 + 256)
+            let ol: usize = old.len(); let mut i: usize = 0
+            while i < s.len() {
+                if ol > 0 && i + ol <= s.len() && s.sub(i, i + ol).eq(old) { sb.push_str(rep); i += ol }
+                else { sb.push_str(s.sub(i, i + 1)); i += 1 }
+            }
+            return vm.gc.new_str(sb.as_str())
+        }
+
+        // ---- Live HTTP REST Server ----
+        if name.eq(Str::from_cstr("http_serve")) && argc >= 3 {
+            return GcVal::int_v(vm_http_serve(vm, args.get(0).ival, args.get(1).ival, vm.gc.as_str(args.get(2))))
+        }
+
+        // ---- Math, Files, Crypto, GUI, Web, 3D, AI, DB, Systems ----
+        if name.eq(Str::from_cstr("sqrt"))  && argc >= 1 { return GcVal::float_v(math_sqrt(args.get(0).as_f64())) }
+        if name.eq(Str::from_cstr("sin"))   && argc >= 1 { return GcVal::float_v(math_sin(args.get(0).as_f64())) }
+        if name.eq(Str::from_cstr("cos"))   && argc >= 1 { return GcVal::float_v(math_cos(args.get(0).as_f64())) }
+        if name.eq(Str::from_cstr("abs"))   && argc >= 1 { return GcVal::float_v(math_abs(args.get(0).as_f64())) }
+        if name.eq(Str::from_cstr("floor")) && argc >= 1 { return GcVal::float_v(math_floor(args.get(0).as_f64())) }
+        if name.eq(Str::from_cstr("pow"))   && argc >= 2 { return GcVal::float_v(math_pow(args.get(0).as_f64(), args.get(1).as_f64())) }
+        if name.eq(Str::from_cstr("write_file")) && argc >= 2 {
+            let pc = vm_cstr(vm.gc.as_str(args.get(0))); defer vm_free_cstr(pc)
+            let mut arena = arena_new(65536); defer arena_free(&arena)
+            return GcVal::bool_v(fs_write_file(pc, vm.gc.to_str(&arena, args.get(1))))
+        }
+        if name.eq(Str::from_cstr("read_file")) && argc >= 1 {
+            let pc = vm_cstr(vm.gc.as_str(args.get(0))); defer vm_free_cstr(pc)
+            let mut arena = arena_new(131072); defer arena_free(&arena)
+            return vm.gc.new_str(fs_read_file(&arena, pc))
+        }
+        if name.eq(Str::from_cstr("sha256")) && argc >= 1 {
+            let mut arena = arena_new(8192); defer arena_free(&arena)
+            return vm.gc.new_str(sha256_hex(&arena, vm.gc.to_str(&arena, args.get(0))))
+        }
+        if name.eq(Str::from_cstr("base64_encode")) && argc >= 1 {
+            let mut arena = arena_new(8192); defer arena_free(&arena)
+            return vm.gc.new_str(base64_encode(&arena, vm.gc.to_str(&arena, args.get(0))))
+        }
+        if name.eq(Str::from_cstr("base64_decode")) && argc >= 1 {
+            let mut arena = arena_new(8192); defer arena_free(&arena)
+            return vm.gc.new_str(base64_decode(&arena, vm.gc.to_str(&arena, args.get(0))))
+        }
+        if name.eq(Str::from_cstr("gui_alert")) && argc >= 2 {
+            let mut arena = arena_new(4096); defer arena_free(&arena)
+            let tc = vm_cstr(vm.gc.to_str(&arena, args.get(0))); defer vm_free_cstr(tc)
+            let mc = vm_cstr(vm.gc.to_str(&arena, args.get(1))); defer vm_free_cstr(mc)
+            MessageBoxExA(null, mc, tc, 0x40, 0); return GcVal::bool_v(true)
+        }
+        if name.eq(Str::from_cstr("web_save")) && argc >= 3 {
+            let mut arena = arena_new(65536); defer arena_free(&arena)
+            let pstr = vm.gc.to_str(&arena, args.get(0)); let pc = vm_cstr(pstr); defer vm_free_cstr(pc)
+            let title = vm.gc.to_str(&arena, args.get(1)); let body = vm.gc.to_str(&arena, args.get(2))
+            let mut sb = StrBuilder::in_arena(&arena, body.len() + 2048)
+            sb.push_cstr("<!DOCTYPE html><html><head><meta charset='utf-8'><title>"); sb.push_str(title)
+            sb.push_cstr("</title><style>body{margin:0;font-family:Segoe UI,sans-serif;background:#0d1117;color:#e6edf3;padding:24px;}h1{color:#38bdf8;margin-top:0;}.card{background:#161b22;border:1px solid #30363d;border-radius:10px;padding:16px;margin:12px 0;}button{background:#38bdf8;color:#050b14;border:none;padding:9px 16px;border-radius:7px;font-weight:700;cursor:pointer;}</style></head><body>")
+            sb.push_str(body); sb.push_cstr("</body></html>")
+            let ok = fs_write_file(pc, sb.as_str())
+            if ok { let mut pb = StrBuilder::in_arena(&arena, 256); pb.push_cstr("PREVIEW:"); pb.push_str(pstr); show_str(pb.as_str()) }
+            return GcVal::bool_v(ok)
+        }
+        if name.eq(Str::from_cstr("gfx_init")) && argc >= 2 {
+            vm.gfx.free()
+            let w: usize = args.get(0).ival as usize; let h: usize = args.get(1).ival as usize
+            vm.gfx = Engine3D::new_headless(if w > 0 { w } else { 320 }, if h > 0 { h } else { 240 })
+            return GcVal::bool_v(true)
+        }
+        if name.eq(Str::from_cstr("gfx_clear")) && argc >= 3 { vm.gfx.clear(eng_rgb(args.get(0).ival as u8, args.get(1).ival as u8, args.get(2).ival as u8)); return GcVal::nil() }
+        if name.eq(Str::from_cstr("gfx_cube")) && argc >= 3 { vm.gfx.draw_cube(args.get(0).as_f64(), args.get(1).as_f64(), args.get(2).as_f64()); return GcVal::nil() }
+        if name.eq(Str::from_cstr("gfx_rect")) && argc >= 7 {
+            let x0: i64 = args.get(0).ival; let y0: i64 = args.get(1).ival; let rw: i64 = args.get(2).ival; let rh: i64 = args.get(3).ival
+            let col: u32 = eng_rgb(args.get(4).ival as u8, args.get(5).ival as u8, args.get(6).ival as u8)
+            let mut dy: i64 = 0
+            while dy < rh { let mut dx: i64 = 0; while dx < rw { vm.gfx.plot(x0 + dx, y0 + dy, 0.2 as f32, col); dx += 1 }
+ dy += 1 }
+            return GcVal::nil()
+        }
+        if name.eq(Str::from_cstr("gfx_save")) && argc >= 1 {
+            let mut arena = arena_new(2048); defer arena_free(&arena)
+            let pstr = vm.gc.to_str(&arena, args.get(0)); let pc = vm_cstr(pstr); defer vm_free_cstr(pc)
+            let ok = vm.gfx.save_bmp(pc)
+            if ok { let mut pb = StrBuilder::in_arena(&arena, 256); pb.push_cstr("PREVIEW:"); pb.push_str(pstr); show_str(pb.as_str()) }
+            return GcVal::bool_v(ok)
+        }
+        if name.eq(Str::from_cstr("ai_train_mlp")) && argc >= 5 { return vm_ai_train_mlp(vm, args.get(0), args.get(1), args.get(2).ival, args.get(3).ival, args.get(4).as_f64()) }
+        if name.eq(Str::from_cstr("ai_predict_mlp")) && argc >= 2 { return vm_ai_predict_mlp(vm, args.get(0), args.get(1)) }
+        if name.eq(Str::from_cstr("db_new")) { return vm.gc.new_list() }
+        if name.eq(Str::from_cstr("db_insert")) && argc >= 2 { vm.gc.list_push(args.get(0), args.get(1)); return GcVal::int_v(vm.gc.list_len(args.get(0)) as i64) }
+        if name.eq(Str::from_cstr("db_where")) && argc >= 3 {
+            let tbl = args.get(0); let key = vm.gc.as_str(args.get(1)); let want = args.get(2)
+            let sr: usize = vm.gc.root_count(); let out = vm.gc.new_list(); vm.gc.push_root(out)
+            let mut i: usize = 0
+            while i < vm.gc.list_len(tbl) { let row = vm.gc.list_get(tbl, i); if vm.gc.dyn_eq(vm.gc.map_get(row, key), want) { vm.gc.list_push(out, row) }
+ i += 1 }
+            vm.gc.pop_roots(sr); return out
+        }
+        if name.eq(Str::from_cstr("build_target")) && argc >= 3 {
+            let mut arena = arena_new(4096); defer arena_free(&arena)
+            let mut sb = StrBuilder::in_arena(&arena, 1024); let tgt = vm.gc.to_str(&arena, args.get(1))
+            sb.push_cstr("nexusc build "); sb.push_str(vm.gc.to_str(&arena, args.get(0)))
+            if tgt.eq(Str::from_cstr("freestanding")) { sb.push_cstr(" --freestanding -o ") }
+            else { sb.push_cstr(" --target "); sb.push_str(tgt); sb.push_cstr(" -o ") }
+            sb.push_str(vm.gc.to_str(&arena, args.get(2)))
+            let cmd = vm_cstr(sb.as_str()); defer vm_free_cstr(cmd)
+            return GcVal::bool_v(system(cmd) == 0)
+        }
+
+        // ---- User-Defined Function Call (With Exception Propagation) ----
+        let mut fi: usize = 0
+        while fi < vm.fns.count() {
+            let fdef = vm.fns.get(fi)
+            if fdef.name.eq(name) {
+                let sp: usize = vm.pos; let sf: i64 = vm.frame; let sv: usize = vm.vars.count()
+                let sr: usize = vm.gc.root_count(); let sret: bool = vm.returning
+                vm.frame = sf + 1; vm.returning = false; vm.gc.set_root(0, GcVal::nil())
+                let mut pt: usize = fdef.param_tok; let mut pi: usize = 0
+                while pi < fdef.param_cnt {
+                    let pv = if pi < argc { args.get(pi) } else { GcVal::nil() }
+                    vm_set_var(vm, vm.toks.get(pt).text, pv, true)
+                    pt += 1; if pt < vm.toks.count() && vm.toks.get(pt).kind == DT_COMMA { pt += 1 }
+                    pi += 1
+                }
+                vm.pos = fdef.body_tok
+                vm_exec_block(vm)
+                let res = vm.gc.get_root(0)
+                while vm.vars.count() > sv { vm.vars.pop() }
+                vm.gc.pop_roots(sr); vm.frame = sf; vm.pos = sp; vm.returning = sret
+                return res
+            }
+            fi += 1
+        }
+    }
+    return GcVal::nil()
+}
+
+fn vm_expr(vm: ptr<DynVm>) -> GcVal { return vm_or(vm) }
+
+fn vm_primary(vm: ptr<DynVm>) -> GcVal {
+    let t = vm_adv(vm)
+    if t.kind == DT_INT   { return GcVal::int_v(t.ival) }
+    if t.kind == DT_FLOAT { return GcVal::float_v(t.fval) }
+    if t.kind == DT_TRUE  { return GcVal::bool_v(true) }
+    if t.kind == DT_FALSE { return GcVal::bool_v(false) }
+    if t.kind == DT_NIL   { return GcVal::nil() }
+    if t.kind == DT_STR   { return vm_unescape_str(vm, t.text) }
+    if t.kind == DT_LP    { let v = vm_expr(vm); vm_match(vm, DT_RP); return v }
+    if t.kind == DT_LBRK {
+        unsafe {
+            let lst = vm.gc.new_list(); let sr: usize = vm.gc.root_count(); vm.gc.push_root(lst)
+            while vm_peek(vm).kind != DT_RBRK && vm_peek(vm).kind != DT_EOF {
+                vm.gc.list_push(lst, vm_expr(vm))
+                if !vm_match(vm, DT_COMMA) { break }
+            }
+            vm_match(vm, DT_RBRK); vm.gc.pop_roots(sr); return lst
+        }
+    }
+    if t.kind == DT_LB {
+        unsafe {
+            let mp = vm.gc.new_map(); let sr: usize = vm.gc.root_count(); vm.gc.push_root(mp)
+            while vm_peek(vm).kind != DT_RB && vm_peek(vm).kind != DT_EOF {
+                let kt = vm_adv(vm); vm_match(vm, DT_COLON)
+                vm.gc.map_set(mp, kt.text, vm_expr(vm))
+                if !vm_match(vm, DT_COMMA) { break }
+            }
+            vm_match(vm, DT_RB); vm.gc.pop_roots(sr); return mp
+        }
+    }
+    if t.kind == DT_IDENT {
+        if vm_match(vm, DT_LP) {
+            let mut args = Vec<GcVal>::new(8); defer args.free()
+            let mut sr: usize = 0; unsafe { sr = vm.gc.root_count() }
+            while vm_peek(vm).kind != DT_RP && vm_peek(vm).kind != DT_EOF {
+                let av = vm_expr(vm); args.push(av); unsafe { vm.gc.push_root(av) }
+                if !vm_match(vm, DT_COMMA) { break }
+            }
+            vm_match(vm, DT_RP)
+            let res = vm_call_fn(vm, t.text, &args)
+            unsafe { vm.gc.pop_roots(sr) }
+            return res
+        }
+        return vm_get_var(vm, t.text)
+    }
+    return GcVal::nil()
+}
+
+fn vm_postfix(vm: ptr<DynVm>) -> GcVal {
+    let mut cur = vm_primary(vm)
+    while true {
+        if vm_match(vm, DT_LBRK) {
+            let mut sr: usize = 0; unsafe { sr = vm.gc.root_count(); vm.gc.push_root(cur) }
+            let idx = vm_expr(vm); vm_match(vm, DT_RBRK)
+            unsafe {
+                let k: i32 = vm.gc.obj_kind(cur)
+                if k == OBJ_LIST { cur = vm.gc.list_get(cur, idx.ival as usize) }
+                else if k == OBJ_MAP {
+                    let mut arena = arena_new(512); defer arena_free(&arena)
+                    cur = vm.gc.map_get(cur, vm.gc.to_str(&arena, idx))
+                } else { cur = GcVal::nil() }
+                vm.gc.pop_roots(sr)
+            }
+        } else if vm_match(vm, DT_DOT) {
+            let fld = vm_adv(vm)
+            unsafe { cur = if vm.gc.obj_kind(cur) == OBJ_MAP { vm.gc.map_get(cur, fld.text) } else { GcVal::nil() } }
+        } else { break }
+    }
+    return cur
+}
+
+fn vm_unary(vm: ptr<DynVm>) -> GcVal {
+    if vm_match(vm, DT_MINUS) {
+        let v = vm_unary(vm)
+        if v.tag == GC_INT { return GcVal::int_v(-v.ival) }
+        if v.tag == GC_FLOAT { return GcVal::float_v(-v.fval) }
+        return GcVal::int_v(0)
+    }
+    if vm_match(vm, DT_BANG) { return GcVal::bool_v(!vm_unary(vm).is_truthy()) }
+    return vm_postfix(vm)
+}
+
+fn vm_mul(vm: ptr<DynVm>) -> GcVal {
+    let mut left = vm_unary(vm)
+    while true {
+        let k: i32 = vm_peek(vm).kind
+        if k != DT_STAR && k != DT_SLASH && k != DT_MOD { break }
+        vm_adv(vm); let right = vm_unary(vm)
+        if k == DT_STAR {
+            left = if left.tag == GC_INT && right.tag == GC_INT { GcVal::int_v(left.ival * right.ival) }
+                   else { GcVal::float_v(left.as_f64() * right.as_f64()) }
+        } else if k == DT_SLASH {
+            if left.tag == GC_INT && right.tag == GC_INT && right.ival != 0 { left = GcVal::int_v(left.ival / right.ival) }
+            else { let d: f64 = right.as_f64(); left = GcVal::float_v(if d != 0.0 { left.as_f64() / d } else { 0.0 }) }
+        } else { left = GcVal::int_v(if right.ival != 0 { left.ival % right.ival } else { 0 }) }
+    }
+    return left
+}
+
+fn vm_add(vm: ptr<DynVm>) -> GcVal {
+    let mut left = vm_mul(vm)
+    while true {
+        let k: i32 = vm_peek(vm).kind
+        if k != DT_PLUS && k != DT_MINUS { break }
+        vm_adv(vm)
+        let mut sr: usize = 0; unsafe { sr = vm.gc.root_count(); vm.gc.push_root(left) }
+        let right = vm_mul(vm)
+        unsafe {
+            if k == DT_PLUS { left = vm.gc.dyn_add(left, right) }
+            else {
+                left = if left.tag == GC_INT && right.tag == GC_INT { GcVal::int_v(left.ival - right.ival) }
+                       else { GcVal::float_v(left.as_f64() - right.as_f64()) }
+            }
+            vm.gc.pop_roots(sr)
+        }
+    }
+    return left
+}
+
+fn vm_cmp(vm: ptr<DynVm>) -> GcVal {
+    let mut left = vm_add(vm)
+    let k: i32 = vm_peek(vm).kind
+    if k == DT_LT || k == DT_LTE || k == DT_GT || k == DT_GTE {
+        vm_adv(vm); let right = vm_add(vm)
+        let a: f64 = left.as_f64(); let b: f64 = right.as_f64()
+        left = GcVal::bool_v(if k == DT_LT { a < b } else if k == DT_LTE { a <= b } else if k == DT_GT { a > b } else { a >= b })
+    }
+    return left
+}
+
+fn vm_eq(vm: ptr<DynVm>) -> GcVal {
+    let mut left = vm_cmp(vm)
+    while vm_peek(vm).kind == DT_EQ || vm_peek(vm).kind == DT_NEQ {
+        let k: i32 = vm_adv(vm).kind
+        let mut sr: usize = 0; unsafe { sr = vm.gc.root_count(); vm.gc.push_root(left) }
+        let right = vm_cmp(vm)
+        unsafe { let eq: bool = vm.gc.dyn_eq(left, right); left = GcVal::bool_v(if k == DT_EQ { eq } else { !eq }); vm.gc.pop_roots(sr) }
+    }
+    return left
+}
+
+fn vm_and(vm: ptr<DynVm>) -> GcVal {
+    let mut left = vm_eq(vm)
+    while vm_match(vm, DT_AND) { let right = vm_eq(vm); left = GcVal::bool_v(left.is_truthy() && right.is_truthy()) }
+    return left
+}
+fn vm_or(vm: ptr<DynVm>) -> GcVal {
+    let mut left = vm_and(vm)
+    while vm_match(vm, DT_OR) { let right = vm_and(vm); left = GcVal::bool_v(left.is_truthy() || right.is_truthy()) }
+    return left
+}
+
+fn vm_exec_block(vm: ptr<DynVm>) {
+    vm_match(vm, DT_LB)
+    while vm_peek(vm).kind != DT_RB && vm_peek(vm).kind != DT_EOF {
+        unsafe { if vm.returning || vm.throwing { break } }
+        vm_exec_stmt(vm)
+    }
+    let mut depth: i64 = 1
+    while depth > 0 && vm_peek(vm).kind != DT_EOF {
+        let t = vm_adv(vm)
+        if t.kind == DT_LB { depth += 1 } else if t.kind == DT_RB { depth -= 1 }
+    }
+}
+
+fn vm_exec_stmt(vm: ptr<DynVm>) {
+    unsafe { if vm.returning || vm.throwing { return } }
+    let k: i32 = vm_peek(vm).kind
+    if k == DT_FN {
+        vm_adv(vm); let nm = vm_adv(vm); vm_match(vm, DT_LP)
+        let mut ptok: usize = 0; unsafe { ptok = vm.pos }
+        let mut pcnt: usize = 0
+        while vm_peek(vm).kind != DT_RP && vm_peek(vm).kind != DT_EOF { vm_adv(vm); pcnt += 1; if !vm_match(vm, DT_COMMA) { break } }
+        vm_match(vm, DT_RP)
+        let mut btok: usize = 0; unsafe { btok = vm.pos }
+        vm_skip_block(vm)
+        unsafe { vm.fns.push(DynFnDef { name: nm.text, param_tok: ptok, param_cnt: pcnt, body_tok: btok }) }
+        return
+    }
+    if k == DT_VAR { vm_adv(vm); let nm = vm_adv(vm); vm_match(vm, DT_ASSIGN); vm_set_var(vm, nm.text, vm_expr(vm), true); return }
+    if k == DT_RET { vm_adv(vm); let v = vm_expr(vm); unsafe { vm.gc.set_root(0, v); vm.returning = true }
+ return }
+    if k == DT_THROW { vm_adv(vm); let v = vm_expr(vm); unsafe { vm.gc.set_root(1, v); vm.throwing = true }
+ return }
+    if k == DT_TRY {
+        vm_adv(vm)
+        vm_exec_block(vm)
+        if vm_match(vm, DT_CATCH) {
+            let mut has_var: bool = false
+            let mut err_nm = Str::from_cstr("")
+            if vm_peek(vm).kind == DT_IDENT { has_var = true; err_nm = vm_adv(vm).text }
+            let mut was_thrown: bool = false
+            unsafe { was_thrown = vm.throwing }
+            if was_thrown {
+                unsafe {
+                    vm.throwing = false
+                    if has_var { vm_set_var(vm, err_nm, vm.gc.get_root(1), true) }
+                }
+                vm_exec_block(vm)
+            } else {
+                vm_skip_block(vm)
+            }
+        }
+        return
+    }
+    if k == DT_IF {
+        vm_adv(vm)
+        if vm_expr(vm).is_truthy() {
+            vm_exec_block(vm)
+            if vm_match(vm, DT_ELSE) {
+                if vm_peek(vm).kind == DT_IF {
+                    vm_adv(vm); while vm_peek(vm).kind != DT_LB && vm_peek(vm).kind != DT_EOF { vm_adv(vm) }
+                    vm_skip_block(vm); if vm_match(vm, DT_ELSE) { vm_skip_block(vm) }
+                } else { vm_skip_block(vm) }
+            }
+        } else {
+            vm_skip_block(vm)
+            if vm_match(vm, DT_ELSE) { if vm_peek(vm).kind == DT_IF { vm_exec_stmt(vm) } else { vm_exec_block(vm) } }
+        }
+        return
+    }
+    if k == DT_WHILE {
+        vm_adv(vm); let mut cp: usize = 0; unsafe { cp = vm.pos }
+        while true {
+            unsafe { if vm.returning || vm.throwing { break }
+ vm.pos = cp }
+            if !vm_expr(vm).is_truthy() { vm_skip_block(vm); break }
+            vm_exec_block(vm)
+        }
+        return
+    }
+    if k == DT_FOR {
+        vm_adv(vm); let vnm = vm_adv(vm); vm_match(vm, DT_IN); let iter_v = vm_expr(vm)
+        unsafe {
+            let sr: usize = vm.gc.root_count(); vm.gc.push_root(iter_v)
+            let bp: usize = vm.pos
+            if vm.gc.obj_kind(iter_v) == OBJ_LIST {
+                let mut i: usize = 0
+                while i < vm.gc.list_len(iter_v) && !vm.returning && !vm.throwing {
+                    vm_set_var(vm, vnm.text, vm.gc.list_get(iter_v, i), false)
+                    vm.pos = bp; vm_exec_block(vm); i += 1
+                }
+            }
+            vm.pos = bp; vm_skip_block(vm); vm.gc.pop_roots(sr)
+        }
+        return
+    }
+    if k == DT_IDENT {
+        let mut nk: i32 = DT_EOF
+        unsafe { if vm.pos + 1 < vm.toks.count() { nk = vm.toks.get(vm.pos + 1).kind } }
+        if nk == DT_ASSIGN || nk == DT_PLUSEQ || nk == DT_MINUSEQ {
+            let nm = vm_adv(vm); vm_adv(vm); let rhs = vm_expr(vm)
+            if nk == DT_ASSIGN { vm_set_var(vm, nm.text, rhs, false) }
+            else {
+                let cur = vm_get_var(vm, nm.text)
+                unsafe {
+                    let nv = if nk == DT_PLUSEQ { vm.gc.dyn_add(cur, rhs) }
+                             else if cur.tag == GC_INT && rhs.tag == GC_INT { GcVal::int_v(cur.ival - rhs.ival) }
+                             else { GcVal::float_v(cur.as_f64() - rhs.as_f64()) }
+                    vm_set_var(vm, nm.text, nv, false)
+                }
+            }
+            return
+        }
+        if nk == DT_DOT {
+            let mut sp: usize = 0; unsafe { sp = vm.pos }
+            let nm = vm_adv(vm); vm_adv(vm); let fld = vm_adv(vm)
+            let opk: i32 = vm_peek(vm).kind
+            if opk == DT_ASSIGN || opk == DT_PLUSEQ || opk == DT_MINUSEQ {
+                vm_adv(vm); let target = vm_get_var(vm, nm.text)
+                unsafe {
+                    let sr: usize = vm.gc.root_count(); vm.gc.push_root(target)
+                    let rhs = vm_expr(vm)
+                    if vm.gc.obj_kind(target) == OBJ_MAP {
+                        if opk == DT_ASSIGN { vm.gc.map_set(target, fld.text, rhs) }
+                        else {
+                            let cur = vm.gc.map_get(target, fld.text)
+                            let nv = if opk == DT_PLUSEQ { vm.gc.dyn_add(cur, rhs) } else { GcVal::float_v(cur.as_f64() - rhs.as_f64()) }
+                            vm.gc.map_set(target, fld.text, nv)
+                        }
+                    }
+                    vm.gc.pop_roots(sr)
+                }
+                return
+            }
+            unsafe { vm.pos = sp }
+        }
+        if nk == DT_LBRK {
+            let mut sp: usize = 0; unsafe { sp = vm.pos }
+            let nm = vm_adv(vm); vm_adv(vm); let idx = vm_expr(vm); vm_match(vm, DT_RBRK)
+            if vm_match(vm, DT_ASSIGN) {
+                let target = vm_get_var(vm, nm.text)
+                unsafe {
+                    let sr: usize = vm.gc.root_count(); vm.gc.push_root(target); vm.gc.push_root(idx)
+                    let rhs = vm_expr(vm)
+                    let tk: i32 = vm.gc.obj_kind(target)
+                    if tk == OBJ_LIST { vm.gc.list_set(target, idx.ival as usize, rhs) }
+                    else if tk == OBJ_MAP {
+                        let mut arena = arena_new(512); defer arena_free(&arena)
+                        vm.gc.map_set(target, vm.gc.to_str(&arena, idx), rhs)
+                    }
+                    vm.gc.pop_roots(sr)
+                }
+                return
+            }
+            unsafe { vm.pos = sp }
+        }
+    }
+    vm_expr(vm)
+}
+
+fn read_embedded_exe_script(arena: ptr<Arena>) -> Str {
+    let mut spath: [u8; 512] = []
+    unsafe {
+        let n: u32 = GetModuleFileNameA(null, &spath[0], 510)
+        if n == 0 { return Str::from_cstr("") }
+        spath[n as usize] = 0
+    }
+    let raw = fs_read_file(arena, &spath[0])
+    let rlen: usize = raw.len()
+    if rlen <= 12 { return Str::from_cstr("") }
+    if !raw.sub(rlen - 8, rlen).eq(Str::from_cstr("NXDYN10!")) { return Str::from_cstr("") }
+    let slen: usize = (raw.at(rlen - 12) as usize) | ((raw.at(rlen - 11) as usize) << 8) |
+                      ((raw.at(rlen - 10) as usize) << 16) | ((raw.at(rlen - 9) as usize) << 24)
+    if slen == 0 || slen + 12 > rlen { return Str::from_cstr("") }
+    return raw.sub(rlen - 12 - slen, rlen - 12)
+}
+
+fn main() -> i32 {
+    let mut args = CliArgs::from_os()
+    defer args.free()
+    let mut arena = arena_new(4194304) // 4 MB arena for multi-file modules & SFX
+    defer arena_free(&arena)
+
+    let mut src = Str::from_cstr("")
+    let mut base_dir = Str::from_cstr("")
+    if args.len() >= 2 {
+        let p = args.at(1)
+        base_dir = dirname_of(p)
+        let pc = vm_cstr(p); defer vm_free_cstr(pc)
+        src = fs_read_file(&arena, pc)
+    } else {
+        src = read_embedded_exe_script(&arena)
+    }
+    if src.len() == 0 {
+        show("NEXUS Dynamic GC Runtime v10.1.0 -- Usage: nexus-dyn.exe <app.nxd> [args...]")
+        return 1
+    }
+
+    let mut toks = Vec<DTok>::new(512)
+    let mut seen = Vec<Str>::new(16)
+    defer seen.free()
+    load_module_tokens(&arena, src, base_dir, &toks, &seen)
+    toks.push(DTok { kind: DT_EOF, text: Str::from_cstr(""), ival: 0, fval: 0.0, line: 0 })
+
+    let mut vm = DynVm {
+        toks: toks, pos: 0,
+        gc: GcHeap::new_with_threshold(64),
+        vars: Vec<VarBind>::new(64),
+        fns: Vec<DynFnDef>::new(64),
+        gfx: Engine3D::new_headless(4, 4),
+        cli_list: GcVal::nil(),
+        frame: 0, returning: false, throwing: false, failed: false
+    }
+    defer vm.toks.free(); defer vm.vars.free(); defer vm.fns.free()
+    defer vm.gfx.free(); defer vm.gc.drop()
+    vm.gc.push_root(GcVal::nil()) // slot 0: return value
+    vm.gc.push_root(GcVal::nil()) // slot 1: thrown exception
+    vm.cli_list = vm.gc.new_list()
+    vm.gc.push_root(vm.cli_list)  // slot 2: CLI args list
+    let mut ai: usize = 2
+    while ai < args.len() { vm.gc.list_push(vm.cli_list, vm.gc.new_str(args.at(ai))); ai += 1 }
+
+    while vm_peek(&vm).kind != DT_EOF && !vm.returning && !vm.throwing { vm_exec_stmt(&vm) }
+    if vm.throwing {
+        let mut e_arena = arena_new(4096); defer arena_free(&e_arena)
+        show("[UNCAUGHT ERROR]")
+        show_str(vm.gc.to_str(&e_arena, vm.gc.get_root(1)))
+        return 1
+    }
+    return if vm.failed { 1 } else { 0 }
+}

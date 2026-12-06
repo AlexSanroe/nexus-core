@@ -1,0 +1,70 @@
+// NEXUS v4.0.0 -- NEXUS Games (2D RigidBody Physics, AABB Collisions, ECS World & Rasterizer)
+import "std/vec"
+import "std/media"
+
+struct Entity2D {
+    x: f64
+    y: f64
+    vx: f64
+    vy: f64
+    w: f64
+    h: f64
+    r: u8
+    g: u8
+    b: u8
+    dynamic: bool
+}
+
+fn aabb_overlaps(a: Entity2D, b: Entity2D) -> bool {
+    return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+}
+
+struct GameWorld {
+    width: f64
+    height: f64
+    gravity: f64
+    entities: Vec<Entity2D>
+}
+
+impl GameWorld {
+    fn new(w: f64, h: f64, gravity: f64) -> GameWorld {
+        return GameWorld { width: w, height: h, gravity: gravity, entities: Vec<Entity2D>::new(16) }
+    }
+
+    fn spawn(mut self, e: Entity2D) -> usize {
+        let id: usize = self.entities.count()
+        self.entities.push(e)
+        return id
+    }
+
+    fn step(mut self, dt: f64) {
+        let n: usize = self.entities.count()
+        for i in 0..n {
+            let mut e = self.entities.get(i)
+            if !e.dynamic { continue }
+            e.vy += self.gravity * dt
+            e.x += e.vx * dt
+            e.y += e.vy * dt
+            if e.x < 0.0 { e.x = 0.0; e.vx = -e.vx * 0.8 }
+            if e.x + e.w > self.width { e.x = self.width - e.w; e.vx = -e.vx * 0.8 }
+            if e.y + e.h > self.height { e.y = self.height - e.h; e.vy = -e.vy * 0.75 }
+            if e.y < 0.0 { e.y = 0.0; e.vy = -e.vy * 0.8 }
+            self.entities.set(i, e)
+        }
+    }
+
+    fn render_to(self, img: ptr<Image>) {
+        unsafe {
+            img.fill(15, 23, 42)
+            let n: usize = self.entities.count()
+            for i in 0..n {
+                let e = self.entities.get(i)
+                img.fill_rect(e.x as i64, e.y as i64, e.w as i64, e.h as i64, e.r, e.g, e.b)
+            }
+        }
+    }
+
+    fn free(mut self) {
+        self.entities.free()
+    }
+}

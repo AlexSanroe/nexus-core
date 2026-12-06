@@ -1,0 +1,186 @@
+// NEXUS Standard Library: std/stats -- Descriptive Statistics, Correlation & Linear Regression
+
+fn _sorted_copy(xs) {
+    n = len(xs)
+    out = []
+    i = 0
+    while i < n { list_push(out, xs[i]); i += 1 }
+    i = 1
+    while i < n {
+        key = out[i]
+        j = i - 1
+        while j >= 0 and out[j] > key {
+            out[j + 1] = out[j]
+            j -= 1
+        }
+        out[j + 1] = key
+        i += 1
+    }
+    return out
+}
+
+fn sum(xs) {
+    s = 0.0
+    i = 0
+    n = len(xs)
+    while i < n { s += xs[i]; i += 1 }
+    return s
+}
+
+fn mean(xs) {
+    n = len(xs)
+    if n == 0 { return 0.0 }
+    return sum(xs) / n
+}
+
+fn min_val(xs) {
+    n = len(xs)
+    if n == 0 { return 0.0 }
+    m = xs[0]
+    i = 1
+    while i < n {
+        if xs[i] < m { m = xs[i] }
+        i += 1
+    }
+    return m
+}
+
+fn max_val(xs) {
+    n = len(xs)
+    if n == 0 { return 0.0 }
+    m = xs[0]
+    i = 1
+    while i < n {
+        if xs[i] > m { m = xs[i] }
+        i += 1
+    }
+    return m
+}
+
+fn percentile(xs, p) {
+    n = len(xs)
+    if n == 0 { return 0.0 }
+    s = _sorted_copy(xs)
+    if p <= 0.0 { return s[0] }
+    if p >= 100.0 { return s[n - 1] }
+    pos = (p / 100.0) * (n - 1)
+    lo = int(math_floor(pos))
+    hi = int(math_ceil(pos))
+    if lo == hi { return s[lo] }
+    frac = pos - lo
+    return s[lo] + frac * (s[hi] - s[lo])
+}
+
+fn median(xs) {
+    return percentile(xs, 50.0)
+}
+
+fn variance(xs) {
+    n = len(xs)
+    if n == 0 { return 0.0 }
+    mu = mean(xs)
+    acc = 0.0
+    i = 0
+    while i < n {
+        d = xs[i] - mu
+        acc += d * d
+        i += 1
+    }
+    return acc / n
+}
+
+fn sample_variance(xs) {
+    n = len(xs)
+    if n <= 1 { return 0.0 }
+    mu = mean(xs)
+    acc = 0.0
+    i = 0
+    while i < n {
+        d = xs[i] - mu
+        acc += d * d
+        i += 1
+    }
+    return acc / (n - 1)
+}
+
+fn stddev(xs) {
+    return math_sqrt(variance(xs))
+}
+
+fn sample_stddev(xs) {
+    return math_sqrt(sample_variance(xs))
+}
+
+fn covariance(xs, ys) {
+    n = len(xs)
+    if n == 0 or len(ys) != n { return 0.0 }
+    mx = mean(xs)
+    my = mean(ys)
+    acc = 0.0
+    i = 0
+    while i < n {
+        acc += (xs[i] - mx) * (ys[i] - my)
+        i += 1
+    }
+    return acc / n
+}
+
+fn correlation(xs, ys) {
+    sx = stddev(xs)
+    sy = stddev(ys)
+    if sx == 0.0 or sy == 0.0 { return 0.0 }
+    return covariance(xs, ys) / (sx * sy)
+}
+
+fn linear_regression(xs, ys) {
+    n = len(xs)
+    if n == 0 or len(ys) != n { return { slope: 0.0, intercept: 0.0, r2: 0.0 } }
+    mx = mean(xs)
+    my = mean(ys)
+    vx = variance(xs)
+    if vx == 0.0 { return { slope: 0.0, intercept: my, r2: 0.0 } }
+    slope = covariance(xs, ys) / vx
+    intercept = my - slope * mx
+    r = correlation(xs, ys)
+    return { slope: slope, intercept: intercept, r2: r * r }
+}
+
+fn z_scores(xs) {
+    mu = mean(xs)
+    sd = stddev(xs)
+    out = []
+    i = 0
+    n = len(xs)
+    while i < n {
+        list_push(out, sd == 0.0 ? 0.0 : (xs[i] - mu) / sd)
+        i += 1
+    }
+    return out
+}
+
+fn normalize(xs) {
+    lo = min_val(xs)
+    hi = max_val(xs)
+    span = hi - lo
+    out = []
+    i = 0
+    n = len(xs)
+    while i < n {
+        list_push(out, span == 0.0 ? 0.0 : (xs[i] - lo) / span)
+        i += 1
+    }
+    return out
+}
+
+fn describe(xs) {
+    return {
+        count: len(xs),
+        mean: mean(xs),
+        median: median(xs),
+        std: stddev(xs),
+        min: min_val(xs),
+        max: max_val(xs),
+        p25: percentile(xs, 25.0),
+        p75: percentile(xs, 75.0)
+    }
+}

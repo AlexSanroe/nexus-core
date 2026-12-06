@@ -1,0 +1,187 @@
+// NEXUS v7.3.0 -- Subsystem 9/22: IEEE 802.3 CRC32 + Lossless LZSS Sliding-Window Compression (NXLZ)
+import "std/mem"
+import "std/str"
+import "std/vec"
+
+fn crc32_bytes(data: ptr<u8>, len: usize) -> u32 {
+    let mut crc: u32 = 0xFFFFFFFF
+    unsafe {
+        let mut i: usize = 0
+        while i < len {
+            crc = crc ^ (data[i] as u32)
+            let mut b: usize = 0
+            while b < 8 {
+                if (crc & 1) != 0 {
+                    crc = (crc >> 1) ^ 0xEDB88320
+                } else {
+                    crc = crc >> 1
+                }
+                b += 1
+            }
+            i += 1
+        }
+    }
+    return crc ^ 0xFFFFFFFF
+}
+
+fn crc32_str(s: Str) -> u32 {
+    let n: usize = s.len()
+    let mut crc: u32 = 0xFFFFFFFF
+    let mut i: usize = 0
+    while i < n {
+        crc = crc ^ (s.at(i) as u32)
+        let mut b: usize = 0
+        while b < 8 {
+            if (crc & 1) != 0 { crc = (crc >> 1) ^ 0xEDB88320 } else { crc = crc >> 1 }
+            b += 1
+        }
+        i += 1
+    }
+    return crc ^ 0xFFFFFFFF
+}
+
+fn lz_push_u32(out: ptr<Vec<u8>>, v: u32) {
+    unsafe {
+        out.push((v & 0xFF) as u8)
+        out.push(((v >> 8) & 0xFF) as u8)
+        out.push(((v >> 16) & 0xFF) as u8)
+        out.push(((v >> 24) & 0xFF) as u8)
+    }
+}
+
+fn lz_read_u32(buf: ptr<Vec<u8>>, off: usize) -> u32 {
+    unsafe {
+        let b0: u32 = buf.get(off) as u32
+        let b1: u32 = buf.get(off + 1) as u32
+        let b2: u32 = buf.get(off + 2) as u32
+        let b3: u32 = buf.get(off + 3) as u32
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    }
+}
+
+fn lz_flush_lits(out: ptr<Vec<u8>>, lits: ptr<Vec<u8>>) {
+    unsafe {
+        let n: usize = lits.count()
+        if n == 0 { return }
+        out.push(0)
+        out.push(n as u8)
+        let mut i: usize = 0
+        while i < n { out.push(lits.get(i)); i += 1 }
+        while lits.count() > 0 { lits.pop() }
+    }
+}
+
+// Lossless LZSS Compressor -> NXLZ Container (Header: "NXLZ" + orig_len + IEEE CRC32)
+fn lzss_compress(src: Str) -> Vec<u8> {
+    let n: usize = src.len()
+    let mut out = Vec<u8>::new(n + 32)
+    out.push('N'); out.push('X'); out.push('L'); out.push('Z')
+    lz_push_u32(&out, n as u32)
+    lz_push_u32(&out, crc32_str(src))
+
+    let mut lits = Vec<u8>::new(256)
+    defer lits.free()
+
+    let mut pos: usize = 0
+    while pos < n {
+        let mut best_len: usize = 0
+        let mut best_dist: usize = 0
+        let win_start: usize = if pos > 4096 { pos - 4096 } else { 0 }
+
+        if pos + 4 <= n {
+            let mut s: usize = pos
+            while s > win_start {
+                s -= 1
+                if src.at(s) == src.at(pos) && src.at(s + 1) == src.at(pos + 1) {
+                    let mut mlen: usize = 2
+                    let mut max_m: usize = n - pos
+                    if max_m > 255 { max_m = 255 }
+                    while mlen < max_m && src.at(s + mlen) == src.at(pos + mlen) {
+                        mlen += 1
+                    }
+                    if mlen > best_len {
+                        best_len = mlen
+                        best_dist = pos - s
+                        if best_len == 255 { break }
+                    }
+                }
+            }
+        }
+
+        if best_len >= 4 {
+            lz_flush_lits(&out, &lits)
+            out.push(1)
+            out.push((best_dist & 0xFF) as u8)
+            out.push(((best_dist >> 8) & 0xFF) as u8)
+            out.push(best_len as u8)
+            pos += best_len
+        } else {
+            lits.push(src.at(pos))
+            if lits.count() == 255 { lz_flush_lits(&out, &lits) }
+            pos += 1
+        }
+    }
+    lz_flush_lits(&out, &lits)
+    return out
+}
+
+// Lossless LZSS Decompressor with strict length + CRC32 verification
+fn lzss_decompress(arena: ptr<Arena>, comp: ptr<Vec<u8>>) -> Str {
+    unsafe {
+        if comp.count() < 12 { return Str::from_cstr("") }
+        if comp.get(0) != 'N' || comp.get(1) != 'X' || comp.get(2) != 'L' || comp.get(3) != 'Z' {
+            return Str::from_cstr("")
+        }
+        let orig_len: usize = lz_read_u32(comp, 4) as usize
+        let want_crc: u32 = lz_read_u32(comp, 8)
+
+        let mut dec = Vec<u8>::new(orig_len + 16)
+        defer dec.free()
+
+        let total: usize = comp.count()
+        let mut p: usize = 12
+        while p < total {
+            let tag: u8 = comp.get(p)
+            p += 1
+            if tag == 0 {
+                if p >= total { return Str::from_cstr("") }
+                let cnt: usize = comp.get(p) as usize
+                p += 1
+                let mut k: usize = 0
+                while k < cnt && p < total {
+                    dec.push(comp.get(p))
+                    p += 1
+                    k += 1
+                }
+            } else if tag == 1 {
+                if p + 3 > total { return Str::from_cstr("") }
+                let dlo: usize = comp.get(p) as usize
+                let dhi: usize = comp.get(p + 1) as usize
+                let dist: usize = dlo | (dhi << 8)
+                let mlen: usize = comp.get(p + 2) as usize
+                p += 3
+                if dist == 0 || dist > dec.count() { return Str::from_cstr("") }
+                let mut k: usize = 0
+                while k < mlen {
+                    let src_idx: usize = dec.count() - dist
+                    dec.push(dec.get(src_idx))
+                    k += 1
+                }
+            } else {
+                return Str::from_cstr("")
+            }
+        }
+
+        if dec.count() != orig_len { return Str::from_cstr("") }
+        let mem = malloc(orig_len + 1) as ptr<u8>
+        defer free(mem as ptr<void>)
+        let mut i: usize = 0
+        while i < orig_len { mem[i] = dec.get(i); i += 1 }
+        mem[orig_len] = 0
+        if crc32_bytes(mem, orig_len) != want_crc { return Str::from_cstr("") }
+
+        let mut sb = StrBuilder::in_arena(arena, orig_len + 16)
+        sb.push_str(Str::from_slice(mem[0..orig_len]))
+        return sb.as_str()
+    }
+}

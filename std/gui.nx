@@ -1,0 +1,107 @@
+// NEXUS v4.0.0 -- NEXUS Desktop GUI Framework (Direct Native Win32 user32.dll ABI)
+import "std/str"
+
+const WS_OVERLAPPEDWINDOW: u32 = 0x00CF0000
+const WS_VISIBLE: u32          = 0x10000000
+const WS_CHILD: u32            = 0x40000000
+const WM_DESTROY: u32          = 0x0002
+const WM_COMMAND: u32          = 0x0111
+const SW_SHOW: i32             = 5
+
+struct NxWndClassExA {
+    cbSize: u32
+    style: u32
+    lpfnWndProc: fn(ptr<void>, u32, u64, i64) -> i64
+    cbClsExtra: i32
+    cbWndExtra: i32
+    hInstance: ptr<void>
+    hIcon: ptr<void>
+    hCursor: ptr<void>
+    hbrBackground: ptr<void>
+    lpszMenuName: ptr<u8>
+    lpszClassName: ptr<u8>
+    hIconSm: ptr<void>
+}
+
+struct NxMsg {
+    hwnd: ptr<void>
+    message: u32
+    pad0: u32
+    wParam: u64
+    lParam: i64
+    time: u32
+    pt_x: i32
+    pt_y: i32
+    lPrivate: u32
+}
+
+extern "kernel32" {
+    fn GetModuleHandleA(name: ptr<u8>) -> ptr<void>
+}
+
+extern "user32" {
+    fn RegisterClassExA(wc: ptr<NxWndClassExA>) -> u16
+    fn CreateWindowExA(ex_style: u32, cls: ptr<u8>, title: ptr<u8>, style: u32,
+                       x: i32, y: i32, w: i32, h: i32,
+                       parent: ptr<void>, menu: ptr<void>, hinst: ptr<void>, param: ptr<void>) -> ptr<void>
+    fn ShowWindow(hwnd: ptr<void>, cmd: i32) -> i32
+    fn UpdateWindow(hwnd: ptr<void>) -> i32
+    fn DestroyWindow(hwnd: ptr<void>) -> i32
+    fn GetMessageA(msg: ptr<NxMsg>, hwnd: ptr<void>, fmin: u32, fmax: u32) -> i32
+    fn TranslateMessage(msg: ptr<NxMsg>) -> i32
+    fn DispatchMessageA(msg: ptr<NxMsg>) -> i64
+    fn DefWindowProcA(hwnd: ptr<void>, msg: u32, wp: u64, lp: i64) -> i64
+    fn PostQuitMessage(code: i32) -> void
+    fn MessageBoxA(hwnd: ptr<void>, text: ptr<u8>, cap: ptr<u8>, utype: u32) -> i32
+}
+
+fn gui_default_proc(hwnd: ptr<void>, msg: u32, wp: u64, lp: i64) -> i64 {
+    unsafe {
+        if msg == WM_DESTROY {
+            PostQuitMessage(0)
+            return 0
+        }
+        return DefWindowProcA(hwnd, msg, wp, lp)
+    }
+}
+
+fn gui_create_window(cls_name: ptr<u8>, title: ptr<u8>, w: i32, h: i32) -> ptr<void> {
+    unsafe {
+        let hinst = GetModuleHandleA(null)
+        let mut wc = NxWndClassExA {
+            cbSize: sizeof(NxWndClassExA) as u32,
+            style: 3,
+            lpfnWndProc: gui_default_proc,
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: null,
+            hCursor: null,
+            hbrBackground: (6 as usize) as ptr<void>,
+            lpszMenuName: null,
+            lpszClassName: cls_name,
+            hIconSm: null
+        }
+        RegisterClassExA(&wc)
+        return CreateWindowExA(0, cls_name, title, WS_OVERLAPPEDWINDOW, 100, 100, w, h, null, null, hinst, null)
+    }
+}
+
+fn gui_add_button(parent: ptr<void>, label: ptr<u8>, x: i32, y: i32, w: i32, h: i32, id: usize) -> ptr<void> {
+    unsafe {
+        let hinst = GetModuleHandleA(null)
+        return CreateWindowExA(0, "BUTTON", label, WS_CHILD | WS_VISIBLE, x, y, w, h, parent, id as ptr<void>, hinst, null)
+    }
+}
+
+fn gui_run_loop(hwnd: ptr<void>) {
+    unsafe {
+        ShowWindow(hwnd, SW_SHOW)
+        UpdateWindow(hwnd)
+        let mut msg = NxMsg { hwnd: null, message: 0, pad0: 0, wParam: 0, lParam: 0, time: 0, pt_x: 0, pt_y: 0, lPrivate: 0 }
+        while GetMessageA(&msg, null, 0, 0) > 0 {
+            TranslateMessage(&msg)
+            DispatchMessageA(&msg)
+        }
+    }
+}

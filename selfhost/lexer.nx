@@ -1,0 +1,527 @@
+// NEXUS Self-Hosted Compiler -- Full Lexer (BOM, nested /* */, raw/multiline strings, hex/bin/oct/floats, all tokens)
+import "common.nx"
+
+const TK_EOF: i32       = 0
+const TK_NL: i32        = 1
+const TK_IDENT: i32     = 2
+const TK_INT: i32       = 3
+const TK_FLOAT: i32     = 4
+const TK_STR: i32       = 5
+
+// Keywords
+const TK_FN: i32        = 6
+const TK_LET: i32       = 7
+const TK_MUT: i32       = 8
+const TK_STRUCT: i32    = 9
+const TK_EXTERN: i32    = 10
+const TK_IF: i32        = 11
+const TK_ELSE: i32      = 12
+const TK_WHILE: i32     = 13
+const TK_FOR: i32       = 14
+const TK_IN: i32        = 15
+const TK_RETURN: i32    = 16
+const TK_BREAK: i32     = 17
+const TK_CONTINUE: i32  = 18
+const TK_TRUE: i32      = 19
+const TK_FALSE: i32     = 20
+const TK_NULL: i32      = 21
+const TK_UNSAFE: i32    = 22
+const TK_DEFER: i32     = 23
+const TK_AS: i32        = 24
+const TK_IMPORT: i32    = 25
+const TK_SIZEOF: i32    = 26
+const TK_CONST: i32     = 27
+const TK_IMPL: i32      = 28
+const TK_ENUM: i32      = 29
+const TK_MATCH: i32     = 30
+const TK_TRAIT: i32     = 31
+const TK_TRY: i32       = 32
+const TK_DYN: i32       = 80
+const TK_COMPTIME: i32  = 81
+const TK_ASYNC: i32     = 82
+const TK_AWAIT: i32     = 83
+const TK_MACRO: i32     = 84
+const TK_DOLLAR: i32    = 85
+
+// Punctuation
+const TK_LP: i32        = 33
+const TK_RP: i32        = 34
+const TK_LB: i32        = 35
+const TK_RB: i32        = 36
+const TK_LBR: i32       = 37
+const TK_RBR: i32       = 38
+const TK_COMMA: i32     = 39
+const TK_COLON: i32     = 40
+const TK_CC: i32        = 41
+const TK_SEMI: i32      = 42
+const TK_DOT: i32       = 43
+const TK_DOTDOT: i32    = 44
+const TK_ELLIPSIS: i32  = 45
+const TK_ARROW: i32     = 46
+const TK_FATARROW: i32  = 47
+const TK_QUESTION: i32  = 48
+
+// Operators
+const TK_PLUS: i32      = 49
+const TK_MINUS: i32     = 50
+const TK_STAR: i32      = 51
+const TK_SLASH: i32     = 52
+const TK_MOD: i32       = 53
+const TK_ASSIGN: i32    = 54
+const TK_PLUSEQ: i32    = 55
+const TK_MINUSEQ: i32   = 56
+const TK_STAREQ: i32    = 57
+const TK_SLASHEQ: i32   = 58
+const TK_MODEQ: i32     = 59
+const TK_AMPEQ: i32     = 60
+const TK_PIPEEQ: i32    = 61
+const TK_CARETEQ: i32   = 62
+const TK_SHLEQ: i32     = 63
+const TK_SHREQ: i32     = 64
+const TK_EQ: i32        = 65
+const TK_NEQ: i32       = 66
+const TK_LT: i32        = 67
+const TK_LTE: i32       = 68
+const TK_GT: i32        = 69
+const TK_GTE: i32       = 70
+const TK_AND: i32       = 71
+const TK_OR: i32        = 72
+const TK_BANG: i32      = 73
+const TK_AMP: i32       = 74
+const TK_PIPE: i32      = 75
+const TK_CARET: i32     = 76
+const TK_TILDE: i32     = 77
+const TK_SHL: i32       = 78
+const TK_SHR: i32       = 79
+
+struct Token {
+    kind: i32
+    text: Str
+    ival: i64
+    fval: f64
+    span: Span
+}
+
+fn lex_is_alpha(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+fn lex_is_digit(c: u8) -> bool { return c >= '0' && c <= '9' }
+fn lex_is_alnum(c: u8) -> bool { return lex_is_alpha(c) || lex_is_digit(c) }
+fn lex_hex_val(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { return (c - '0') as i32 }
+    if c >= 'a' && c <= 'f' { return ((c - 'a') + 10) as i32 }
+    if c >= 'A' && c <= 'F' { return ((c - 'A') + 10) as i32 }
+    return -1
+}
+
+fn lex_match_kw(w: Str) -> i32 {
+    if w.eq(Str::from_cstr("fn"))       { return TK_FN }
+    if w.eq(Str::from_cstr("let"))      { return TK_LET }
+    if w.eq(Str::from_cstr("mut"))      { return TK_MUT }
+    if w.eq(Str::from_cstr("struct"))   { return TK_STRUCT }
+    if w.eq(Str::from_cstr("extern"))   { return TK_EXTERN }
+    if w.eq(Str::from_cstr("if"))       { return TK_IF }
+    if w.eq(Str::from_cstr("else"))     { return TK_ELSE }
+    if w.eq(Str::from_cstr("while"))    { return TK_WHILE }
+    if w.eq(Str::from_cstr("for"))      { return TK_FOR }
+    if w.eq(Str::from_cstr("in"))       { return TK_IN }
+    if w.eq(Str::from_cstr("return"))   { return TK_RETURN }
+    if w.eq(Str::from_cstr("break"))    { return TK_BREAK }
+    if w.eq(Str::from_cstr("continue")) { return TK_CONTINUE }
+    if w.eq(Str::from_cstr("true"))     { return TK_TRUE }
+    if w.eq(Str::from_cstr("false"))    { return TK_FALSE }
+    if w.eq(Str::from_cstr("null"))     { return TK_NULL }
+    if w.eq(Str::from_cstr("unsafe"))   { return TK_UNSAFE }
+    if w.eq(Str::from_cstr("defer"))    { return TK_DEFER }
+    if w.eq(Str::from_cstr("as"))       { return TK_AS }
+    if w.eq(Str::from_cstr("import"))   { return TK_IMPORT }
+    if w.eq(Str::from_cstr("sizeof"))   { return TK_SIZEOF }
+    if w.eq(Str::from_cstr("const"))    { return TK_CONST }
+    if w.eq(Str::from_cstr("impl"))     { return TK_IMPL }
+    if w.eq(Str::from_cstr("enum"))     { return TK_ENUM }
+    if w.eq(Str::from_cstr("match"))    { return TK_MATCH }
+    if w.eq(Str::from_cstr("trait"))    { return TK_TRAIT }
+    if w.eq(Str::from_cstr("try"))      { return TK_TRY }
+    if w.eq(Str::from_cstr("dyn"))      { return TK_DYN }
+    if w.eq(Str::from_cstr("comptime")) { return TK_COMPTIME }
+    if w.eq(Str::from_cstr("async"))    { return TK_ASYNC }
+    if w.eq(Str::from_cstr("await"))    { return TK_AWAIT }
+    if w.eq(Str::from_cstr("macro"))    { return TK_MACRO }
+    return TK_IDENT
+}
+
+fn nx_lex_file(pool: ptr<MemPool>, reg: ptr<SrcRegistry>, file_id: i32, src: Str) -> Vec<Token> {
+    let mut out = Vec<Token>::new(512)
+    let len: usize = src.len()
+    let mut i: usize = 0
+    let mut line: i32 = 1
+    let mut col: i32 = 1
+
+    if len >= 3 && src.at(0) == 0xEF && src.at(1) == 0xBB && src.at(2) == 0xBF {
+        i = 3
+    }
+
+    while i < len {
+        let c: u8 = src.at(i)
+        if c == ' ' || c == 9 || c == 13 {
+            i += 1
+            col += 1
+            continue
+        }
+        if c == 10 {
+            let sp = Span { file_id: file_id, line: line, col: col, offset: i as i32, len: 1 }
+            out.push(Token { kind: TK_NL, text: Str::from_cstr("\\n"), ival: 0, fval: 0.0, span: sp })
+            i += 1
+            line += 1
+            col = 1
+            continue
+        }
+        // Line comment
+        if c == '/' && i + 1 < len && src.at(i + 1) == '/' {
+            i += 2; col += 2
+            while i < len && src.at(i) != 10 { i += 1; col += 1 }
+            continue
+        }
+        // Nested block comment /* /* */ */
+        if c == '/' && i + 1 < len && src.at(i + 1) == '*' {
+            let sp_start = Span { file_id: file_id, line: line, col: col, offset: i as i32, len: 2 }
+            i += 2; col += 2
+            let mut depth: i32 = 1
+            while i < len && depth > 0 {
+                if i + 1 < len && src.at(i) == '/' && src.at(i + 1) == '*' {
+                    depth += 1; i += 2; col += 2; continue
+                }
+                if i + 1 < len && src.at(i) == '*' && src.at(i + 1) == '/' {
+                    depth -= 1; i += 2; col += 2; continue
+                }
+                if src.at(i) == 10 { line += 1; col = 1 } else { col += 1 }
+                i += 1
+            }
+            if depth != 0 {
+                diag_err(reg, pool, sp_start, Str::from_cstr("unterminated block comment"))
+            }
+            continue
+        }
+
+        let sp = Span { file_id: file_id, line: line, col: col, offset: i as i32, len: 1 }
+
+        // Raw string r#"..."#
+        if c == 'r' && i + 2 < len && src.at(i + 1) == '#' && src.at(i + 2) == 34 {
+            i += 3; col += 3
+            let mut sb = bb_new(128)
+            let mut closed: bool = false
+            while i < len {
+                if src.at(i) == 34 && i + 1 < len && src.at(i + 1) == '#' {
+                    i += 2; col += 2; closed = true; break
+                }
+                let ch = src.at(i)
+                i += 1
+                if ch == 13 { col += 1; continue }
+                if ch == 10 { line += 1; col = 1 } else { col += 1 }
+                bb_u8(&sb, ch)
+            }
+            if !closed {
+                diag_err(reg, pool, sp, Str::from_cstr("unterminated raw string literal"))
+            }
+            let sl = bb_len(&sb)
+            bb_u8(&sb, 0)
+            let mut rs = Str::from_cstr("")
+            unsafe {
+                let pmem = pool_alloc(pool, sl + 1, 1) as ptr<u8>
+                if sl > 0 { memcpy(pmem as ptr<void>, sb.data.data as ptr<void>, sl) }
+                pmem[sl] = 0
+                rs = Str { bytes: pmem[0..sl] }
+            }
+            bb_free(&sb)
+            out.push(Token { kind: TK_STR, text: rs, ival: 0, fval: 0.0, span: sp })
+            continue
+        }
+
+        // Identifiers & Keywords
+        if lex_is_alpha(c) {
+            let st: usize = i
+            while i < len && lex_is_alnum(src.at(i)) { i += 1; col += 1 }
+            let word = src.sub(st, i)
+            let kw = lex_match_kw(word)
+            let mut tok_sp = sp
+            tok_sp.len = (i - st) as i32
+            out.push(Token { kind: kw, text: word, ival: 0, fval: 0.0, span: tok_sp })
+            continue
+        }
+
+        // Numbers: 0x/0b/0o, integer, float with optional scientific exponent and '_' separators
+        if lex_is_digit(c) {
+            let st: usize = i
+            if c == '0' && i + 1 < len {
+                let pfx = src.at(i + 1)
+                if pfx == 'x' || pfx == 'X' || pfx == 'b' || pfx == 'B' || pfx == 'o' || pfx == 'O' {
+                    let mut base: i64 = 16
+                    if pfx == 'b' || pfx == 'B' { base = 2 }
+                    else if pfx == 'o' || pfx == 'O' { base = 8 }
+                    i += 2; col += 2
+                    let dst_st: usize = i
+                    let mut acc: u64 = 0
+                    let mut dcnt: i32 = 0
+                    while i < len {
+                        let d = src.at(i)
+                        if d == '_' { i += 1; col += 1; continue }
+                        let hv = lex_hex_val(d)
+                        if hv >= 0 && (hv as i64) < base {
+                            acc = acc * (base as u64) + (hv as u64)
+                            dcnt += 1
+                            i += 1; col += 1
+                        } else {
+                            break
+                        }
+                    }
+                    if dcnt == 0 {
+                        diag_err(reg, pool, sp, Str::from_cstr("expected digits after numeric base prefix"))
+                    }
+                    let _ = dst_st
+                    let mut tok_sp = sp
+                    tok_sp.len = (i - st) as i32
+                    out.push(Token { kind: TK_INT, text: src.sub(st, i), ival: acc as i64, fval: 0.0, span: tok_sp })
+                    continue
+                }
+            }
+            let mut is_float: bool = false
+            while i < len && (lex_is_digit(src.at(i)) || src.at(i) == '_') { i += 1; col += 1 }
+            if i + 1 < len && src.at(i) == '.' && lex_is_digit(src.at(i + 1)) {
+                is_float = true
+                i += 1; col += 1
+                while i < len && (lex_is_digit(src.at(i)) || src.at(i) == '_') { i += 1; col += 1 }
+            }
+            if i < len && (src.at(i) == 'e' || src.at(i) == 'E') {
+                let mut valid_exp: bool = false
+                if i + 1 < len && lex_is_digit(src.at(i + 1)) { valid_exp = true }
+                else if i + 2 < len && (src.at(i + 1) == '+' || src.at(i + 1) == '-') && lex_is_digit(src.at(i + 2)) { valid_exp = true }
+                if valid_exp {
+                    is_float = true
+                    i += 1; col += 1
+                    if src.at(i) == '+' || src.at(i) == '-' { i += 1; col += 1 }
+                    while i < len && (lex_is_digit(src.at(i)) || src.at(i) == '_') { i += 1; col += 1 }
+                }
+            }
+            let lex = src.sub(st, i)
+            let mut tok_sp = sp
+            tok_sp.len = (i - st) as i32
+            if is_float {
+                let fv = nx_str_parse_f64(pool, lex)
+                out.push(Token { kind: TK_FLOAT, text: lex, ival: 0, fval: fv, span: tok_sp })
+            } else {
+                let mut iv: u64 = 0
+                let mut k: usize = 0
+                while k < lex.len() {
+                    let ch = lex.at(k)
+                    if ch != '_' { iv = iv * 10 + ((ch - '0') as u64) }
+                    k += 1
+                }
+                out.push(Token { kind: TK_INT, text: lex, ival: iv as i64, fval: 0.0, span: tok_sp })
+            }
+            continue
+        }
+
+        // Character literal
+        if c == 39 {
+            i += 1; col += 1
+            if i >= len {
+                diag_err(reg, pool, sp, Str::from_cstr("unterminated character literal"))
+                break
+            }
+            let mut ch: u8 = src.at(i)
+            i += 1; col += 1
+            if ch == 92 && i < len {
+                let esc = src.at(i)
+                i += 1; col += 1
+                if esc == 'n'      { ch = 10 }
+                else if esc == 'r' { ch = 13 }
+                else if esc == 't' { ch = 9 }
+                else if esc == '0' { ch = 0 }
+                else if esc == 92  { ch = 92 }
+                else if esc == 39  { ch = 39 }
+                else if esc == 34  { ch = 34 }
+                else if esc == 'x' && i + 1 < len {
+                    let hi = lex_hex_val(src.at(i))
+                    let lo = lex_hex_val(src.at(i + 1))
+                    if hi >= 0 && lo >= 0 { ch = ((hi * 16) + lo) as u8; i += 2; col += 2 }
+                } else { ch = esc }
+            }
+            if i >= len || src.at(i) != 39 {
+                diag_err(reg, pool, sp, Str::from_cstr("unterminated character literal"))
+            } else {
+                i += 1; col += 1
+            }
+            let lex = pool_i64_str(pool, ch as i64)
+            out.push(Token { kind: TK_INT, text: lex, ival: ch as i64, fval: 0.0, span: sp })
+            continue
+        }
+
+        // Multi-line string """..."""
+        if c == 34 && i + 2 < len && src.at(i + 1) == 34 && src.at(i + 2) == 34 {
+            i += 3; col += 3
+            if i < len && src.at(i) == 13 { i += 1; col += 1 }
+            if i < len && src.at(i) == 10 { i += 1; line += 1; col = 1 }
+            let mut sb = bb_new(256)
+            let mut closed: bool = false
+            while i < len {
+                if i + 2 < len && src.at(i) == 34 && src.at(i + 1) == 34 && src.at(i + 2) == 34 {
+                    i += 3; col += 3; closed = true; break
+                }
+                let ch = src.at(i)
+                i += 1
+                if ch == 13 { col += 1; continue }
+                if ch == 10 { line += 1; col = 1 } else { col += 1 }
+                bb_u8(&sb, ch)
+            }
+            if !closed { diag_err(reg, pool, sp, Str::from_cstr("unterminated multi-line string literal")) }
+            let sl = bb_len(&sb)
+            let mut ms = Str::from_cstr("")
+            unsafe {
+                let pmem = pool_alloc(pool, sl + 1, 1) as ptr<u8>
+                if sl > 0 { memcpy(pmem as ptr<void>, sb.data.data as ptr<void>, sl) }
+                pmem[sl] = 0
+                ms = Str { bytes: pmem[0..sl] }
+            }
+            bb_free(&sb)
+            out.push(Token { kind: TK_STR, text: ms, ival: 0, fval: 0.0, span: sp })
+            continue
+        }
+
+        // Regular string literal "..."
+        if c == 34 {
+            i += 1; col += 1
+            let mut sb = bb_new(64)
+            let mut closed: bool = false
+            while i < len {
+                let mut ch = src.at(i)
+                i += 1; col += 1
+                if ch == 34 { closed = true; break }
+                if ch == 10 {
+                    diag_err(reg, pool, sp, Str::from_cstr("unterminated string literal"))
+                    line += 1; col = 1
+                    break
+                }
+                if ch == 92 && i < len {
+                    let esc = src.at(i)
+                    i += 1; col += 1
+                    if esc == 'n'      { ch = 10 }
+                    else if esc == 'r' { ch = 13 }
+                    else if esc == 't' { ch = 9 }
+                    else if esc == '0' { ch = 0 }
+                    else if esc == 'a' { ch = 7 }
+                    else if esc == 'b' { ch = 8 }
+                    else if esc == 'f' { ch = 12 }
+                    else if esc == 'v' { ch = 11 }
+                    else if esc == 92  { ch = 92 }
+                    else if esc == 39  { ch = 39 }
+                    else if esc == 34  { ch = 34 }
+                    else if esc == 'x' && i + 1 < len {
+                        let hi = lex_hex_val(src.at(i))
+                        let lo = lex_hex_val(src.at(i + 1))
+                        if hi >= 0 && lo >= 0 { ch = ((hi * 16) + lo) as u8; i += 2; col += 2 }
+                        else { diag_err(reg, pool, sp, Str::from_cstr("invalid hex escape sequence")) }
+                    } else { ch = esc }
+                }
+                bb_u8(&sb, ch)
+            }
+            if !closed { diag_err(reg, pool, sp, Str::from_cstr("unterminated string literal")) }
+            let sl = bb_len(&sb)
+            let mut ds = Str::from_cstr("")
+            unsafe {
+                let pmem = pool_alloc(pool, sl + 1, 1) as ptr<u8>
+                if sl > 0 { memcpy(pmem as ptr<void>, sb.data.data as ptr<void>, sl) }
+                pmem[sl] = 0
+                ds = Str { bytes: pmem[0..sl] }
+            }
+            bb_free(&sb)
+            out.push(Token { kind: TK_STR, text: ds, ival: 0, fval: 0.0, span: sp })
+            continue
+        }
+
+        // 3-char operators
+        if i + 2 < len {
+            let b = src.at(i + 1)
+            let d = src.at(i + 2)
+            let mut k3: i32 = TK_EOF
+            if c == '.' && b == '.' && d == '.'      { k3 = TK_ELLIPSIS }
+            else if c == '<' && b == '<' && d == '=' { k3 = TK_SHLEQ }
+            else if c == '>' && b == '>' && d == '=' { k3 = TK_SHREQ }
+            if k3 != TK_EOF {
+                let mut tok_sp = sp; tok_sp.len = 3
+                out.push(Token { kind: k3, text: src.sub(i, i + 3), ival: 0, fval: 0.0, span: tok_sp })
+                i += 3; col += 3
+                continue
+            }
+        }
+
+        // 2-char operators
+        if i + 1 < len {
+            let b = src.at(i + 1)
+            let mut k2: i32 = TK_EOF
+            if c == '-' && b == '>'      { k2 = TK_ARROW }
+            else if c == '.' && b == '.' { k2 = TK_DOTDOT }
+            else if c == ':' && b == ':' { k2 = TK_CC }
+            else if c == '=' && b == '>' { k2 = TK_FATARROW }
+            else if c == '+' && b == '=' { k2 = TK_PLUSEQ }
+            else if c == '-' && b == '=' { k2 = TK_MINUSEQ }
+            else if c == '*' && b == '=' { k2 = TK_STAREQ }
+            else if c == '/' && b == '=' { k2 = TK_SLASHEQ }
+            else if c == '%' && b == '=' { k2 = TK_MODEQ }
+            else if c == '&' && b == '=' { k2 = TK_AMPEQ }
+            else if c == '|' && b == '=' { k2 = TK_PIPEEQ }
+            else if c == '^' && b == '=' { k2 = TK_CARETEQ }
+            else if c == '=' && b == '=' { k2 = TK_EQ }
+            else if c == '!' && b == '=' { k2 = TK_NEQ }
+            else if c == '<' && b == '=' { k2 = TK_LTE }
+            else if c == '>' && b == '=' { k2 = TK_GTE }
+            else if c == '&' && b == '&' { k2 = TK_AND }
+            else if c == '|' && b == '|' { k2 = TK_OR }
+            else if c == '<' && b == '<' { k2 = TK_SHL }
+            else if c == '>' && b == '>' { k2 = TK_SHR }
+            if k2 != TK_EOF {
+                let mut tok_sp = sp; tok_sp.len = 2
+                out.push(Token { kind: k2, text: src.sub(i, i + 2), ival: 0, fval: 0.0, span: tok_sp })
+                i += 2; col += 2
+                continue
+            }
+        }
+
+        // 1-char operators & punctuation
+        let mut k1: i32 = TK_EOF
+        if c == '('      { k1 = TK_LP }
+        else if c == ')' { k1 = TK_RP }
+        else if c == '{' { k1 = TK_LB }
+        else if c == '}' { k1 = TK_RB }
+        else if c == '[' { k1 = TK_LBR }
+        else if c == ']' { k1 = TK_RBR }
+        else if c == ',' { k1 = TK_COMMA }
+        else if c == ':' { k1 = TK_COLON }
+        else if c == ';' { k1 = TK_SEMI }
+        else if c == '.' { k1 = TK_DOT }
+        else if c == '?' { k1 = TK_QUESTION }
+        else if c == '$' { k1 = TK_DOLLAR }
+        else if c == '+' { k1 = TK_PLUS }
+        else if c == '-' { k1 = TK_MINUS }
+        else if c == '*' { k1 = TK_STAR }
+        else if c == '/' { k1 = TK_SLASH }
+        else if c == '%' { k1 = TK_MOD }
+        else if c == '=' { k1 = TK_ASSIGN }
+        else if c == '<' { k1 = TK_LT }
+        else if c == '>' { k1 = TK_GT }
+        else if c == '!' { k1 = TK_BANG }
+        else if c == '&' { k1 = TK_AMP }
+        else if c == '|' { k1 = TK_PIPE }
+        else if c == '^' { k1 = TK_CARET }
+        else if c == '~' { k1 = TK_TILDE }
+        if k1 == TK_EOF {
+            diag_err(reg, pool, sp, Str::from_cstr("unexpected character"))
+        } else {
+            out.push(Token { kind: k1, text: src.sub(i, i + 1), ival: 0, fval: 0.0, span: sp })
+        }
+        i += 1; col += 1
+    }
+
+    let eof_sp = Span { file_id: file_id, line: line, col: col, offset: len as i32, len: 1 }
+    out.push(Token { kind: TK_EOF, text: Str::from_cstr("EOF"), ival: 0, fval: 0.0, span: eof_sp })
+    return out
+}

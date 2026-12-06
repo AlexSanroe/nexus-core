@@ -1,0 +1,37 @@
+// NEXUS 1.0 Flagship App 2: ETL + SQL GROUP BY + 256-bit AVX2 Tensor Scoring + Encrypted Backup
+rows = [
+    ["region", "units", "price"],
+    ["apac", "120", "45"],
+    ["emea", "85", "60"],
+    ["apac", "200", "45"],
+    ["amer", "150", "50"]
+]
+csv_raw = csv_stringify(rows)
+parsed = csv_parse(csv_raw)
+assert(len(parsed) == 5, "CSV parse exact")
+
+db = sql_open("build/v26_etl.nxsql")
+sql_exec(db, "CREATE TABLE sales (region, units, revenue)")
+sql_exec(db, "DELETE FROM sales")
+i = 1
+while i < len(parsed) {
+    reg = parsed[i][0]
+    u = float(parsed[i][1])
+    p = float(parsed[i][2])
+    sql_exec(db, "INSERT INTO sales (region, units, revenue) VALUES ('${reg}', ${u}, ${u * p})")
+    i += 1
+}
+
+summary = sql_exec(db, "SELECT region, COUNT(*) AS orders, SUM(revenue) AS total_rev FROM sales GROUP BY region ORDER BY total_rev DESC")
+assert(len(summary) == 3 and summary[0].region == "apac" and summary[0].total_rev == 14400, "ETL SQL GROUP BY exact")
+
+weights = tensor_new(500000, 0.25)
+signals = tensor_new(500000, 4.0)
+score = tensor_dot(weights, signals)
+assert(score == 500000.0, "AVX2 Tensor scoring exact")
+
+backup = crypto_encrypt("etl-backup-key", compress_str(json_stringify({ summary: summary, score: score })))
+restored = json_parse(decompress_str(crypto_decrypt("etl-backup-key", backup)))
+assert(restored.score == 500000.0 and restored.summary[0].total_rev == 14400, "Encrypted compressed ETL backup exact")
+
+print("[PASS] App 2 (nexus_data_pipeline): CSV -> SQL GROUP BY (apac=14400) -> AVX2 Score (500000) -> LZSS+ChaCha20 OK")

@@ -1,0 +1,6 @@
+fn main() -> i32 {
+    let a: i64x4 = i64x4__splat(8)
+    let b: i64x4 = i64x4__splat(2)
+    let c = a / b
+    return 0
+}

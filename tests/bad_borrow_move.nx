@@ -1,0 +1,20 @@
+struct Tok {
+    id: i64
+}
+
+impl Tok {
+    fn drop(mut self) {
+        self.id = 0
+    }
+}
+
+fn take(t: Tok) -> i64 {
+    return t.id
+}
+
+fn main() -> i32 {
+    let tok = Tok { id: 99 }
+    let r: &Tok = &tok
+    let v = take(tok)
+    return (v + r.id) as i32
+}

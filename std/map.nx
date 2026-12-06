@@ -1,0 +1,172 @@
+// NEXUS Standard Library: Zero-Cost Monomorphized String HashMap StrMap<V>
+import "std/mem"
+import "std/str"
+
+fn strmap_hash(s: Str) -> u64 {
+    let mut h: u64 = 1469598103934665603
+    let n: usize = s.len()
+    let mut i: usize = 0
+    while i < n {
+        h = (h ^ (s.at(i) as u64)) * 1099511628211
+        i += 1
+    }
+    return h
+}
+
+struct StrMap<V> {
+    keys: ptr<Str>
+    vals: ptr<V>
+    states: ptr<u8>
+    len: usize
+    used: usize
+    cap: usize
+}
+
+impl StrMap<V> {
+    fn new(initial_cap: usize) -> StrMap<V> {
+        let mut c: usize = 8
+        while c < initial_cap { c = c * 2 }
+        let mut ks: ptr<Str> = null
+        let mut vs: ptr<V> = null
+        let mut st: ptr<u8> = null
+        unsafe {
+            ks = malloc(c * sizeof(Str)) as ptr<Str>
+            vs = malloc(c * sizeof(V)) as ptr<V>
+            st = malloc(c) as ptr<u8>
+            for i in 0..c { st[i] = 0 }
+        }
+        return StrMap<V> { keys: ks, vals: vs, states: st, len: 0, used: 0, cap: c }
+    }
+
+    fn set(mut self, key: Str, val: V) {
+        if (self.used + 1) * 10 >= self.cap * 7 {
+            let new_cap: usize = self.cap * 2
+            let mut nks: ptr<Str> = null
+            let mut nvs: ptr<V> = null
+            let mut nst: ptr<u8> = null
+            unsafe {
+                nks = malloc(new_cap * sizeof(Str)) as ptr<Str>
+                nvs = malloc(new_cap * sizeof(V)) as ptr<V>
+                nst = malloc(new_cap) as ptr<u8>
+                for i in 0..new_cap { nst[i] = 0 }
+
+                let nmask: usize = new_cap - 1
+                for i in 0..self.cap {
+                    if self.states[i] == 1 {
+                        let ok: Str = self.keys[i]
+                        let ov: V = self.vals[i]
+                        let mut slot: usize = (strmap_hash(ok) as usize) & nmask
+                        while nst[slot] == 1 {
+                            slot = (slot + 1) & nmask
+                        }
+                        nks[slot] = ok
+                        nvs[slot] = ov
+                        nst[slot] = 1
+                    }
+                }
+                free(self.keys as ptr<void>)
+                free(self.vals as ptr<void>)
+                free(self.states as ptr<void>)
+            }
+            self.keys = nks
+            self.vals = nvs
+            self.states = nst
+            self.cap = new_cap
+            self.used = self.len
+        }
+
+        let mask: usize = self.cap - 1
+        let mut idx: usize = (strmap_hash(key) as usize) & mask
+        let mut first_tomb: usize = self.cap
+        unsafe {
+            while self.states[idx] != 0 {
+                if self.states[idx] == 1 {
+                    let cur_k: Str = self.keys[idx]
+                    if cur_k.eq(key) {
+                        self.vals[idx] = val
+                        return
+                    }
+                }
+                if self.states[idx] == 2 && first_tomb == self.cap {
+                    first_tomb = idx
+                }
+                idx = (idx + 1) & mask
+            }
+            if first_tomb < self.cap {
+                self.keys[first_tomb] = key
+                self.vals[first_tomb] = val
+                self.states[first_tomb] = 1
+            } else {
+                self.keys[idx] = key
+                self.vals[idx] = val
+                self.states[idx] = 1
+                self.used += 1
+            }
+        }
+        self.len += 1
+    }
+
+    fn has(self, key: Str) -> bool {
+        let mask: usize = self.cap - 1
+        let mut idx: usize = (strmap_hash(key) as usize) & mask
+        unsafe {
+            while self.states[idx] != 0 {
+                if self.states[idx] == 1 {
+                    let cur_k: Str = self.keys[idx]
+                    if cur_k.eq(key) { return true }
+                }
+                idx = (idx + 1) & mask
+            }
+        }
+        return false
+    }
+
+    fn get(self, key: Str, fallback: V) -> V {
+        let mask: usize = self.cap - 1
+        let mut idx: usize = (strmap_hash(key) as usize) & mask
+        unsafe {
+            while self.states[idx] != 0 {
+                if self.states[idx] == 1 {
+                    let cur_k: Str = self.keys[idx]
+                    if cur_k.eq(key) { return self.vals[idx] }
+                }
+                idx = (idx + 1) & mask
+            }
+        }
+        return fallback
+    }
+
+    fn remove(mut self, key: Str) -> bool {
+        let mask: usize = self.cap - 1
+        let mut idx: usize = (strmap_hash(key) as usize) & mask
+        unsafe {
+            while self.states[idx] != 0 {
+                if self.states[idx] == 1 {
+                    let cur_k: Str = self.keys[idx]
+                    if cur_k.eq(key) {
+                        self.states[idx] = 2
+                        self.len -= 1
+                        return true
+                    }
+                }
+                idx = (idx + 1) & mask
+            }
+        }
+        return false
+    }
+
+    fn count(self) -> usize {
+        return self.len
+    }
+
+    fn free(mut self) {
+        unsafe {
+            if self.keys != null { free(self.keys as ptr<void>); self.keys = null }
+            if self.vals != null { free(self.vals as ptr<void>); self.vals = null }
+            if self.states != null { free(self.states as ptr<void>); self.states = null }
+        }
+        self.len = 0
+        self.used = 0
+        self.cap = 0
+    }
+}

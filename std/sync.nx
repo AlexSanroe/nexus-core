@@ -1,0 +1,137 @@
+// NEXUS v7.1.0 -- Subsystem 8: Native OS Concurrency (Mutex, Semaphore, Thread-Safe Blocking Channel)
+import "std/mem"
+import "std/thread"
+
+const SYNC_INFINITE: u32 = 0xFFFFFFFF
+
+extern "kernel32" {
+    fn InitializeCriticalSection(cs: ptr<void>) -> void
+    fn EnterCriticalSection(cs: ptr<void>) -> void
+    fn LeaveCriticalSection(cs: ptr<void>) -> void
+    fn DeleteCriticalSection(cs: ptr<void>) -> void
+    fn CreateSemaphoreA(attrs: ptr<void>, init_cnt: i32, max_cnt: i32, name: ptr<u8>) -> ptr<void>
+    fn ReleaseSemaphore(sem: ptr<void>, rel_cnt: i32, prev_cnt: ptr<i32>) -> i32
+    fn WaitForSingleObjectEx(h: ptr<void>, ms: u32, alertable: i32) -> u32
+}
+
+// Heap-pinned Win32 CRITICAL_SECTION (never moves in memory even if struct is copied/returned)
+struct Mutex {
+    cs: ptr<void>
+}
+
+impl Mutex {
+    fn new() -> Mutex {
+        unsafe {
+            let mem = malloc(64)
+            InitializeCriticalSection(mem)
+            return Mutex { cs: mem }
+        }
+    }
+
+    fn lock(self) {
+        unsafe { EnterCriticalSection(self.cs) }
+    }
+
+    fn unlock(self) {
+        unsafe { LeaveCriticalSection(self.cs) }
+    }
+
+    fn free(mut self) {
+        unsafe {
+            if self.cs != null {
+                DeleteCriticalSection(self.cs)
+                free(self.cs)
+                self.cs = null
+            }
+        }
+    }
+}
+
+struct Semaphore {
+    handle: ptr<void>
+}
+
+impl Semaphore {
+    fn new(init_cnt: i32, max_cnt: i32) -> Semaphore {
+        unsafe {
+            let h = CreateSemaphoreA(null, init_cnt, max_cnt, null)
+            return Semaphore { handle: h }
+        }
+    }
+
+    fn acquire(self) {
+        unsafe { WaitForSingleObjectEx(self.handle, SYNC_INFINITE, 0) }
+    }
+
+    fn acquire_timeout(self, ms: u32) -> bool {
+        unsafe { return WaitForSingleObjectEx(self.handle, ms, 0) == 0 }
+    }
+
+    fn release(self, count: i32) {
+        unsafe { ReleaseSemaphore(self.handle, count, null) }
+    }
+
+    fn free(mut self) {
+        unsafe {
+            if self.handle != null {
+                CloseHandle(self.handle)
+                self.handle = null
+            }
+        }
+    }
+}
+
+// Bounded Thread-Safe Blocking MPMC Ring-Buffer Channel (Zero Busy-Wait)
+struct ChannelI64 {
+    buf: ptr<i64>
+    cap: usize
+    head: usize
+    tail: usize
+    mu: Mutex
+    items: Semaphore
+    spaces: Semaphore
+}
+
+impl ChannelI64 {
+    fn new(cap: usize) -> ChannelI64 {
+        let mut c: usize = cap
+        if c < 2 { c = 2 }
+        let mut p: ptr<i64> = null
+        unsafe { p = malloc(c * sizeof(i64)) as ptr<i64> }
+        return ChannelI64 {
+            buf: p, cap: c, head: 0, tail: 0,
+            mu: Mutex::new(),
+            items: Semaphore::new(0, c as i32),
+            spaces: Semaphore::new(c as i32, c as i32)
+        }
+    }
+
+    fn send(mut self, val: i64) {
+        self.spaces.acquire()
+        self.mu.lock()
+        unsafe { self.buf[self.tail] = val }
+        self.tail = (self.tail + 1) % self.cap
+        self.mu.unlock()
+        self.items.release(1)
+    }
+
+    fn recv(mut self) -> i64 {
+        self.items.acquire()
+        self.mu.lock()
+        let mut v: i64 = 0
+        unsafe { v = self.buf[self.head] }
+        self.head = (self.head + 1) % self.cap
+        self.mu.unlock()
+        self.spaces.release(1)
+        return v
+    }
+
+    fn free(mut self) {
+        self.mu.free()
+        self.items.free()
+        self.spaces.free()
+        unsafe {
+            if self.buf != null { free(self.buf as ptr<void>); self.buf = null }
+        }
+    }
+}

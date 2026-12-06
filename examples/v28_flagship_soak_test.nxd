@@ -1,0 +1,46 @@
+// NEXUS 1.0.0 -- Phase 2 & 3 Long-Run Stability Soak Test (GC + Parameterized SQL + Thread-Safe WAL + Stdlib)
+import "std/collections" as col
+
+t0 = time_ms()
+
+// 1. Continuous Allocation + GC Pressure Soak (2,000 structured objects + string churn)
+i = 0
+acc = 0
+while i < 2000 {
+    rec = { id: i, tag: "soak_${i}", vals: [i, i + 1, i + 2] }
+    acc += rec.vals[2]
+    i += 1
+}
+gc_collect()
+assert(acc > 0 and gc_pause_ms() < 50.0, "GC soak pause stayed bounded")
+
+// 2. Continuous Parameterized SQL Soak (500 inserts + indexed lookups)
+db = sql_open("build/v28_soak.nxsql")
+sql_exec(db, "CREATE TABLE events (id, kind, val)")
+sql_exec(db, "DELETE FROM events")
+j = 0
+while j < 500 {
+    sql_exec(db, "INSERT INTO events (id, kind, val) VALUES (?, ?, ?)", [j, "ev_${j % 5}", j * 2])
+    j += 1
+}
+sql_exec(db, "CREATE INDEX idx_ev_id ON events (id)")
+r = sql_exec(db, "SELECT * FROM events WHERE id = ?", [499])
+assert(len(r) == 1 and r[0].val == 998, "SQL soak indexed lookup exact")
+
+// 3. Continuous WAL Soak (200 commits + atomic checkpoint compaction)
+wb = "build/v28_soak_wal"
+fs_remove(wb + ".snap"); fs_remove(wb + ".wal")
+w = wal_open(wb)
+k = 0
+while k < 200 {
+    wal_set(w, "k:${k}", k * 3)
+    k += 1
+}
+assert(wal_checkpoint(w), "WAL soak checkpoint succeeded")
+wal_close(w)
+w2 = wal_open(wb)
+assert(wal_get(w2, "k:199") == 597, "WAL soak reload exact")
+wal_close(w2)
+
+t1 = time_ms()
+print("[PASS] v28 Flagship Stability Soak Suite: 2,000 GC objs + 500 SQL rows + 200 WAL commits/checkpoint in ${t1 - t0} ms!")

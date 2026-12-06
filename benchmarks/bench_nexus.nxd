@@ -1,0 +1,41 @@
+fn count_primes(limit) {
+    cnt = 0
+    n = 2
+    while n <= limit {
+        is_p = 1
+        d = 2
+        while d * d <= n and is_p == 1 {
+            if n % d == 0 { is_p = 0 }
+            d += 1
+        }
+        if is_p == 1 { cnt += 1 }
+        n += 1
+    }
+    return cnt
+}
+
+// Warmup JIT
+count_primes(200)
+
+t0 = time_ms()
+pc = count_primes(100000)
+t_primes = time_ms() - t0
+assert(pc == 9592, "primes checksum")
+
+N = 4000000
+va = tensor_new(N, 1.5)
+vb = tensor_new(N, 2.0)
+t1 = time_ms()
+dp = tensor_dot(va, vb)
+t_dot = time_ms() - t1
+assert(dp > 11999999.0 and dp < 12000001.0, "dot checksum")
+
+M = 512
+ma = tensor_new(M * M, 1.0)
+mb = tensor_new(M * M, 2.0)
+t2 = time_ms()
+mc = tensor_matmul(ma, mb, M, M, M)
+t_mm = time_ms() - t2
+assert(mc[0] > 1023.9 and mc[0] < 1024.1, "matmul checksum")
+
+print(json_stringify({ lang: "NEXUS 1.0 (311.5 KB)", primes_ms: t_primes, dot4m_ms: t_dot, matmul512_ms: t_mm }))

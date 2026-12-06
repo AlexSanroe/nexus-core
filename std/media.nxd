@@ -1,0 +1,254 @@
+// NEXUS Standard Library: std/media -- 16-bit PCM WAV Audio Synthesizer & Native BMP Chart Renderer
+
+fn _put_u16_le(buf, off, v) {
+    iv = int(v)
+    buf[off + 0] = iv & 255
+    buf[off + 1] = (iv >> 8) & 255
+}
+
+fn _put_u32_le(buf, off, v) {
+    iv = int(v)
+    buf[off + 0] = iv & 255
+    buf[off + 1] = (iv >> 8) & 255
+    buf[off + 2] = (iv >> 16) & 255
+    buf[off + 3] = (iv >> 24) & 255
+}
+
+fn _clamp_sample(v) {
+    if v < -1.0 { return -1.0 }
+    if v >  1.0 { return  1.0 }
+    return v
+}
+
+// Mono 16-bit signed PCM WAV audio synthesizer and writer
+class WavAudio {
+    fn init(sample_rate) {
+        this.sample_rate = sample_rate ?? 22050
+        this.samples = []
+    }
+
+    // Append a pure sine wave tone (frequency in Hz, duration in seconds, amplitude 0.0..1.0)
+    fn add_sine(freq_hz, duration_sec, amp) {
+        a = amp ?? 0.5
+        sr = this.sample_rate
+        n = int(math_floor(sr * duration_sec))
+        two_pi = 6.283185307179586
+        i = 0
+        while i < n {
+            s = a * math_sin(two_pi * freq_hz * i / sr)
+            list_push(this.samples, _clamp_sample(s))
+            i += 1
+        }
+        return this
+    }
+
+    // Append a square wave tone
+    fn add_square(freq_hz, duration_sec, amp) {
+        a = amp ?? 0.4
+        sr = this.sample_rate
+        n = int(math_floor(sr * duration_sec))
+        two_pi = 6.283185307179586
+        i = 0
+        while i < n {
+            sv = math_sin(two_pi * freq_hz * i / sr)
+            list_push(this.samples, sv >= 0.0 ? a : -a)
+            i += 1
+        }
+        return this
+    }
+
+    // Append a multi-frequency chord (averaged sine tones)
+    fn add_chord(freqs, duration_sec, amp) {
+        a = amp ?? 0.5
+        nf = len(freqs)
+        if nf == 0 { return this }
+        sr = this.sample_rate
+        n = int(math_floor(sr * duration_sec))
+        two_pi = 6.283185307179586
+        scale = a / nf
+        i = 0
+        while i < n {
+            acc = 0.0
+            k = 0
+            while k < nf {
+                acc += math_sin(two_pi * freqs[k] * i / sr)
+                k += 1
+            }
+            list_push(this.samples, _clamp_sample(acc * scale))
+            i += 1
+        }
+        return this
+    }
+
+    // Append silence for duration_sec seconds
+    fn add_silence(duration_sec) {
+        n = int(math_floor(this.sample_rate * duration_sec))
+        i = 0
+        while i < n { list_push(this.samples, 0.0); i += 1 }
+        return this
+    }
+
+    // Encode PCM buffer into a valid RIFF/WAVE binary byte buffer
+    fn to_bytes() {
+        ns = len(this.samples)
+        data_sz = ns * 2
+        total = 44 + data_sz
+        buf = bytes_new(total)
+
+        // "RIFF"
+        buf[0] = 82; buf[1] = 73; buf[2] = 70; buf[3] = 70
+        _put_u32_le(buf, 4, 36 + data_sz)
+        // "WAVE"
+        buf[8] = 87; buf[9] = 65; buf[10] = 86; buf[11] = 69
+        // "fmt "
+        buf[12] = 102; buf[13] = 109; buf[14] = 116; buf[15] = 32
+        _put_u32_le(buf, 16, 16)
+        _put_u16_le(buf, 20, 1)
+        _put_u16_le(buf, 22, 1)
+        _put_u32_le(buf, 24, this.sample_rate)
+        _put_u32_le(buf, 28, this.sample_rate * 2)
+        _put_u16_le(buf, 32, 2)
+        _put_u16_le(buf, 34, 16)
+        // "data"
+        buf[36] = 100; buf[37] = 97; buf[38] = 116; buf[39] = 97
+        _put_u32_le(buf, 40, data_sz)
+
+        i = 0
+        while i < ns {
+            pcm = int(math_round(_clamp_sample(this.samples[i]) * 32767.0))
+            u = pcm < 0 ? (65536 + pcm) : pcm
+            off = 44 + i * 2
+            buf[off + 0] = u & 255
+            buf[off + 1] = (u >> 8) & 255
+            i += 1
+        }
+        return buf
+    }
+
+    // Write RIFF/WAVE binary audio file to disk
+    fn save_wav(path) {
+        return bytes_write_file(path, this.to_bytes())
+    }
+}
+
+// Inspect and validate a RIFF/WAVE file header on disk
+fn read_wav_info(path) {
+    buf = bytes_read_file(path)
+    if len(buf) < 44 { return { valid: false, error: "file_too_short" } }
+    riff = bytes_u32_le(buf, 0)
+    wave = bytes_u32_le(buf, 8)
+    valid = (riff == 1179011410 and wave == 1163280727)
+    channels = buf[22] + buf[23] * 256
+    sr = bytes_u32_le(buf, 24)
+    bps = buf[34] + buf[35] * 256
+    data_sz = bytes_u32_le(buf, 40)
+    bytes_per_sec = sr * channels * (bps / 8)
+    dur = bytes_per_sec > 0 ? (data_sz / bytes_per_sec) : 0.0
+    return {
+        valid: valid,
+        total_bytes: len(buf),
+        channels: channels,
+        sample_rate: sr,
+        bits_per_sample: bps,
+        data_bytes: data_sz,
+        duration_sec: dur
+    }
+}
+
+// Render a dark-theme (Obsidian Black + Blaze Orange + White) bar chart directly to a .bmp image
+fn bar_chart_bmp(path, values, width, height) {
+    w = width ?? 640
+    h = height ?? 360
+    win = win_open(w, h, "NEXUS Bar Chart", true)
+    win_clear(win, 0x09090B)
+
+    pad_l = 48; pad_r = 24; pad_t = 28; pad_b = 40
+    plot_w = w - pad_l - pad_r
+    plot_h = h - pad_t - pad_b
+
+    // Horizontal grid lines
+    g = 0
+    while g <= 4 {
+        gy = pad_t + int((plot_h * g) / 4)
+        win_line(win, pad_l, gy, w - pad_r, gy, 0x1E1E26)
+        g += 1
+    }
+
+    // Axes
+    win_line(win, pad_l, pad_t, pad_l, h - pad_b, 0xFFFFFF)
+    win_line(win, pad_l, h - pad_b, w - pad_r, h - pad_b, 0xFFFFFF)
+
+    n = len(values)
+    if n > 0 {
+        mx = values[0]
+        i = 1
+        while i < n { if values[i] > mx { mx = values[i] }; i += 1 }
+        if mx <= 0.0 { mx = 1.0 }
+
+        slot = int(plot_w / n)
+        bw = slot > 10 ? (slot - 8) : (slot > 2 ? slot - 1 : 1)
+        i = 0
+        while i < n {
+            v = values[i] > 0.0 ? values[i] : 0.0
+            bh = int((v / mx) * (plot_h - 6))
+            bx = pad_l + i * slot + 4
+            by = (h - pad_b) - bh
+            col = (i % 2 == 0) ? 0xFF5500 : 0xFF8833
+            if bh > 0 { win_rect(win, bx, by, bw, bh, col) }
+            i += 1
+        }
+    }
+
+    ok = win_save_bmp(win, path)
+    win_close(win)
+    return ok
+}
+
+// Render a dark-theme connected line chart directly to a .bmp image
+fn line_chart_bmp(path, values, width, height) {
+    w = width ?? 640
+    h = height ?? 360
+    win = win_open(w, h, "NEXUS Line Chart", true)
+    win_clear(win, 0x09090B)
+
+    pad_l = 48; pad_r = 24; pad_t = 28; pad_b = 40
+    plot_w = w - pad_l - pad_r
+    plot_h = h - pad_t - pad_b
+
+    g = 0
+    while g <= 4 {
+        gy = pad_t + int((plot_h * g) / 4)
+        win_line(win, pad_l, gy, w - pad_r, gy, 0x1E1E26)
+        g += 1
+    }
+    win_line(win, pad_l, pad_t, pad_l, h - pad_b, 0xFFFFFF)
+    win_line(win, pad_l, h - pad_b, w - pad_r, h - pad_b, 0xFFFFFF)
+
+    n = len(values)
+    if n >= 2 {
+        lo = values[0]; hi = values[0]
+        i = 1
+        while i < n {
+            if values[i] < lo { lo = values[i] }
+            if values[i] > hi { hi = values[i] }
+            i += 1
+        }
+        span = hi - lo
+        if span <= 0.0 { span = 1.0 }
+
+        prev_x = 0; prev_y = 0
+        i = 0
+        while i < n {
+            px = pad_l + int((plot_w * i) / (n - 1))
+            py = (h - pad_b) - int(((values[i] - lo) / span) * (plot_h - 12)) - 6
+            if i > 0 { win_line(win, prev_x, prev_y, px, py, 0xFF5500) }
+            win_circle(win, px, py, 4, 0xFFFFFF)
+            prev_x = px; prev_y = py
+            i += 1
+        }
+    }
+
+    ok = win_save_bmp(win, path)
+    win_close(win)
+    return ok
+}

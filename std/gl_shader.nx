@@ -1,0 +1,176 @@
+// NEXUS Standard Library: Modern Programmable OpenGL 3.3+ GLSL Shader & VAO/VBO Engine
+import "std/gl"
+
+const GL_VENDOR: u32                   = 0x1F00
+const GL_RENDERER: u32                 = 0x1F01
+const GL_VERSION: u32                  = 0x1F02
+const GL_SHADING_LANGUAGE_VERSION: u32 = 0x8B8C
+const GL_FLOAT: u32                    = 0x1406
+const GL_ARRAY_BUFFER: u32             = 0x8892
+const GL_STATIC_DRAW: u32              = 0x88E4
+const GL_FRAGMENT_SHADER: u32          = 0x8B30
+const GL_VERTEX_SHADER: u32            = 0x8B31
+const GL_COMPILE_STATUS: u32           = 0x8B81
+const GL_LINK_STATUS: u32              = 0x8B82
+
+extern "C" {
+    fn printf(fmt: ptr<u8>, ...) -> i32
+}
+
+extern "opengl32" {
+    fn wglGetProcAddress(name: ptr<u8>) -> ptr<void>
+    fn glGetString(name: u32) -> ptr<u8>
+    fn glDrawArrays(mode: u32, first: i32, count: i32) -> void
+}
+
+struct GlProcs {
+    CreateShader: fn(u32) -> u32
+    ShaderSource: fn(u32, i32, ptr<ptr<u8>>, ptr<i32>) -> void
+    CompileShader: fn(u32) -> void
+    GetShaderiv: fn(u32, u32, ptr<i32>) -> void
+    GetShaderInfoLog: fn(u32, i32, ptr<i32>, ptr<u8>) -> void
+    DeleteShader: fn(u32) -> void
+
+    CreateProgram: fn() -> u32
+    AttachShader: fn(u32, u32) -> void
+    LinkProgram: fn(u32) -> void
+    GetProgramiv: fn(u32, u32, ptr<i32>) -> void
+    GetProgramInfoLog: fn(u32, i32, ptr<i32>, ptr<u8>) -> void
+    UseProgram: fn(u32) -> void
+    DeleteProgram: fn(u32) -> void
+
+    GetUniformLocation: fn(u32, ptr<u8>) -> i32
+    Uniform1f: fn(i32, f32) -> void
+    Uniform2f: fn(i32, f32, f32) -> void
+    Uniform3f: fn(i32, f32, f32, f32) -> void
+
+    GenVertexArrays: fn(i32, ptr<u32>) -> void
+    BindVertexArray: fn(u32) -> void
+    GenBuffers: fn(i32, ptr<u32>) -> void
+    BindBuffer: fn(u32, u32) -> void
+    BufferData: fn(u32, isize, ptr<void>, u32) -> void
+    EnableVertexAttribArray: fn(u32) -> void
+    VertexAttribPointer: fn(u32, i32, u32, u8, i32, ptr<void>) -> void
+    ok: bool
+}
+
+fn gl_load_proc(name: ptr<u8>) -> ptr<void> {
+    unsafe {
+        let p = wglGetProcAddress(name)
+        let addr: usize = p as usize
+        if addr <= 3 { return null }
+        return p
+    }
+}
+
+fn gl_procs_load() -> GlProcs {
+    let mut g = GlProcs {}
+    unsafe {
+        let p0  = gl_load_proc("glCreateShader")
+        let p1  = gl_load_proc("glShaderSource")
+        let p2  = gl_load_proc("glCompileShader")
+        let p3  = gl_load_proc("glGetShaderiv")
+        let p4  = gl_load_proc("glGetShaderInfoLog")
+        let p5  = gl_load_proc("glDeleteShader")
+        let p6  = gl_load_proc("glCreateProgram")
+        let p7  = gl_load_proc("glAttachShader")
+        let p8  = gl_load_proc("glLinkProgram")
+        let p9  = gl_load_proc("glGetProgramiv")
+        let p10 = gl_load_proc("glGetProgramInfoLog")
+        let p11 = gl_load_proc("glUseProgram")
+        let p12 = gl_load_proc("glDeleteProgram")
+        let p13 = gl_load_proc("glGetUniformLocation")
+        let p14 = gl_load_proc("glUniform1f")
+        let p15 = gl_load_proc("glUniform2f")
+        let p16 = gl_load_proc("glUniform3f")
+        let p17 = gl_load_proc("glGenVertexArrays")
+        let p18 = gl_load_proc("glBindVertexArray")
+        let p19 = gl_load_proc("glGenBuffers")
+        let p20 = gl_load_proc("glBindBuffer")
+        let p21 = gl_load_proc("glBufferData")
+        let p22 = gl_load_proc("glEnableVertexAttribArray")
+        let p23 = gl_load_proc("glVertexAttribPointer")
+
+        if p0 == null || p6 == null || p17 == null || p19 == null {
+            return g
+        }
+
+        g.CreateShader            = p0  as fn(u32) -> u32
+        g.ShaderSource            = p1  as fn(u32, i32, ptr<ptr<u8>>, ptr<i32>) -> void
+        g.CompileShader           = p2  as fn(u32) -> void
+        g.GetShaderiv             = p3  as fn(u32, u32, ptr<i32>) -> void
+        g.GetShaderInfoLog        = p4  as fn(u32, i32, ptr<i32>, ptr<u8>) -> void
+        g.DeleteShader            = p5  as fn(u32) -> void
+        g.CreateProgram           = p6  as fn() -> u32
+        g.AttachShader            = p7  as fn(u32, u32) -> void
+        g.LinkProgram             = p8  as fn(u32) -> void
+        g.GetProgramiv            = p9  as fn(u32, u32, ptr<i32>) -> void
+        g.GetProgramInfoLog       = p10 as fn(u32, i32, ptr<i32>, ptr<u8>) -> void
+        g.UseProgram              = p11 as fn(u32) -> void
+        g.DeleteProgram           = p12 as fn(u32) -> void
+        g.GetUniformLocation      = p13 as fn(u32, ptr<u8>) -> i32
+        g.Uniform1f               = p14 as fn(i32, f32) -> void
+        g.Uniform2f               = p15 as fn(i32, f32, f32) -> void
+        g.Uniform3f               = p16 as fn(i32, f32, f32, f32) -> void
+        g.GenVertexArrays         = p17 as fn(i32, ptr<u32>) -> void
+        g.BindVertexArray         = p18 as fn(u32) -> void
+        g.GenBuffers              = p19 as fn(i32, ptr<u32>) -> void
+        g.BindBuffer              = p20 as fn(u32, u32) -> void
+        g.BufferData              = p21 as fn(u32, isize, ptr<void>, u32) -> void
+        g.EnableVertexAttribArray = p22 as fn(u32) -> void
+        g.VertexAttribPointer     = p23 as fn(u32, i32, u32, u8, i32, ptr<void>) -> void
+        g.ok = true
+    }
+    return g
+}
+
+fn gl_compile_shader(g: ptr<GlProcs>, kind: u32, src: ptr<u8>) -> u32 {
+    unsafe {
+        let sh: u32 = g.CreateShader(kind)
+        let src_ptr: ptr<u8> = src
+        g.ShaderSource(sh, 1, &src_ptr, null)
+        g.CompileShader(sh)
+
+        let mut status: i32 = 0
+        g.GetShaderiv(sh, GL_COMPILE_STATUS, &status)
+        if status == 0 {
+            let mut log_buf: [u8; 1024] = []
+            let mut log_len: i32 = 0
+            g.GetShaderInfoLog(sh, 1023, &log_len, &log_buf[0])
+            printf("[GLSL Shader Error]\n%s\n", &log_buf[0])
+            g.DeleteShader(sh)
+            return 0
+        }
+        return sh
+    }
+}
+
+fn gl_build_program(g: ptr<GlProcs>, vs_src: ptr<u8>, fs_src: ptr<u8>) -> u32 {
+    let vs: u32 = gl_compile_shader(g, GL_VERTEX_SHADER, vs_src)
+    if vs == 0 { return 0 }
+    let fs: u32 = gl_compile_shader(g, GL_FRAGMENT_SHADER, fs_src)
+    if fs == 0 {
+        unsafe { g.DeleteShader(vs) }
+        return 0
+    }
+    unsafe {
+        let prog: u32 = g.CreateProgram()
+        g.AttachShader(prog, vs)
+        g.AttachShader(prog, fs)
+        g.LinkProgram(prog)
+        g.DeleteShader(vs)
+        g.DeleteShader(fs)
+
+        let mut status: i32 = 0
+        g.GetProgramiv(prog, GL_LINK_STATUS, &status)
+        if status == 0 {
+            let mut log_buf: [u8; 1024] = []
+            let mut log_len: i32 = 0
+            g.GetProgramInfoLog(prog, 1023, &log_len, &log_buf[0])
+            printf("[GLSL Link Error]\n%s\n", &log_buf[0])
+            g.DeleteProgram(prog)
+            return 0
+        }
+        return prog
+    }
+}

@@ -1,0 +1,302 @@
+// NEXUS v6.0.0 -- Subsystems 18 & 19: Real-Time Interactive 2D/3D Rasterizer + Z-Buffer + Win32 GDI Blitter
+import "std/mem"
+import "std/gui"
+import "std/media"
+
+const PM_REMOVE: u32   = 1
+const DIB_RGB_COLORS: u32 = 0
+const SRCCOPY: u32     = 0x00CC0020
+const VK_ESCAPE: i32   = 0x1B
+
+struct NxBitmapInfoHeader {
+    biSize: u32
+    biWidth: i32
+    biHeight: i32
+    biPlanes: u16
+    biBitCount: u16
+    biCompression: u32
+    biSizeImage: u32
+    biXPelsPerMeter: i32
+    biYPelsPerMeter: i32
+    biClrUsed: u32
+    biClrImportant: u32
+}
+
+extern "user32" {
+    fn GetDC(hwnd: ptr<void>) -> ptr<void>
+    fn ReleaseDC(hwnd: ptr<void>, hdc: ptr<void>) -> i32
+    fn PeekMessageA(msg: ptr<NxMsg>, hwnd: ptr<void>, fmin: u32, fmax: u32, remove: u32) -> i32
+    fn GetAsyncKeyState(vkey: i32) -> i16
+}
+
+extern "gdi32" {
+    fn StretchDIBits(hdc: ptr<void>, dx: i32, dy: i32, dw: i32, dh: i32,
+                     sx: i32, sy: i32, sw: i32, sh: i32,
+                     bits: ptr<void>, bmi: ptr<NxBitmapInfoHeader>, usage: u32, rop: u32) -> i32
+}
+
+struct Vec3f {
+    x: f64
+    y: f64
+    z: f64
+}
+
+fn eng_cos(x: f64) -> f64 { return media_sin(x + 1.5707963267948966) }
+
+fn eng_rot_y(v: Vec3f, a: f64) -> Vec3f {
+    let c: f64 = eng_cos(a)
+    let s: f64 = media_sin(a)
+    return Vec3f { x: v.x * c + v.z * s, y: v.y, z: -v.x * s + v.z * c }
+}
+
+fn eng_rot_x(v: Vec3f, a: f64) -> Vec3f {
+    let c: f64 = eng_cos(a)
+    let s: f64 = media_sin(a)
+    return Vec3f { x: v.x, y: v.y * c - v.z * s, z: v.y * s + v.z * c }
+}
+
+fn eng_rgb(r: u8, g: u8, b: u8) -> u32 {
+    return ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+}
+
+struct Engine3D {
+    w: usize
+    h: usize
+    fb: ptr<u32>
+    zbuf: ptr<f32>
+    hwnd: ptr<void>
+    running: bool
+}
+
+impl Engine3D {
+    fn new_headless(w: usize, h: usize) -> Engine3D {
+        let total: usize = w * h
+        let mut fb: ptr<u32> = null
+        let mut zb: ptr<f32> = null
+        unsafe {
+            fb = malloc(total * sizeof(u32)) as ptr<u32>
+            zb = malloc(total * sizeof(f32)) as ptr<f32>
+        }
+        return Engine3D { w: w, h: h, fb: fb, zbuf: zb, hwnd: null, running: true }
+    }
+
+    fn new_window(title: ptr<u8>, w: usize, h: usize) -> Engine3D {
+        let mut e = Engine3D::new_headless(w, h)
+        e.hwnd = gui_create_window("NexusEngine3DWin", title, (w as i32) + 16, (h as i32) + 39)
+        unsafe {
+            if e.hwnd != null {
+                ShowWindow(e.hwnd, SW_SHOW)
+                UpdateWindow(e.hwnd)
+            }
+        }
+        return e
+    }
+
+    fn clear(mut self, color: u32) {
+        let total: usize = self.w * self.h
+        unsafe {
+            let mut i: usize = 0
+            while i < total {
+                self.fb[i] = color
+                self.zbuf[i] = 1000000.0 as f32
+                i += 1
+            }
+        }
+    }
+
+    fn plot(mut self, x: i64, y: i64, z: f32, color: u32) {
+        if x < 0 || y < 0 { return }
+        let ux: usize = x as usize
+        let uy: usize = y as usize
+        if ux >= self.w || uy >= self.h { return }
+        let idx: usize = uy * self.w + ux
+        unsafe {
+            if z < self.zbuf[idx] {
+                self.zbuf[idx] = z
+                self.fb[idx] = color
+            }
+        }
+    }
+
+    fn draw_line(mut self, x0: i64, y0: i64, x1: i64, y1: i64, z: f32, color: u32) {
+        let mut ax: i64 = x0
+        let mut ay: i64 = y0
+        let mut dx: i64 = x1 - x0
+        let mut dy: i64 = y1 - y0
+        let mut sx: i64 = 1
+        if dx < 0 { sx = -1 }
+        let mut sy: i64 = 1
+        if dy < 0 { sy = -1 }
+        if dx < 0 { dx = -dx }
+        if dy < 0 { dy = -dy }
+        let mut err: i64 = dx - dy
+        let mut steps: i64 = 0
+        while steps < 2048 {
+            self.plot(ax, ay, z, color)
+            if ax == x1 && ay == y1 { break }
+            let e2: i64 = err * 2
+            if e2 > -dy { err -= dy; ax += sx }
+            if e2 < dx  { err += dx; ay += sy }
+            steps += 1
+        }
+    }
+
+    // Z-buffered filled 3D triangle rasterizer (barycentric half-space test)
+    fn draw_tri_3d(mut self, a: Vec3f, b: Vec3f, c: Vec3f, color: u32) {
+        if a.z <= 0.2 || b.z <= 0.2 || c.z <= 0.2 { return }
+        let fov: f64 = (self.w as f64) * 0.85
+        let hw: f64 = (self.w as f64) * 0.5
+        let hh: f64 = (self.h as f64) * 0.5
+
+        let ax: f64 = (a.x / a.z) * fov + hw
+        let ay: f64 = (-a.y / a.z) * fov + hh
+        let bx: f64 = (b.x / b.z) * fov + hw
+        let by: f64 = (-b.y / b.z) * fov + hh
+        let cx: f64 = (c.x / c.z) * fov + hw
+        let cy: f64 = (-c.y / c.z) * fov + hh
+
+        let area: f64 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+        if area == 0.0 { return }
+
+        let mut minx: f64 = ax
+        if bx < minx { minx = bx }
+        if cx < minx { minx = cx }
+        let mut maxx: f64 = ax
+        if bx > maxx { maxx = bx }
+        if cx > maxx { maxx = cx }
+        let mut miny: f64 = ay
+        if by < miny { miny = by }
+        if cy < miny { miny = cy }
+        let mut maxy: f64 = ay
+        if by > maxy { maxy = by }
+        if cy > maxy { maxy = cy }
+
+        let mut x0: i64 = minx as i64
+        let mut x1: i64 = (maxx as i64) + 1
+        let mut y0: i64 = miny as i64
+        let mut y1: i64 = (maxy as i64) + 1
+        if x0 < 0 { x0 = 0 }
+        if y0 < 0 { y0 = 0 }
+        if x1 >= (self.w as i64) { x1 = (self.w as i64) - 1 }
+        if y1 >= (self.h as i64) { y1 = (self.h as i64) - 1 }
+
+        let inv_area: f64 = 1.0 / area
+        let mut py: i64 = y0
+        while py <= y1 {
+            let mut px: i64 = x0
+            while px <= x1 {
+                let fx: f64 = (px as f64) + 0.5
+                let fy: f64 = (py as f64) + 0.5
+                let w0: f64 = ((bx - fx) * (cy - fy) - (by - fy) * (cx - fx)) * inv_area
+                let w1: f64 = ((cx - fx) * (ay - fy) - (cy - fy) * (ax - fx)) * inv_area
+                let w2: f64 = 1.0 - w0 - w1
+                if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                    let z: f32 = (w0 * a.z + w1 * b.z + w2 * c.z) as f32
+                    self.plot(px, py, z, color)
+                }
+                px += 1
+            }
+            py += 1
+        }
+    }
+
+    fn draw_cube(mut self, angle_y: f64, angle_x: f64, cam_z: f64) {
+        let raw: [Vec3f; 8] = [
+            Vec3f { x: -1.0, y: -1.0, z: -1.0 }, Vec3f { x:  1.0, y: -1.0, z: -1.0 },
+            Vec3f { x:  1.0, y:  1.0, z: -1.0 }, Vec3f { x: -1.0, y:  1.0, z: -1.0 },
+            Vec3f { x: -1.0, y: -1.0, z:  1.0 }, Vec3f { x:  1.0, y: -1.0, z:  1.0 },
+            Vec3f { x:  1.0, y:  1.0, z:  1.0 }, Vec3f { x: -1.0, y:  1.0, z:  1.0 }
+        ]
+        let mut v: [Vec3f; 8] = []
+        let mut i: usize = 0
+        while i < 8 {
+            let r = eng_rot_x(eng_rot_y(raw[i], angle_y), angle_x)
+            v[i] = Vec3f { x: r.x, y: r.y, z: r.z + cam_z }
+            i += 1
+        }
+        // 6 faces (12 depth-buffered triangles)
+        let c0 = eng_rgb(56, 189, 248)
+        let c1 = eng_rgb(244, 63, 94)
+        let c2 = eng_rgb(74, 222, 128)
+        let c3 = eng_rgb(250, 204, 21)
+        let c4 = eng_rgb(168, 85, 247)
+        let c5 = eng_rgb(251, 146, 60)
+        self.draw_tri_3d(v[0], v[1], v[2], c0); self.draw_tri_3d(v[0], v[2], v[3], c0)
+        self.draw_tri_3d(v[5], v[4], v[7], c1); self.draw_tri_3d(v[5], v[7], v[6], c1)
+        self.draw_tri_3d(v[4], v[0], v[3], c2); self.draw_tri_3d(v[4], v[3], v[7], c2)
+        self.draw_tri_3d(v[1], v[5], v[6], c3); self.draw_tri_3d(v[1], v[6], v[2], c3)
+        self.draw_tri_3d(v[3], v[2], v[6], c4); self.draw_tri_3d(v[3], v[6], v[7], c4)
+        self.draw_tri_3d(v[4], v[5], v[1], c5); self.draw_tri_3d(v[4], v[1], v[0], c5)
+    }
+
+    fn poll_events(mut self) -> bool {
+        if self.hwnd == null { return false }
+        unsafe {
+            let mut msg = NxMsg { hwnd: null, message: 0, pad0: 0, wParam: 0, lParam: 0, time: 0, pt_x: 0, pt_y: 0, lPrivate: 0 }
+            while PeekMessageA(&msg, null, 0, 0, PM_REMOVE) != 0 {
+                if msg.message == 0x0012 { // WM_QUIT
+                    self.running = false
+                    return false
+                }
+                TranslateMessage(&msg)
+                DispatchMessageA(&msg)
+            }
+            if (GetAsyncKeyState(VK_ESCAPE) & (0x8000 as i16)) != 0 {
+                self.running = false
+                return false
+            }
+        }
+        return self.running
+    }
+
+    fn present(self) {
+        if self.hwnd == null { return }
+        unsafe {
+            let hdc = GetDC(self.hwnd)
+            if hdc == null { return }
+            let mut bmi = NxBitmapInfoHeader {
+                biSize: sizeof(NxBitmapInfoHeader) as u32,
+                biWidth: self.w as i32,
+                biHeight: -(self.h as i32), // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: 0,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0
+            }
+            StretchDIBits(hdc, 0, 0, self.w as i32, self.h as i32,
+                          0, 0, self.w as i32, self.h as i32,
+                          self.fb as ptr<void>, &bmi, DIB_RGB_COLORS, SRCCOPY)
+            ReleaseDC(self.hwnd, hdc)
+        }
+    }
+
+    fn save_bmp(self, path: ptr<u8>) -> bool {
+        let mut img = Image::new(self.w, self.h)
+        defer img.free()
+        let mut y: usize = 0
+        unsafe {
+            while y < self.h {
+                let mut x: usize = 0
+                while x < self.w {
+                    let c: u32 = self.fb[y * self.w + x]
+                    img.set_pixel(x as i64, y as i64, ((c >> 16) & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, (c & 0xFF) as u8)
+                    x += 1
+                }
+                y += 1
+            }
+        }
+        return img.save_bmp(path)
+    }
+
+    fn free(mut self) {
+        unsafe {
+            if self.hwnd != null { DestroyWindow(self.hwnd); self.hwnd = null }
+            if self.fb != null { free(self.fb as ptr<void>); self.fb = null }
+            if self.zbuf != null { free(self.zbuf as ptr<void>); self.zbuf = null }
+        }
+    }
+}

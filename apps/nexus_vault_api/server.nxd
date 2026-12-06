@@ -1,0 +1,44 @@
+import "auth" as auth
+import "store" as store
+
+MASTER = "nexus-1.0-master-key"
+WAL_BASE = "build/v26_vault_api"
+fs_remove(WAL_BASE + ".snap")
+fs_remove(WAL_BASE + ".wal")
+W = store.open_vault(WAL_BASE)
+
+fn vault_router(req) {
+    if req.path == "/token" {
+        tok = auth.issue_token("sanjay", "admin")
+        return { status: 200, type: "application/json", body: json_stringify({ token: tok }) }
+    }
+    if req.path == "/seal" {
+        id = uuid_v4()
+        blob = auth.seal_secret(MASTER, { id: id, note: req.body, ts: time_iso() })
+        store.put_tx(W, id, blob)
+        return { status: 200, type: "application/json", body: json_stringify({ id: id, bytes: len(blob) }) }
+    }
+    if req.path == "/open" {
+        blob = store.get_val(W, req.query)
+        if blob == nil { return { status: 404, type: "application/json", body: "{\"error\":\"not_found\"}" } }
+        obj = auth.open_secret(MASTER, blob)
+        return { status: 200, type: "application/json", body: json_stringify(obj) }
+    }
+    return { status: 200, type: "application/json", body: "{\"service\":\"NEXUS-Vault-1.0\",\"status\":\"ok\"}" }
+}
+
+args = cli_args()
+if len(args) >= 1 and args[0] == "--serve" {
+    http_serve_async(8799, 4, "vault_router")
+    store.compact_and_close(W)
+} else {
+    tok = auth.issue_token("ada", "architect")
+    claims = auth.verify_token(tok)
+    assert(claims != nil and claims.sub == "ada" and claims.role == "architect", "JWT module verified")
+    blob = auth.seal_secret(MASTER, { project: "NEXUS", release: "1.0.0" })
+    store.put_tx(W, "meta", blob)
+    restored = auth.open_secret(MASTER, store.get_val(W, "meta"))
+    assert(restored.project == "NEXUS" and restored.release == "1.0.0", "Vault module round-trip verified")
+    store.compact_and_close(W)
+    print("[PASS] App 1 (nexus_vault_api): Multi-file Scoped Modules + JWT + ChaCha20 + LZSS + WAL verified")
+}

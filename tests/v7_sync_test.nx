@@ -1,0 +1,73 @@
+import "std/thread"
+import "std/sync"
+import "std/test"
+
+struct WorkerCtx {
+    mu: ptr<Mutex>
+    counter: ptr<i64>
+    iters: i64
+}
+
+fn counter_worker(arg: ptr<void>) -> u32 {
+    unsafe {
+        let ctx = arg as ptr<WorkerCtx>
+        let mut i: i64 = 0
+        while i < ctx.iters {
+            ctx.mu.lock()
+            let cur: i64 = *(ctx.counter)
+            *(ctx.counter) = cur + 1
+            ctx.mu.unlock()
+            i += 1
+        }
+    }
+    return 0
+}
+
+fn producer_worker(arg: ptr<void>) -> u32 {
+    unsafe {
+        let ch = arg as ptr<ChannelI64>
+        let mut i: i64 = 1
+        while i <= 20 {
+            ch.send(i * i)
+            i += 1
+        }
+    }
+    return 0
+}
+
+fn main() -> i32 {
+    // 1. Mutex contention across 4 concurrent OS threads (4 * 2500 = 10000 exact)
+    let mut mu = Mutex::new()
+    defer mu.free()
+    let mut shared_counter: i64 = 0
+    let mut ctx = WorkerCtx { mu: &mu, counter: &shared_counter, iters: 2500 }
+
+    let mut t0: ptr<void> = null
+    let mut t1: ptr<void> = null
+    let mut t2: ptr<void> = null
+    let mut t3: ptr<void> = null
+    unsafe {
+        t0 = thread_spawn(counter_worker, (&ctx) as ptr<void>)
+        t1 = thread_spawn(counter_worker, (&ctx) as ptr<void>)
+        t2 = thread_spawn(counter_worker, (&ctx) as ptr<void>)
+        t3 = thread_spawn(counter_worker, (&ctx) as ptr<void>)
+    }
+    thread_join(t0); thread_join(t1); thread_join(t2); thread_join(t3)
+    assert_eq_i64(shared_counter, 10000, "Mutex protected 4-thread counter == 10000")
+
+    // 2. Bounded Blocking ChannelI64 producer -> consumer (cap=4 < 20 items -> tests blocking!)
+    let mut ch = ChannelI64::new(4)
+    defer ch.free()
+    let mut tp: ptr<void> = null
+    unsafe { tp = thread_spawn(producer_worker, (&ch) as ptr<void>) }
+    let mut sum_sq: i64 = 0
+    let mut k: i64 = 0
+    while k < 20 {
+        sum_sq += ch.recv()
+        k += 1
+    }
+    thread_join(tp)
+    // Sum of squares 1^2..20^2 = 20*21*41/6 = 2870
+    assert_eq_i64(sum_sq, 2870, "Blocking ChannelI64 delivered all 20 squares (sum=2870)")
+    return 0
+}

@@ -1,0 +1,49 @@
+// NEXUS Standard Library: Native Multi-Core OS Threading (Win32 kernel32 ABI)
+
+const INFINITE_WAIT: u32 = 0xFFFFFFFF
+
+struct SystemInfo {
+    oem_id: u32
+    page_size: u32
+    min_app_addr: ptr<void>
+    max_app_addr: ptr<void>
+    active_proc_mask: u64
+    num_processors: u32
+    proc_type: u32
+    alloc_granularity: u32
+    proc_level: u16
+    proc_rev: u16
+}
+
+extern "kernel32" {
+    fn CreateThread(sec: ptr<void>, stack_size: usize,
+                    start: fn(ptr<void>) -> u32, param: ptr<void>,
+                    flags: u32, thread_id: ptr<u32>) -> ptr<void>
+    fn WaitForSingleObject(handle: ptr<void>, ms: u32) -> u32
+    fn CloseHandle(handle: ptr<void>) -> i32
+    fn GetSystemInfo(info: ptr<SystemInfo>) -> void
+}
+
+fn thread_cpu_count() -> usize {
+    let mut si = SystemInfo {}
+    unsafe { GetSystemInfo(&si) }
+    if si.num_processors == 0 { return 1 }
+    return si.num_processors as usize
+}
+
+fn thread_spawn(entry: fn(ptr<void>) -> u32, arg: ptr<void>) -> ptr<void> {
+    let mut h: ptr<void> = null
+    unsafe {
+        h = CreateThread(null, 0, entry, arg, 0, null)
+    }
+    return h
+}
+
+fn thread_join(handle: ptr<void>) {
+    unsafe {
+        if handle != null {
+            WaitForSingleObject(handle, INFINITE_WAIT)
+            CloseHandle(handle)
+        }
+    }
+}

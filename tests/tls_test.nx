@@ -1,0 +1,8 @@
+import "std/tls"
+import "std/test"
+
+fn main() -> i32 {
+    // Verifies native WinHTTP TLS session creation & cleanup (works offline too)
+    assert_true(tls_self_check(), "WinHTTP TLS session init & close")
+    return 0
+}

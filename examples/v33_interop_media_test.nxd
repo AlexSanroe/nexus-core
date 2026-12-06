@@ -1,0 +1,82 @@
+// NEXUS Universal Expansion Chunk 5: std/interop (Python + Node.js + Native C) & std/media (WAV Audio + BMP Charts)
+import "std/test" as t
+import "std/interop" as interop
+import "std/media" as media
+
+fn test_python_bridge() {
+    if !interop.py_available() {
+        print("  [SKIP] Python not installed on host")
+        return
+    }
+    py_src = "nums = data['nums']\nresult = {'sum': sum(nums), 'mean': sum(nums) / len(nums), 'count': len(nums)}\n"
+    r = interop.py_run(py_src, { nums: [10, 20, 30, 40] })
+    t.assert_true(r.ok, "python bridge ok: ${r.error}")
+    t.assert_near(r.result["sum"], 100.0, 0.0001, "python sum")
+    t.assert_near(r.result["mean"], 25.0, 0.0001, "python mean")
+    t.assert_eq(r.result["count"], 4, "python count")
+}
+
+fn test_node_bridge() {
+    if !interop.node_available() {
+        print("  [SKIP] Node.js not installed on host")
+        return
+    }
+    js_src = "return { upper: data.word.toUpperCase(), doubled: data.vals.map(x => x * 2) };"
+    r = interop.node_run(js_src, { word: "nexus", vals: [3, 6, 9] })
+    t.assert_true(r.ok, "node bridge ok: ${r.error}")
+    t.assert_eq(r.result["upper"], "NEXUS", "node upper")
+    t.assert_eq(r.result["doubled"][2], 18, "node map")
+}
+
+fn test_native_c_and_ffi_bridge() {
+    lib = interop.open_shared_lib(interop.default_libc())
+    t.assert_true(lib != nil, "default_libc opened via FFI")
+
+    if !interop.c_available() {
+        print("  [SKIP] C compiler not installed on host")
+        return
+    }
+    c_src = "#include <stdio.h>\nint main(void){ long long s=0; for(int i=1;i<=100;i++) s+=i; printf(\"%lld\", s); return 0; }\n"
+    r = interop.c_run(c_src)
+    t.assert_true(r.ok, "c_run compiled & ran: ${r.error}")
+    t.assert_eq(r.output, "5050", "native C output exact")
+}
+
+fn test_wav_audio_synth() {
+    wav = media.WavAudio(22050)
+    wav.add_sine(440.0, 0.15, 0.6)
+    wav.add_chord([440.0, 554.37, 659.25], 0.10, 0.5)
+    path = "build/v33_synth_tone.wav"
+    t.assert_true(wav.save_wav(path), "save_wav succeeded")
+
+    info = media.read_wav_info(path)
+    t.assert_true(info.valid, "RIFF/WAVE header valid")
+    t.assert_eq(info.channels, 1, "mono channel")
+    t.assert_eq(info.sample_rate, 22050, "22050 Hz sample rate")
+    t.assert_eq(info.bits_per_sample, 16, "16-bit PCM")
+    t.assert_near(info.duration_sec, 0.25, 0.01, "0.25s duration")
+    t.assert_true(info.total_bytes == 44 + info.data_bytes and info.data_bytes > 10000, "exact WAV byte size")
+}
+
+fn test_bmp_chart_rendering() {
+    p_bar  = "build/v33_bar_chart.bmp"
+    p_line = "build/v33_line_chart.bmp"
+    t.assert_true(media.bar_chart_bmp(p_bar, [12.5, 48.0, 31.2, 64.0, 55.5, 82.0], 480, 280), "bar_chart_bmp saved")
+    t.assert_true(media.line_chart_bmp(p_line, [10.0, 22.0, 18.0, 39.0, 52.0, 47.0, 75.0], 480, 280), "line_chart_bmp saved")
+
+    b1 = bytes_read_file(p_bar)
+    b2 = bytes_read_file(p_line)
+    t.assert_true(len(b1) > 100000 and b1[0] == 66 and b1[1] == 77, "valid bar chart BMP header")
+    t.assert_true(len(b2) > 100000 and b2[0] == 66 and b2[1] == 77, "valid line chart BMP header")
+}
+
+s = t.suite("interop-and-media")
+s.test("python_json_bridge", test_python_bridge)
+s.test("node_json_bridge", test_node_bridge)
+s.test("native_c_and_shared_lib", test_native_c_and_ffi_bridge)
+s.test("wav_audio_synthesizer", test_wav_audio_synth)
+s.test("bmp_bar_and_line_charts", test_bmp_chart_rendering)
+res = s.run()
+assert(res.failed == 0 and res.passed == 5, "v33 interop & media suite failed")
+
+print("[PASS] v33 Ecosystem Interop (Python + Node.js + Native C) & Media (WAV Audio + BMP Charts) Verified!")

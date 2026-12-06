@@ -1,0 +1,84 @@
+// NEXUS 0.8.0 -- Compiles straight from NX-IR to Binary WebAssembly (.wasm) with Zero External Tools
+
+extern "env" {
+    fn log_str(msg: ptr<u8>) -> void
+    fn log_i64(val: i64) -> void
+    fn log_f64(val: f64) -> void
+}
+
+struct Vec3 {
+    x: f64
+    y: f64
+    z: f64
+}
+
+impl Vec3 {
+    fn new(x: f64, y: f64, z: f64) -> Vec3 {
+        return Vec3 { x: x, y: y, z: z }
+    }
+
+    fn dot(self, other: Vec3) -> f64 {
+        return self.x * other.x + self.y * other.y + self.z * other.z
+    }
+
+    fn scale(mut self, f: f64) {
+        self.x *= f
+        self.y *= f
+        self.z *= f
+    }
+}
+
+fn is_prime(n: i64) -> bool {
+    if n < 2 { return false }
+    let mut d: i64 = 2
+    while d * d <= n {
+        if n % d == 0 { return false }
+        d += 1
+    }
+    return true
+}
+
+fn count_primes(limit: i64) -> i64 {
+    let mut c: i64 = 0
+    for n in 2..(limit + 1) {
+        if is_prime(n) { c += 1 }
+    }
+    return c
+}
+
+fn vec3_dot_scaled(x: f64, y: f64, z: f64) -> f64 {
+    let mut a = Vec3::new(x, y, z)
+    let b = Vec3::new(x, y, z)
+    a.scale(2.5)
+    return a.dot(b)
+}
+
+// Writes animated RGBA8888 pixels directly into WebAssembly linear memory for 60 FPS Canvas blitting
+fn render_frame(buf: ptr<u32>, w: i32, h: i32, tick: i32) {
+    unsafe {
+        let mut idx: i32 = 0
+        for y in 0..h {
+            for x in 0..w {
+                let u: i32 = x + tick * 2
+                let v: i32 = y - tick
+                let r: u32 = (((u ^ v) + tick) & 255) as u32
+                let g: u32 = (((x * 2 + y + tick * 3) >> 1) & 255) as u32
+                let b: u32 = (((x - y + tick * 4) & 255)) as u32
+                let rgba: u32 = r | (g << 8) | (b << 16) | (255 << 24)
+                buf[idx] = rgba
+                idx += 1
+            }
+        }
+    }
+}
+
+fn main() -> i32 {
+    let p = count_primes(100000)
+    let d = vec3_dot_scaled(3.0, 4.0, 0.0)
+    unsafe {
+        log_str("NEXUS 0.8.0 Native WebAssembly Module Active!")
+        log_i64(p)
+        log_f64(d)
+    }
+    return 0
+}

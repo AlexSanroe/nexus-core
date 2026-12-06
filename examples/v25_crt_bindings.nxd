@@ -1,0 +1,16 @@
+// Auto-generated NEXUS v25.0.0 C-Header FFI Bindings from build\v25_sample_c.h
+// Target Native Library: msvcrt.dll (2 functions bound)
+
+_LIB = ffi_open_lib("msvcrt.dll")
+assert(_LIB > 0, "Failed to open native library: msvcrt.dll")
+
+// C signature: int abs(int n)
+fn abs(n) {
+    return ffi_invoke(_LIB, "abs", "i:i", n)
+}
+
+// C signature: size_t strlen(const char *s)
+fn strlen(s) {
+    return ffi_invoke(_LIB, "strlen", "i:s", s)
+}
+

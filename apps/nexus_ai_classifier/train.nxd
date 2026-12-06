@@ -1,0 +1,75 @@
+// NEXUS 1.0 Flagship AI/ML App: 3-Class Neural Network Trained from Scratch on 256-bit AVX2+FMA Tensors
+import "std/nn" as nn
+
+math_seed(2026)
+
+// Generate 60 labeled 4-feature samples across 3 distinct classes (20 per class)
+N = 60
+X = tensor_new(N * 4, 0.0)
+Y = tensor_new(N * 3, 0.0)
+labels = []
+
+i = 0
+while i < N {
+    cls = i % 3
+    list_push(labels, cls)
+    base = i * 4
+    if cls == 0 {
+        X[base + 0] = 0.15 + math_rand() * 0.2
+        X[base + 1] = 0.80 + math_rand() * 0.2
+        X[base + 2] = 0.10 + math_rand() * 0.2
+        X[base + 3] = 0.20 + math_rand() * 0.2
+    } else if cls == 1 {
+        X[base + 0] = 0.80 + math_rand() * 0.2
+        X[base + 1] = 0.20 + math_rand() * 0.2
+        X[base + 2] = 0.75 + math_rand() * 0.2
+        X[base + 3] = 0.15 + math_rand() * 0.2
+    } else {
+        X[base + 0] = 0.20 + math_rand() * 0.2
+        X[base + 1] = 0.15 + math_rand() * 0.2
+        X[base + 2] = 0.80 + math_rand() * 0.2
+        X[base + 3] = 0.85 + math_rand() * 0.15
+    }
+    Y[i * 3 + cls] = 1.0
+    i += 1
+}
+
+model = nn.Sequential([
+    nn.Dense(4, 16, "tanh"),
+    nn.Dense(16, 3, "sigmoid")
+])
+
+t0 = time_ms()
+ep = 0
+loss = 1.0
+while ep < 250 {
+    loss = model.train_step(X, Y, N, 0.8)
+    ep += 1
+}
+t1 = time_ms()
+
+fn eval_accuracy(m, data_x, truth, count) {
+    out = m.forward(data_x, count)
+    correct = 0
+    k = 0
+    while k < count {
+        b = k * 3
+        best = 0
+        if out[b + 1] > out[b + best] { best = 1 }
+        if out[b + 2] > out[b + best] { best = 2 }
+        if best == truth[k] { correct += 1 }
+        k += 1
+    }
+    return (correct * 100.0) / count
+}
+
+acc = eval_accuracy(model, X, labels, N)
+assert(acc >= 95.0 and loss < 0.05, "3-class neural network accuracy too low: ${acc}% (loss=${loss})")
+
+mpath = "build/nexus_ai_3class_model.json"
+assert(model.save(mpath), "Failed to save model")
+reloaded = nn.load_model(mpath)
+racc = eval_accuracy(reloaded, X, labels, N)
+assert(racc == acc, "Reloaded model accuracy mismatch")
+
+print("[PASS] App 2 (nexus_ai_classifier): 4->16->3 AVX2 Neural Net trained 250 epochs in ${t1 - t0} ms | Accuracy=${acc}% | Loss=${loss} | Save/Load OK!")

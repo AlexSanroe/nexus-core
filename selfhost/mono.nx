@@ -1,0 +1,1189 @@
+// NEXUS Self-Hosted Compiler -- Monomorphizer & Tagged Union Sum-Type Lowering
+import "loader.nx"
+
+struct TypeSubst {
+    names: Vec<Str>
+    tns: Vec<i32>       // TypeAst ids
+}
+
+fn ts_find(sub: ptr<TypeSubst>, nm: Str) -> i32 {
+    if sub == null { return -1 }
+    unsafe {
+        let n: usize = sub.names.count()
+        let mut i: usize = 0
+        while i < n {
+            if sub.names.get(i).eq(nm) { return sub.tns.get(i) }
+            i += 1
+        }
+    }
+    return -1
+}
+
+fn mono_mangle_tn(pool: ptr<MemPool>, ast: ptr<AstArena>, tid: i32) -> Str {
+    if tid < 0 { return Str::from_cstr("void") }
+    unsafe {
+        let t = ast.types.get(tid as usize)
+        if t.kind == TN_NAMED {
+            if t.a_count == 0 { return t.name }
+            let mut res = t.name
+            let mut i: i32 = 0
+            while i < t.a_count {
+                let arg_tid = ast.type_ids.get((t.a_start + i) as usize)
+                res = pool_cat3(pool, res, Str::from_cstr("__"), mono_mangle_tn(pool, ast, arg_tid))
+                i += 1
+            }
+            return res
+        }
+        if t.kind == TN_PTR {
+            return pool_cat2(pool, Str::from_cstr("ptr_"), mono_mangle_tn(pool, ast, t.inner))
+        }
+        if t.kind == TN_REF {
+            if t.is_mut { return pool_cat2(pool, Str::from_cstr("refmut_"), mono_mangle_tn(pool, ast, t.inner)) }
+            return pool_cat2(pool, Str::from_cstr("ref_"), mono_mangle_tn(pool, ast, t.inner))
+        }
+        if t.kind == TN_DYN {
+            return pool_cat2(pool, Str::from_cstr("dyn_"), t.name)
+        }
+        if t.kind == TN_SLICE {
+            return pool_cat2(pool, Str::from_cstr("slice_"), mono_mangle_tn(pool, ast, t.inner))
+        }
+        if t.kind == TN_FUTURE {
+            return pool_cat2(pool, Str::from_cstr("fut_"), mono_mangle_tn(pool, ast, t.inner))
+        }
+        if t.kind == TN_ARRAY {
+            return pool_cat3(pool, Str::from_cstr("arr_"), pool_i64_str(pool, t.array_len),
+                             pool_cat2(pool, Str::from_cstr("_"), mono_mangle_tn(pool, ast, t.inner)))
+        }
+        if t.kind == TN_FN || t.kind == TN_CLOSURE {
+            let mut res = Str::from_cstr("fn")
+            if t.kind == TN_CLOSURE { res = Str::from_cstr("Fn") }
+            let mut i: i32 = 0
+            while i < t.p_count {
+                let ptid = ast.type_ids.get((t.p_start + i) as usize)
+                res = pool_cat3(pool, res, Str::from_cstr("_"), mono_mangle_tn(pool, ast, ptid))
+                i += 1
+            }
+            return pool_cat3(pool, res, Str::from_cstr("_r_"), mono_mangle_tn(pool, ast, t.inner))
+        }
+    }
+    return Str::from_cstr("void")
+}
+
+fn mono_mangle_slice(pool: ptr<MemPool>, ast: ptr<AstArena>, base: Str, tstart: i32, tcnt: i32) -> Str {
+    let mut res = base
+    unsafe {
+        let mut i: i32 = 0
+        while i < tcnt {
+            let tid = ast.type_ids.get((tstart + i) as usize)
+            res = pool_cat3(pool, res, Str::from_cstr("__"), mono_mangle_tn(pool, ast, tid))
+            i += 1
+        }
+    }
+    return res
+}
+
+// AST Deep Cloning with Type Substitution
+fn mono_clone_tn(ast: ptr<AstArena>, tid: i32, sub: ptr<TypeSubst>) -> i32 {
+    if tid < 0 { return -1 }
+    unsafe {
+        let t = ast.types.get(tid as usize)
+        if t.kind == TN_NAMED && t.a_count == 0 && sub != null {
+            let rep = ts_find(sub, t.name)
+            if rep >= 0 { return mono_clone_tn(ast, rep, null) }
+        }
+        let ni = mono_clone_tn(ast, t.inner, sub)
+        let mut new_ps: i32 = 0
+        if t.p_count > 0 {
+            let mut vp = Vec<i32>::new(4)
+            let mut i: i32 = 0
+            while i < t.p_count {
+                vp.push(mono_clone_tn(ast, ast.type_ids.get((t.p_start + i) as usize), sub))
+                i += 1
+            }
+            new_ps = ast.type_ids.count() as i32
+            i = 0
+            while i < vp.count() as i32 { ast.type_ids.push(vp.get(i as usize)); i += 1 }
+            vp.free()
+        }
+        let mut new_as: i32 = 0
+        if t.a_count > 0 {
+            let mut va = Vec<i32>::new(4)
+            let mut i: i32 = 0
+            while i < t.a_count {
+                va.push(mono_clone_tn(ast, ast.type_ids.get((t.a_start + i) as usize), sub))
+                i += 1
+            }
+            new_as = ast.type_ids.count() as i32
+            i = 0
+            while i < va.count() as i32 { ast.type_ids.push(va.get(i as usize)); i += 1 }
+            va.free()
+        }
+        let nid: i32 = ast.types.count() as i32
+        ast.types.push(TypeAst {
+            kind: t.kind, span: t.span, name: t.name, inner: ni, len_ex: mono_clone_expr(ast, t.len_ex, sub), array_len: t.array_len,
+            is_mut: t.is_mut, p_start: new_ps, p_count: t.p_count, a_start: new_as, a_count: t.a_count
+        })
+        return nid
+    }
+}
+
+fn mono_clone_expr(ast: ptr<AstArena>, eid: i32, sub: ptr<TypeSubst>) -> i32 {
+    if eid < 0 { return -1 }
+    unsafe {
+        let e = ast.exprs.get(eid as usize)
+        let nl = mono_clone_expr(ast, e.lhs, sub)
+        let nr = mono_clone_expr(ast, e.rhs, sub)
+        let ne = mono_clone_expr(ast, e.end_ex, sub)
+        let ncb = mono_clone_stmt(ast, e.comptime_body, sub)
+        let nct = mono_clone_tn(ast, e.cast_tn, sub)
+
+        let mut new_args_s: i32 = 0
+        if e.arg_count > 0 {
+            let mut va = Vec<i32>::new(8)
+            let mut i: i32 = 0
+            while i < e.arg_count {
+                va.push(mono_clone_expr(ast, ast.expr_ids.get((e.arg_start + i) as usize), sub))
+                i += 1
+            }
+            new_args_s = ast.expr_ids.count() as i32
+            i = 0
+            while i < va.count() as i32 { ast.expr_ids.push(va.get(i as usize)); i += 1 }
+            va.free()
+        }
+
+        let mut new_tas_s: i32 = 0
+        if e.ta_count > 0 {
+            let mut vt = Vec<i32>::new(4)
+            let mut i: i32 = 0
+            while i < e.ta_count {
+                vt.push(mono_clone_tn(ast, ast.type_ids.get((e.ta_start + i) as usize), sub))
+                i += 1
+            }
+            new_tas_s = ast.type_ids.count() as i32
+            i = 0
+            while i < vt.count() as i32 { ast.type_ids.push(vt.get(i as usize)); i += 1 }
+            vt.free()
+        }
+
+        let mut new_inits_s: i32 = 0
+        if e.init_count > 0 {
+            let mut vn = Vec<Str>::new(8)
+            let mut vv = Vec<i32>::new(8)
+            let mut i: i32 = 0
+            while i < e.init_count {
+                let fi = ast.finits.get((e.init_start + i) as usize)
+                vn.push(fi.name)
+                vv.push(mono_clone_expr(ast, fi.value, sub))
+                i += 1
+            }
+            new_inits_s = ast.finits.count() as i32
+            i = 0
+            while i < vn.count() as i32 {
+                ast.finits.push(FieldInitAst { name: vn.get(i as usize), value: vv.get(i as usize) })
+                i += 1
+            }
+            vn.free(); vv.free()
+        }
+
+        let mut new_arms_s: i32 = 0
+        if e.arm_count > 0 {
+            let mut vp = Vec<i32>::new(8)
+            let mut vb = Vec<i32>::new(8)
+            let mut i: i32 = 0
+            while i < e.arm_count {
+                let ma = ast.marms.get((e.arm_start + i) as usize)
+                vp.push(mono_clone_expr(ast, ma.pattern, sub))
+                vb.push(mono_clone_expr(ast, ma.body, sub))
+                i += 1
+            }
+            new_arms_s = ast.marms.count() as i32
+            i = 0
+            while i < vp.count() as i32 {
+                ast.marms.push(MatchArmAst { pattern: vp.get(i as usize), body: vb.get(i as usize) })
+                i += 1
+            }
+            vp.free(); vb.free()
+        }
+
+        let mut nlam: i32 = -1
+        if e.lambda_fn >= 0 {
+            nlam = mono_clone_fn(ast, e.lambda_fn, sub, Str::from_cstr(""))
+        }
+
+        let nid: i32 = ast.exprs.count() as i32
+        ast.exprs.push(ExprAst {
+            kind: e.kind, span: e.span, ival: e.ival, fval: e.fval, bval: e.bval, sval: e.sval,
+            op: e.op, lhs: nl, rhs: nr, end_ex: ne, comptime_body: ncb, cast_tn: nct,
+            arg_start: new_args_s, arg_count: e.arg_count,
+            init_start: new_inits_s, init_count: e.init_count,
+            ta_start: new_tas_s, ta_count: e.ta_count,
+            arm_start: new_arms_s, arm_count: e.arm_count,
+            member: e.member, lambda_fn: nlam, cap_start: 0, cap_count: 0,
+            clos_env_ty: -1, lam_callee: Str::from_cstr(""), move_guard: Str::from_cstr(""),
+            try_ret_ty: -1, borrow_is_ref: false, borrow_is_mut: false, borrow_depth: 0,
+            borrow_root: Str::from_cstr(""), sema_ty: -1
+        })
+        return nid
+    }
+}
+
+fn mono_clone_stmt(ast: ptr<AstArena>, sid: i32, sub: ptr<TypeSubst>) -> i32 {
+    if sid < 0 { return -1 }
+    unsafe {
+        let s = ast.stmts.get(sid as usize)
+        let ntn = mono_clone_tn(ast, s.type_ann, sub)
+        let ntg = mono_clone_expr(ast, s.target, sub)
+        let nex = mono_clone_expr(ast, s.expr, sub)
+        let ntb = mono_clone_stmt(ast, s.then_b, sub)
+        let neb = mono_clone_stmt(ast, s.else_b, sub)
+        let nbd = mono_clone_stmt(ast, s.body, sub)
+
+        let mut new_st_s: i32 = 0
+        if s.st_count > 0 {
+            let mut vs = Vec<i32>::new(8)
+            let mut i: i32 = 0
+            while i < s.st_count {
+                vs.push(mono_clone_stmt(ast, ast.stmt_ids.get((s.st_start + i) as usize), sub))
+                i += 1
+            }
+            new_st_s = ast.stmt_ids.count() as i32
+            i = 0
+            while i < vs.count() as i32 { ast.stmt_ids.push(vs.get(i as usize)); i += 1 }
+            vs.free()
+        }
+
+        let mut new_arms_s: i32 = 0
+        if s.arm_count > 0 {
+            let mut vp = Vec<i32>::new(8)
+            let mut vb = Vec<i32>::new(8)
+            let mut i: i32 = 0
+            while i < s.arm_count {
+                let ma = ast.marms.get((s.arm_start + i) as usize)
+                vp.push(mono_clone_expr(ast, ma.pattern, sub))
+                vb.push(mono_clone_stmt(ast, ma.body, sub))
+                i += 1
+            }
+            new_arms_s = ast.marms.count() as i32
+            i = 0
+            while i < vp.count() as i32 {
+                ast.marms.push(MatchArmAst { pattern: vp.get(i as usize), body: vb.get(i as usize) })
+                i += 1
+            }
+            vp.free(); vb.free()
+        }
+
+        let nid: i32 = ast.stmts.count() as i32
+        ast.stmts.push(StmtAst {
+            kind: s.kind, span: s.span, name: s.name, is_mut: s.is_mut, type_ann: ntn, op: s.op,
+            target: ntg, expr: nex, then_b: ntb, else_b: neb, body: nbd,
+            st_start: new_st_s, st_count: s.st_count, arm_start: new_arms_s, arm_count: s.arm_count,
+            reinit_guard: Str::from_cstr(""), drop_old_fn: Str::from_cstr(""), sema_ty: -1
+        })
+        return nid
+    }
+}
+
+fn mono_clone_fn(ast: ptr<AstArena>, fid: i32, sub: ptr<TypeSubst>, new_name: Str) -> i32 {
+    unsafe {
+        let f = ast.fns.get(fid as usize)
+        let mut pnames = Vec<Str>::new(8)
+        let mut ptns = Vec<i32>::new(8)
+        let mut pspans = Vec<Span>::new(8)
+        let mut i: i32 = 0
+        while i < f.param_count {
+            let fld = ast.fields.get((f.param_start + i) as usize)
+            pnames.push(fld.name)
+            ptns.push(mono_clone_tn(ast, fld.tn, sub))
+            pspans.push(fld.span)
+            i += 1
+        }
+        let nps: i32 = ast.fields.count() as i32
+        i = 0
+        while i < f.param_count {
+            ast.fields.push(FieldAst {
+                name: pnames.get(i as usize), tn: ptns.get(i as usize),
+                span: pspans.get(i as usize), sema_ty: -1
+            })
+            i += 1
+        }
+        pnames.free(); ptns.free(); pspans.free()
+
+        let nrtn = mono_clone_tn(ast, f.ret_tn, sub)
+        let nbd = mono_clone_stmt(ast, f.body, sub)
+        let mut fn_nm = f.name
+        if new_name.len() > 0 { fn_nm = new_name }
+
+        let nfid: i32 = ast.fns.count() as i32
+        ast.fns.push(FnAst {
+            name: fn_nm, span: f.span, file_id: f.file_id,
+            param_start: nps, param_count: f.param_count, is_variadic: f.is_variadic,
+            ret_tn: nrtn, body: nbd, tp_start: 0, tp_count: 0,
+            resolved_ret: -1, is_const: f.is_const, is_async: f.is_async, lam_expr_body: f.lam_expr_body,
+            cap_start: 0, cap_count: 0, clos_env_ty: -1,
+            is_extern: f.is_extern, extern_abi: f.extern_abi
+        })
+        return nfid
+    }
+}
+
+// Tagged Enum Lowering (executed after monomorphization)
+fn tu_is_tagged(ast: ptr<AstArena>, did: i32) -> bool {
+    unsafe {
+        let d = ast.decls.get(did as usize)
+        if d.kind != DK_ENUM { return false }
+        let mut v: i32 = 0
+        while v < d.var_count {
+            if ast.variants.get((d.var_start + v) as usize).payload_tn >= 0 { return true }
+            v += 1
+        }
+    }
+    return false
+}
+
+struct TaggedEnumInfo {
+    name: Str
+    decl_id: i32
+}
+
+struct TaggedCtx {
+    pool: ptr<MemPool>
+    tes: Vec<TaggedEnumInfo>
+    mseq: i32
+}
+
+fn tu_find_variant(tc: ptr<TaggedCtx>, ast: ptr<AstArena>, full: Str, out_te_idx: ptr<i32>, out_vi: ptr<i32>) -> bool {
+    unsafe {
+        let n: usize = tc.tes.count()
+        let mut i: usize = 0
+        while i < n {
+            let te = tc.tes.get(i)
+            let elen: usize = te.name.len()
+            if full.len() > elen + 2 && full.starts_with(te.name) && full.at(elen) == '_' && full.at(elen + 1) == '_' {
+                let vname = full.sub(elen + 2, full.len())
+                let d = ast.decls.get(te.decl_id as usize)
+                let mut v: i32 = 0
+                while v < d.var_count {
+                    if ast.variants.get((d.var_start + v) as usize).name.eq(vname) {
+                        *out_te_idx = i as i32
+                        *out_vi = v
+                        return true
+                    }
+                    v += 1
+                }
+            }
+            i += 1
+        }
+    }
+    return false
+}
+
+fn tu_add_expr(ast: ptr<AstArena>, e: ExprAst) -> i32 {
+    unsafe {
+        let id: i32 = ast.exprs.count() as i32
+        ast.exprs.push(e)
+        return id
+    }
+}
+fn tu_blank_expr(k: i32, sp: Span) -> ExprAst {
+    return ExprAst {
+        kind: k, span: sp, ival: 0, fval: 0.0, bval: false, sval: Str::from_cstr(""),
+        op: 0, lhs: -1, rhs: -1, end_ex: -1, comptime_body: -1, cast_tn: -1, arg_start: 0, arg_count: 0,
+        init_start: 0, init_count: 0, ta_start: 0, ta_count: 0, arm_start: 0, arm_count: 0,
+        member: Str::from_cstr(""), lambda_fn: -1, cap_start: 0, cap_count: 0, clos_env_ty: -1,
+        lam_callee: Str::from_cstr(""), move_guard: Str::from_cstr(""), try_ret_ty: -1,
+        borrow_is_ref: false, borrow_is_mut: false, borrow_depth: 0,
+        borrow_root: Str::from_cstr(""), sema_ty: -1
+    }
+}
+fn tu_ident(ast: ptr<AstArena>, nm: Str, sp: Span) -> i32 {
+    let mut e = tu_blank_expr(EX_IDENT, sp); e.sval = nm; return tu_add_expr(ast, e)
+}
+fn tu_int(ast: ptr<AstArena>, v: i64, sp: Span) -> i32 {
+    let mut e = tu_blank_expr(EX_INT, sp); e.ival = v; return tu_add_expr(ast, e)
+}
+fn tu_field(ast: ptr<AstArena>, obj: i32, fld: ptr<u8>, sp: Span) -> i32 {
+    let mut e = tu_blank_expr(EX_FIELD, sp); e.lhs = obj; e.sval = Str::from_cstr(fld); return tu_add_expr(ast, e)
+}
+fn tu_field_str(ast: ptr<AstArena>, obj: i32, fld: Str, sp: Span) -> i32 {
+    let mut e = tu_blank_expr(EX_FIELD, sp); e.lhs = obj; e.sval = fld; return tu_add_expr(ast, e)
+}
+fn tu_add_stmt(ast: ptr<AstArena>, s: StmtAst) -> i32 {
+    unsafe {
+        let id: i32 = ast.stmts.count() as i32
+        ast.stmts.push(s)
+        return id
+    }
+}
+fn tu_blank_stmt(k: i32, sp: Span) -> StmtAst {
+    return StmtAst {
+        kind: k, span: sp, name: Str::from_cstr(""), is_mut: false, type_ann: -1, op: 0,
+        target: -1, expr: -1, then_b: -1, else_b: -1, body: -1, st_start: 0, st_count: 0,
+        arm_start: 0, arm_count: 0, reinit_guard: Str::from_cstr(""), drop_old_fn: Str::from_cstr(""), sema_ty: -1
+    }
+}
+
+fn tu_rewrite_expr(tc: ptr<TaggedCtx>, ast: ptr<AstArena>, eid: i32, is_callee: bool) -> i32 {
+    if eid < 0 { return -1 }
+    unsafe {
+        let ek = ast.exprs.get(eid as usize).kind
+        if ek == EX_CALL {
+            let nl = tu_rewrite_expr(tc, ast, ast.exprs.get(eid as usize).lhs, true)
+            ast.exprs.data[eid].lhs = nl
+            let ac = ast.exprs.get(eid as usize).arg_count
+            let as_ = ast.exprs.get(eid as usize).arg_start
+            let mut i: i32 = 0
+            while i < ac {
+                let a = ast.expr_ids.get((as_ + i) as usize)
+                let na = tu_rewrite_expr(tc, ast, a, false)
+                ast.expr_ids.set((as_ + i) as usize, na)
+                i += 1
+            }
+            return eid
+        }
+        if ek == EX_IDENT && !is_callee {
+            let mut tei: i32 = -1
+            let mut vi: i32 = -1
+            let sv = ast.exprs.get(eid as usize).sval
+            let sp = ast.exprs.get(eid as usize).span
+            if tu_find_variant(tc, ast, sv, &tei, &vi) {
+                let d = ast.decls.get(tc.tes.get(tei as usize).decl_id as usize)
+                if ast.variants.get((d.var_start + vi) as usize).payload_tn < 0 {
+                    let mut ce = tu_blank_expr(EX_CALL, sp)
+                    ce.lhs = eid
+                    return tu_add_expr(ast, ce)
+                }
+            }
+            return eid
+        }
+        let nl = tu_rewrite_expr(tc, ast, ast.exprs.get(eid as usize).lhs, false)
+        let nr = tu_rewrite_expr(tc, ast, ast.exprs.get(eid as usize).rhs, false)
+        let ne = tu_rewrite_expr(tc, ast, ast.exprs.get(eid as usize).end_ex, false)
+        ast.exprs.data[eid].lhs = nl
+        ast.exprs.data[eid].rhs = nr
+        ast.exprs.data[eid].end_ex = ne
+        let ac = ast.exprs.get(eid as usize).arg_count
+        let as_ = ast.exprs.get(eid as usize).arg_start
+        let mut i: i32 = 0
+        while i < ac {
+            let na = tu_rewrite_expr(tc, ast, ast.expr_ids.get((as_ + i) as usize), false)
+            ast.expr_ids.set((as_ + i) as usize, na)
+            i += 1
+        }
+        let ic = ast.exprs.get(eid as usize).init_count
+        let is_ = ast.exprs.get(eid as usize).init_start
+        i = 0
+        while i < ic {
+            let nv = tu_rewrite_expr(tc, ast, ast.finits.get((is_ + i) as usize).value, false)
+            ast.finits.data[is_ + i].value = nv
+            i += 1
+        }
+        let mc = ast.exprs.get(eid as usize).arm_count
+        let ms = ast.exprs.get(eid as usize).arm_start
+        i = 0
+        while i < mc {
+            let np = tu_rewrite_expr(tc, ast, ast.marms.get((ms + i) as usize).pattern, false)
+            let nv = tu_rewrite_expr(tc, ast, ast.marms.get((ms + i) as usize).body, false)
+            ast.marms.data[ms + i].pattern = np
+            ast.marms.data[ms + i].body = nv
+            i += 1
+        }
+        let lfn = ast.exprs.get(eid as usize).lambda_fn
+        if lfn >= 0 && ast.fns.get(lfn as usize).body >= 0 {
+            let nb = tu_rewrite_stmt(tc, ast, ast.fns.get(lfn as usize).body)
+            ast.fns.data[lfn].body = nb
+        }
+        return eid
+    }
+}
+
+fn tu_pat_is_tagged(tc: ptr<TaggedCtx>, ast: ptr<AstArena>, pat: i32,
+                      out_te: ptr<i32>, out_vi: ptr<i32>, out_bind: ptr<Str>) -> bool {
+    if pat < 0 { return false }
+    unsafe {
+        *out_bind = Str::from_cstr("")
+        let pe = ast.exprs.get(pat as usize)
+        if pe.kind == EX_IDENT {
+            return tu_find_variant(tc, ast, pe.sval, out_te, out_vi)
+        }
+        if pe.kind == EX_CALL && pe.lhs >= 0 {
+            let le = ast.exprs.get(pe.lhs as usize)
+            if le.kind == EX_IDENT && tu_find_variant(tc, ast, le.sval, out_te, out_vi) {
+                if pe.arg_count == 1 {
+                    let a0 = ast.exprs.get(ast.expr_ids.get(pe.arg_start as usize) as usize)
+                    if a0.kind == EX_IDENT { *out_bind = a0.sval }
+                }
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn tu_rewrite_stmt(tc: ptr<TaggedCtx>, ast: ptr<AstArena>, sid: i32) -> i32 {
+    if sid < 0 { return -1 }
+    unsafe {
+        let sk = ast.stmts.get(sid as usize).kind
+        if sk == ST_MATCH {
+            let ac = ast.stmts.get(sid as usize).arm_count
+            let as_ = ast.stmts.get(sid as usize).arm_start
+            let mut is_tm: bool = false
+            let mut i: i32 = 0
+            while i < ac {
+                let mut tei: i32 = -1; let mut vi: i32 = -1; let mut bnd = Str::from_cstr("")
+                if tu_pat_is_tagged(tc, ast, ast.marms.get((as_ + i) as usize).pattern, &tei, &vi, &bnd) {
+                    is_tm = true; break
+                }
+                i += 1
+            }
+            if is_tm {
+                let sp = ast.stmts.get(sid as usize).span
+                let sq = tc.mseq; tc.mseq += 1
+                let scr = pool_cat2(tc.pool, Str::from_cstr("__nx_tu_m"), pool_i64_str(tc.pool, sq as i64))
+
+                let mut ls = tu_blank_stmt(ST_LET, sp)
+                ls.name = scr
+                ls.expr = tu_rewrite_expr(tc, ast, ast.stmts.get(sid as usize).expr, false)
+                let ls_id = tu_add_stmt(ast, ls)
+
+                let mut wild_body: i32 = -1
+                let mut arm_ifs = Vec<i32>::new(8)
+                i = 0
+                while i < ac {
+                    let ma = ast.marms.get((as_ + i) as usize)
+                    let body = tu_rewrite_stmt(tc, ast, ma.body)
+                    if ma.pattern < 0 {
+                        wild_body = body
+                        i += 1
+                        continue
+                    }
+                    let mut tei: i32 = -1; let mut vi: i32 = -1; let mut bnd = Str::from_cstr("")
+                    if !tu_pat_is_tagged(tc, ast, ma.pattern, &tei, &vi, &bnd) {
+                        i += 1
+                        continue
+                    }
+                    let psp = ast.exprs.get(ma.pattern as usize).span
+                    let mut cond = tu_blank_expr(EX_BINARY, psp)
+                    cond.op = TK_EQ
+                    cond.lhs = tu_field(ast, tu_ident(ast, scr, sp), "__tag", sp)
+                    cond.rhs = tu_int(ast, vi as i64, sp)
+                    let cond_id = tu_add_expr(ast, cond)
+
+                    let mut blk_sts = Vec<i32>::new(2)
+                    let d = ast.decls.get(tc.tes.get(tei as usize).decl_id as usize)
+                    let vr = ast.variants.get((d.var_start + vi) as usize)
+                    if bnd.len() > 0 && !bnd.eq(Str::from_cstr("_")) && vr.payload_tn >= 0 {
+                        let fnm = pool_cat2(tc.pool, Str::from_cstr("__v_"), vr.name)
+
+                        let mut bs = tu_blank_stmt(ST_LET, psp)
+                        bs.name = bnd
+                        bs.expr = tu_field_str(ast, tu_ident(ast, scr, sp), fnm, sp)
+                        blk_sts.push(tu_add_stmt(ast, bs))
+                    }
+                    blk_sts.push(body)
+                    let bss: i32 = ast.stmt_ids.count() as i32
+                    let bsc: i32 = blk_sts.count() as i32
+                    let mut bi_k: i32 = 0
+                    while bi_k < bsc { ast.stmt_ids.push(blk_sts.get(bi_k as usize)); bi_k += 1 }
+                    blk_sts.free()
+
+                    let mut ab = tu_blank_stmt(ST_BLOCK, ast.stmts.get(body as usize).span)
+                    ab.st_start = bss; ab.st_count = bsc
+                    let ab_id = tu_add_stmt(ast, ab)
+
+                    let mut ifs = tu_blank_stmt(ST_IF, psp)
+                    ifs.expr = cond_id
+                    ifs.then_b = ab_id
+                    arm_ifs.push(tu_add_stmt(ast, ifs))
+                    i += 1
+                }
+
+                // Chain else branches back-to-front
+                let mut cur_else: i32 = wild_body
+                let mut ai: i32 = (arm_ifs.count() as i32) - 1
+                while ai >= 0 {
+                    let if_id = arm_ifs.get(ai as usize)
+                    ast.stmts.data[if_id].else_b = cur_else
+                    cur_else = if_id
+                    ai -= 1
+                }
+                arm_ifs.free()
+
+                let oss: i32 = ast.stmt_ids.count() as i32
+                ast.stmt_ids.push(ls_id)
+                let mut osc: i32 = 1
+                if cur_else >= 0 { ast.stmt_ids.push(cur_else); osc = 2 }
+                let mut outer = tu_blank_stmt(ST_BLOCK, sp)
+                outer.st_start = oss; outer.st_count = osc
+                return tu_add_stmt(ast, outer)
+            }
+            // Non-tagged match
+            let ne = tu_rewrite_expr(tc, ast, ast.stmts.get(sid as usize).expr, false)
+            ast.stmts.data[sid].expr = ne
+            i = 0
+            while i < ac {
+                let np = tu_rewrite_expr(tc, ast, ast.marms.get((as_ + i) as usize).pattern, false)
+                let nb = tu_rewrite_stmt(tc, ast, ast.marms.get((as_ + i) as usize).body)
+                ast.marms.data[as_ + i].pattern = np
+                ast.marms.data[as_ + i].body = nb
+                i += 1
+            }
+            return sid
+        }
+
+        let ntg = tu_rewrite_expr(tc, ast, ast.stmts.get(sid as usize).target, false)
+        let nex = tu_rewrite_expr(tc, ast, ast.stmts.get(sid as usize).expr, false)
+        let ntb = tu_rewrite_stmt(tc, ast, ast.stmts.get(sid as usize).then_b)
+        let neb = tu_rewrite_stmt(tc, ast, ast.stmts.get(sid as usize).else_b)
+        let nbd = tu_rewrite_stmt(tc, ast, ast.stmts.get(sid as usize).body)
+        ast.stmts.data[sid].target = ntg
+        ast.stmts.data[sid].expr = nex
+        ast.stmts.data[sid].then_b = ntb
+        ast.stmts.data[sid].else_b = neb
+        ast.stmts.data[sid].body = nbd
+        let sc = ast.stmts.get(sid as usize).st_count
+        let ss = ast.stmts.get(sid as usize).st_start
+        let mut i: i32 = 0
+        while i < sc {
+            let ns = tu_rewrite_stmt(tc, ast, ast.stmt_ids.get((ss + i) as usize))
+            ast.stmt_ids.set((ss + i) as usize, ns)
+            i += 1
+        }
+        return sid
+    }
+}
+
+// ---------------- Main Monomorphization Context ----------------
+struct MonoCtx {
+    pool: ptr<MemPool>
+    reg: ptr<SrcRegistry>
+    ast: ptr<AstArena>
+    struct_tmpls: Vec<i32>  // DeclAst ids (structs & enums with tp_count > 0)
+    impl_tmpls: Vec<i32>    // DeclAst ids
+    fn_tmpls: Vec<i32>      // DeclAst ids (generic fns)
+    inst_names: Vec<Str>
+    out_decls: Vec<i32>     // DeclAst ids
+}
+
+fn mc_has_inst(mc: ptr<MonoCtx>, nm: Str) -> bool {
+    unsafe {
+        let n: usize = mc.inst_names.count()
+        let mut i: usize = 0
+        while i < n {
+            if mc.inst_names.get(i).eq(nm) { return true }
+            i += 1
+        }
+    }
+    return false
+}
+fn mc_find_tmpl(mc: ptr<MonoCtx>, nm: Str) -> i32 {
+    unsafe {
+        let n: usize = mc.struct_tmpls.count()
+        let mut i: usize = 0
+        while i < n {
+            let did = mc.struct_tmpls.get(i)
+            if mc.ast.decls.get(did as usize).name.eq(nm) { return did }
+            i += 1
+        }
+    }
+    return -1
+}
+fn mc_find_fn_tmpl(mc: ptr<MonoCtx>, nm: Str) -> i32 {
+    unsafe {
+        let n: usize = mc.fn_tmpls.count()
+        let mut i: usize = 0
+        while i < n {
+            let did = mc.fn_tmpls.get(i)
+            let fid = mc.ast.decls.get(did as usize).fn_id
+            if mc.ast.fns.get(fid as usize).name.eq(nm) { return did }
+            i += 1
+        }
+    }
+    return -1
+}
+fn mc_record_bounds(mc: ptr<MonoCtx>, tp_s: i32, tp_c: i32, ta_s: i32, ta_c: i32, sp: Span) {
+    unsafe {
+        let mut i: i32 = 0
+        while i < tp_c && i < ta_c {
+            let tp = mc.ast.tparams.get((tp_s + i) as usize)
+            if tp.bound_trait.len() > 0 {
+                let tn = mc.ast.type_ids.get((ta_s + i) as usize)
+                mc.ast.bound_checks.push(BoundCheckAst {
+                    trait_name: tp.bound_trait, concrete_tn: tn, span: sp
+                })
+            }
+            i += 1
+        }
+    }
+}
+
+fn mc_ensure_struct(mc: ptr<MonoCtx>, base: Str, ta_s: i32, ta_c: i32, sp: Span) -> Str {
+    unsafe {
+        let tmpl_id = mc_find_tmpl(mc, base)
+        if tmpl_id < 0 { return base }
+        let mangled = mono_mangle_slice(mc.pool, mc.ast, base, ta_s, ta_c)
+        if mc_has_inst(mc, mangled) { return mangled }
+
+        let td = mc.ast.decls.get(tmpl_id as usize)
+        if ta_c != td.tp_count {
+            diag_err(mc.reg, mc.pool, sp, pool_cat3(mc.pool, Str::from_cstr("wrong generic argument count for '"), base, Str::from_cstr("'")))
+            return mangled
+        }
+        mc_record_bounds(mc, td.tp_start, td.tp_count, ta_s, ta_c, sp)
+        mc.inst_names.push(mangled)
+
+        let mut sub = TypeSubst { names: Vec<Str>::new(4), tns: Vec<i32>::new(4) }
+        let mut i: i32 = 0
+        while i < td.tp_count {
+            sub.names.push(mc.ast.tparams.get((td.tp_start + i) as usize).name)
+            sub.tns.push(mc.ast.type_ids.get((ta_s + i) as usize))
+            i += 1
+        }
+
+        if td.kind == DK_ENUM {
+            let vs: i32 = mc.ast.variants.count() as i32
+            i = 0
+            while i < td.var_count {
+                let vr = mc.ast.variants.get((td.var_start + i) as usize)
+                mc.ast.variants.push(VariantAst {
+                    name: vr.name, has_val: vr.has_val, ival: vr.ival,
+                    payload_tn: mono_clone_tn(mc.ast, vr.payload_tn, &sub), span: vr.span
+                })
+                i += 1
+            }
+            let ndid: i32 = mc.ast.decls.count() as i32
+            mc.ast.decls.push(DeclAst {
+                kind: DK_ENUM, span: td.span, file_id: td.file_id, name: mangled,
+                trait_name: Str::from_cstr(""), f_start: 0, f_count: 0, fn_id: -1,
+                ext_start: 0, ext_count: 0, var_start: vs, var_count: td.var_count,
+                tp_start: 0, tp_count: 0, const_tn: -1, const_expr: -1, is_mut: false, resolved_ty: -1
+            })
+            mc.out_decls.push(ndid)
+            mc_walk_decl(mc, ndid)
+        } else {
+            let mut fnm = Vec<Str>::new(8)
+            let mut ftn = Vec<i32>::new(8)
+            let mut fsp = Vec<Span>::new(8)
+            i = 0
+            while i < td.f_count {
+                let fl = mc.ast.fields.get((td.f_start + i) as usize)
+                fnm.push(fl.name); ftn.push(mono_clone_tn(mc.ast, fl.tn, &sub)); fsp.push(fl.span)
+                i += 1
+            }
+            let fs: i32 = mc.ast.fields.count() as i32
+            i = 0
+            while i < td.f_count {
+                mc.ast.fields.push(FieldAst { name: fnm.get(i as usize), tn: ftn.get(i as usize), span: fsp.get(i as usize), sema_ty: -1 })
+                i += 1
+            }
+            fnm.free(); ftn.free(); fsp.free()
+            let ndid: i32 = mc.ast.decls.count() as i32
+            mc.ast.decls.push(DeclAst {
+                kind: DK_STRUCT, span: td.span, file_id: td.file_id, name: mangled,
+                trait_name: Str::from_cstr(""), f_start: fs, f_count: td.f_count, fn_id: -1,
+                ext_start: 0, ext_count: 0, var_start: 0, var_count: 0,
+                tp_start: 0, tp_count: 0, const_tn: -1, const_expr: -1, is_mut: false, resolved_ty: -1
+            })
+            mc.out_decls.push(ndid)
+            mc_walk_decl(mc, ndid)
+        }
+
+        // Instantiate matching generic impl blocks
+        let icnt: usize = mc.impl_tmpls.count()
+        let mut ii: usize = 0
+        while ii < icnt {
+            let id_id = mc.impl_tmpls.get(ii)
+            let im = mc.ast.decls.get(id_id as usize)
+            if im.name.eq(base) {
+                let mut msub = TypeSubst { names: Vec<Str>::new(4), tns: Vec<i32>::new(4) }
+                let mut j: i32 = 0
+                while j < im.tp_count && j < ta_c {
+                    msub.names.push(mc.ast.tparams.get((im.tp_start + j) as usize).name)
+                    msub.tns.push(mc.ast.type_ids.get((ta_s + j) as usize))
+                    j += 1
+                }
+                let mut mfids = Vec<i32>::new(8)
+                j = 0
+                while j < im.ext_count {
+                    let orig_fid = mc.ast.fn_ids.get((im.ext_start + j) as usize)
+                    mfids.push(mono_clone_fn(mc.ast, orig_fid, &msub, Str::from_cstr("")))
+                    j += 1
+                }
+                msub.names.free(); msub.tns.free()
+
+                let mes: i32 = mc.ast.fn_ids.count() as i32
+                j = 0
+                while j < mfids.count() as i32 { mc.ast.fn_ids.push(mfids.get(j as usize)); j += 1 }
+                mfids.free()
+
+                let nim_id: i32 = mc.ast.decls.count() as i32
+                mc.ast.decls.push(DeclAst {
+                    kind: DK_IMPL, span: im.span, file_id: im.file_id, name: mangled,
+                    trait_name: im.trait_name, f_start: 0, f_count: 0, fn_id: -1,
+                    ext_start: mes, ext_count: im.ext_count, var_start: 0, var_count: 0,
+                    tp_start: 0, tp_count: 0, const_tn: -1, const_expr: -1, is_mut: false, resolved_ty: -1
+                })
+                mc.out_decls.push(nim_id)
+                mc_walk_decl(mc, nim_id)
+            }
+            ii += 1
+        }
+        sub.names.free(); sub.tns.free()
+        return mangled
+    }
+}
+
+fn mc_ensure_fn(mc: ptr<MonoCtx>, base: Str, ta_s: i32, ta_c: i32, sp: Span) -> Str {
+    unsafe {
+        let tmpl_did = mc_find_fn_tmpl(mc, base)
+        if tmpl_did < 0 { return base }
+        let mangled = mono_mangle_slice(mc.pool, mc.ast, base, ta_s, ta_c)
+        if mc_has_inst(mc, mangled) { return mangled }
+
+        let orig_fid = mc.ast.decls.get(tmpl_did as usize).fn_id
+        let orig_fn = mc.ast.fns.get(orig_fid as usize)
+        if ta_c != orig_fn.tp_count {
+            diag_err(mc.reg, mc.pool, sp, pool_cat3(mc.pool, Str::from_cstr("wrong type arg count calling '"), base, Str::from_cstr("'")))
+            return mangled
+        }
+        mc_record_bounds(mc, orig_fn.tp_start, orig_fn.tp_count, ta_s, ta_c, sp)
+        mc.inst_names.push(mangled)
+
+        let mut sub = TypeSubst { names: Vec<Str>::new(4), tns: Vec<i32>::new(4) }
+        let mut i: i32 = 0
+        while i < orig_fn.tp_count {
+            sub.names.push(mc.ast.tparams.get((orig_fn.tp_start + i) as usize).name)
+            sub.tns.push(mc.ast.type_ids.get((ta_s + i) as usize))
+            i += 1
+        }
+        let nfid = mono_clone_fn(mc.ast, orig_fid, &sub, mangled)
+        sub.names.free(); sub.tns.free()
+
+        let ndid: i32 = mc.ast.decls.count() as i32
+        let td = mc.ast.decls.get(tmpl_did as usize)
+        mc.ast.decls.push(DeclAst {
+            kind: DK_FN, span: td.span, file_id: td.file_id, name: mangled,
+            trait_name: Str::from_cstr(""), f_start: 0, f_count: 0, fn_id: nfid,
+            ext_start: 0, ext_count: 0, var_start: 0, var_count: 0,
+            tp_start: 0, tp_count: 0, const_tn: -1, const_expr: -1, is_mut: false, resolved_ty: -1
+        })
+        mc.out_decls.push(ndid)
+        mc_walk_decl(mc, ndid)
+        return mangled
+    }
+}
+
+fn mc_walk_tn(mc: ptr<MonoCtx>, tid: i32) {
+    if tid < 0 { return }
+    unsafe {
+        let t = mc.ast.types.get(tid as usize)
+        mc_walk_tn(mc, t.inner)
+        let mut i: i32 = 0
+        while i < t.p_count { mc_walk_tn(mc, mc.ast.type_ids.get((t.p_start + i) as usize)); i += 1 }
+        i = 0
+        while i < t.a_count { mc_walk_tn(mc, mc.ast.type_ids.get((t.a_start + i) as usize)); i += 1 }
+
+        let t2 = mc.ast.types.get(tid as usize)
+        if t2.kind == TN_NAMED && t2.a_count > 0 && mc_find_tmpl(mc, t2.name) >= 0 {
+            let mang = mc_ensure_struct(mc, t2.name, t2.a_start, t2.a_count, t2.span)
+            mc.ast.types.data[tid].name = mang
+            mc.ast.types.data[tid].a_count = 0
+        }
+    }
+}
+
+fn mc_walk_expr(mc: ptr<MonoCtx>, eid: i32) {
+    if eid < 0 { return }
+    unsafe {
+        let e = mc.ast.exprs.get(eid as usize)
+        mc_walk_expr(mc, e.lhs)
+        mc_walk_expr(mc, e.rhs)
+        mc_walk_expr(mc, e.end_ex)
+        mc_walk_tn(mc, e.cast_tn)
+        let mut i: i32 = 0
+        while i < e.arg_count { mc_walk_expr(mc, mc.ast.expr_ids.get((e.arg_start + i) as usize)); i += 1 }
+        i = 0
+        while i < e.init_count { mc_walk_expr(mc, mc.ast.finits.get((e.init_start + i) as usize).value); i += 1 }
+        i = 0
+        while i < e.arm_count {
+            let ma = mc.ast.marms.get((e.arm_start + i) as usize)
+            mc_walk_expr(mc, ma.pattern); mc_walk_expr(mc, ma.body)
+            i += 1
+        }
+        i = 0
+        while i < e.ta_count { mc_walk_tn(mc, mc.ast.type_ids.get((e.ta_start + i) as usize)); i += 1 }
+        if e.lambda_fn >= 0 { mc_walk_fn(mc, e.lambda_fn) }
+
+        let e2 = mc.ast.exprs.get(eid as usize)
+        if (e2.kind == EX_STRUCT_LIT || e2.kind == EX_IDENT) && e2.ta_count > 0 {
+            if mc_find_tmpl(mc, e2.sval) >= 0 {
+                let mang = mc_ensure_struct(mc, e2.sval, e2.ta_start, e2.ta_count, e2.span)
+                if e2.member.len() > 0 {
+                    mc.ast.exprs.data[eid].sval = pool_cat3(mc.pool, mang, Str::from_cstr("__"), e2.member)
+                    mc.ast.exprs.data[eid].member = Str::from_cstr("")
+                } else {
+                    mc.ast.exprs.data[eid].sval = mang
+                }
+                mc.ast.exprs.data[eid].ta_count = 0
+            } else if e2.kind == EX_IDENT && e2.member.len() == 0 && mc_find_fn_tmpl(mc, e2.sval) >= 0 {
+                let mang = mc_ensure_fn(mc, e2.sval, e2.ta_start, e2.ta_count, e2.span)
+                mc.ast.exprs.data[eid].sval = mang
+                mc.ast.exprs.data[eid].ta_count = 0
+            }
+        }
+    }
+}
+
+fn mc_walk_stmt(mc: ptr<MonoCtx>, sid: i32) {
+    if sid < 0 { return }
+    unsafe {
+        let s = ast_read_stmt_copy(mc.ast, sid)
+        mc_walk_tn(mc, s.type_ann)
+        mc_walk_expr(mc, s.target)
+        mc_walk_expr(mc, s.expr)
+        mc_walk_stmt(mc, s.then_b)
+        mc_walk_stmt(mc, s.else_b)
+        mc_walk_stmt(mc, s.body)
+        let mut i: i32 = 0
+        while i < s.st_count { mc_walk_stmt(mc, mc.ast.stmt_ids.get((s.st_start + i) as usize)); i += 1 }
+        i = 0
+        while i < s.arm_count {
+            let ma = mc.ast.marms.get((s.arm_start + i) as usize)
+            mc_walk_expr(mc, ma.pattern); mc_walk_stmt(mc, ma.body)
+            i += 1
+        }
+    }
+}
+
+fn ast_read_stmt_copy(ast: ptr<AstArena>, sid: i32) -> StmtAst {
+    unsafe { return ast.stmts.get(sid as usize) }
+}
+
+fn mc_walk_fn(mc: ptr<MonoCtx>, fid: i32) {
+    unsafe {
+        let f = mc.ast.fns.get(fid as usize)
+        let mut i: i32 = 0
+        while i < f.param_count {
+            mc_walk_tn(mc, mc.ast.fields.get((f.param_start + i) as usize).tn)
+            i += 1
+        }
+        mc_walk_tn(mc, f.ret_tn)
+        mc_walk_stmt(mc, f.body)
+    }
+}
+
+fn mc_walk_decl(mc: ptr<MonoCtx>, did: i32) {
+    unsafe {
+        let d = mc.ast.decls.get(did as usize)
+        if d.kind == DK_STRUCT {
+            let mut i: i32 = 0
+            while i < d.f_count { mc_walk_tn(mc, mc.ast.fields.get((d.f_start + i) as usize).tn); i += 1 }
+        } else if d.kind == DK_IMPL || d.kind == DK_TRAIT || d.kind == DK_EXTERN {
+            let mut i: i32 = 0
+            while i < d.ext_count { mc_walk_fn(mc, mc.ast.fn_ids.get((d.ext_start + i) as usize)); i += 1 }
+        } else if d.kind == DK_FN {
+            mc_walk_fn(mc, d.fn_id)
+        } else if d.kind == DK_CONST || d.kind == DK_GLOBAL {
+            mc_walk_tn(mc, d.const_tn); mc_walk_expr(mc, d.const_expr)
+        } else if d.kind == DK_ENUM {
+            let mut i: i32 = 0
+            while i < d.var_count { mc_walk_tn(mc, mc.ast.variants.get((d.var_start + i) as usize).payload_tn); i += 1 }
+        }
+    }
+}
+
+fn nx_run_monomorphize(mc: ptr<MonoCtx>) {
+    unsafe {
+        let n: usize = mc.ast.top_decls.count()
+        let mut i: usize = 0
+        while i < n {
+            let did = mc.ast.top_decls.get(i)
+            let d = mc.ast.decls.get(did as usize)
+            if (d.kind == DK_STRUCT || d.kind == DK_ENUM) && d.tp_count > 0 {
+                mc.struct_tmpls.push(did)
+            } else if d.kind == DK_IMPL && (d.tp_count > 0 || mc_find_tmpl(mc, d.name) >= 0) {
+                mc.impl_tmpls.push(did)
+            } else if d.kind == DK_FN && mc.ast.fns.get(d.fn_id as usize).tp_count > 0 {
+                mc.fn_tmpls.push(did)
+            } else {
+                mc.out_decls.push(did)
+            }
+            i += 1
+        }
+        // Snapshot initial concrete count, walk all concrete declarations (may append more!)
+        let init_cnt: usize = mc.out_decls.count()
+        i = 0
+        while i < init_cnt {
+            mc_walk_decl(mc, mc.out_decls.get(i))
+            i += 1
+        }
+        mc.ast.top_decls.free()
+        mc.ast.top_decls = Vec<i32>::new(mc.out_decls.count() + 16)
+        i = 0
+        while i < mc.out_decls.count() {
+            mc.ast.top_decls.push(mc.out_decls.get(i))
+            i += 1
+        }
+    }
+}
+
+fn nx_run_tagged_enum_lower(ast: ptr<AstArena>, tc: ptr<TaggedCtx>) {
+    unsafe {
+        let n: usize = ast.top_decls.count()
+        let mut i: usize = 0
+        while i < n {
+            let did = ast.top_decls.get(i)
+            if tu_is_tagged(ast, did) {
+                tc.tes.push(TaggedEnumInfo { name: ast.decls.get(did as usize).name, decl_id: did })
+            }
+            i += 1
+        }
+        if tc.tes.count() == 0 { return }
+
+        i = 0
+        while i < n {
+            let did = ast.top_decls.get(i)
+            let d = ast.decls.get(did as usize)
+            if d.kind == DK_FN && d.fn_id >= 0 {
+                let nb = tu_rewrite_stmt(tc, ast, ast.fns.get(d.fn_id as usize).body)
+                ast.fns.data[d.fn_id].body = nb
+            } else if d.kind == DK_IMPL {
+                let mut m: i32 = 0
+                while m < d.ext_count {
+                    let fid = ast.fn_ids.get((d.ext_start + m) as usize)
+                    let nb = tu_rewrite_stmt(tc, ast, ast.fns.get(fid as usize).body)
+                    ast.fns.data[fid].body = nb
+                    m += 1
+                }
+            }
+            i += 1
+        }
+
+        // Convert tagged enums -> struct { __tag: i32, __v_*: ... } + constructor fns
+        let mut new_top = Vec<i32>::new(n + 32)
+        i = 0
+        while i < n {
+            let did = ast.top_decls.get(i)
+            if !tu_is_tagged(ast, did) {
+                new_top.push(did)
+                i += 1
+                continue
+            }
+            let d = ast.decls.get(did as usize)
+            // Build fields
+            let fs: i32 = ast.fields.count() as i32
+            let tn_i32: i32 = ast.types.count() as i32
+            ast.types.push(TypeAst {
+                kind: TN_NAMED, span: d.span, name: Str::from_cstr("i32"), inner: -1, len_ex: -1, array_len: 0,
+                is_mut: false, p_start: 0, p_count: 0, a_start: 0, a_count: 0
+            })
+            ast.fields.push(FieldAst { name: Str::from_cstr("__tag"), tn: tn_i32, span: d.span, sema_ty: -1 })
+            let mut fc: i32 = 1
+            let mut v: i32 = 0
+            while v < d.var_count {
+                let vr = ast.variants.get((d.var_start + v) as usize)
+                if vr.payload_tn >= 0 {
+                    ast.fields.push(FieldAst { name: pool_cat2(tc.pool, Str::from_cstr("__v_"), vr.name), tn: vr.payload_tn, span: vr.span, sema_ty: -1 })
+                    fc += 1
+                }
+                v += 1
+            }
+            let sdid: i32 = ast.decls.count() as i32
+            ast.decls.push(DeclAst {
+                kind: DK_STRUCT, span: d.span, file_id: d.file_id, name: d.name,
+                trait_name: Str::from_cstr(""), f_start: fs, f_count: fc, fn_id: -1,
+                ext_start: 0, ext_count: 0, var_start: 0, var_count: 0,
+                tp_start: 0, tp_count: 0, const_tn: -1, const_expr: -1, is_mut: false, resolved_ty: -1
+            })
+            new_top.push(sdid)
+
+            // Emit variant constructors E__Variant(__val?) -> E
+            v = 0
+            while v < d.var_count {
+                let vr = ast.variants.get((d.var_start + v) as usize)
+                let cname = pool_cat3(tc.pool, d.name, Str::from_cstr("__"), vr.name)
+
+                let mut ps: i32 = 0
+                let mut pc: i32 = 0
+                if vr.payload_tn >= 0 {
+                    ps = ast.fields.count() as i32; pc = 1
+                    ast.fields.push(FieldAst { name: Str::from_cstr("__val"), tn: vr.payload_tn, span: vr.span, sema_ty: -1 })
+                }
+                let ret_tn: i32 = ast.types.count() as i32
+                ast.types.push(TypeAst {
+                    kind: TN_NAMED, span: vr.span, name: d.name, inner: -1, len_ex: -1, array_len: 0,
+                    is_mut: false, p_start: 0, p_count: 0, a_start: 0, a_count: 0
+                })
+                let arr_tn: i32 = ast.types.count() as i32
+                ast.types.push(TypeAst {
+                    kind: TN_ARRAY, span: vr.span, name: Str::from_cstr(""), inner: ret_tn, len_ex: -1, array_len: 1,
+                    is_mut: false, p_start: 0, p_count: 0, a_start: 0, a_count: 0
+                })
+
+                // let mut __z: [E; 1] = []
+                let empty_arr = tu_add_expr(ast, tu_blank_expr(EX_ARRAY_LIT, vr.span))
+                let mut s_let = tu_blank_stmt(ST_LET, vr.span)
+                s_let.is_mut = true; s_let.name = Str::from_cstr("__z"); s_let.type_ann = arr_tn; s_let.expr = empty_arr
+                let s_let_id = tu_add_stmt(ast, s_let)
+
+                // __z[0].__tag = v
+                let mut idx0_a = tu_blank_expr(EX_INDEX, vr.span)
+                idx0_a.lhs = tu_ident(ast, Str::from_cstr("__z"), vr.span); idx0_a.rhs = tu_int(ast, 0, vr.span)
+                let mut s_tag = tu_blank_stmt(ST_ASSIGN, vr.span)
+                s_tag.op = TK_ASSIGN; s_tag.target = tu_field(ast, tu_add_expr(ast, idx0_a), "__tag", vr.span)
+                s_tag.expr = tu_int(ast, v as i64, vr.span)
+                let s_tag_id = tu_add_stmt(ast, s_tag)
+
+                let mut s_pay_id: i32 = -1
+                if vr.payload_tn >= 0 {
+                    let vfnm = pool_cat2(tc.pool, Str::from_cstr("__v_"), vr.name)
+                    let mut idx0_b = tu_blank_expr(EX_INDEX, vr.span)
+                    idx0_b.lhs = tu_ident(ast, Str::from_cstr("__z"), vr.span); idx0_b.rhs = tu_int(ast, 0, vr.span)
+                    let mut s_pay = tu_blank_stmt(ST_ASSIGN, vr.span)
+                    s_pay.op = TK_ASSIGN; s_pay.target = tu_field_str(ast, tu_add_expr(ast, idx0_b), vfnm, vr.span)
+                    s_pay.expr = tu_ident(ast, Str::from_cstr("__val"), vr.span)
+                    s_pay_id = tu_add_stmt(ast, s_pay)
+                }
+
+                // return __z[0]
+                let mut idx0_c = tu_blank_expr(EX_INDEX, vr.span)
+                idx0_c.lhs = tu_ident(ast, Str::from_cstr("__z"), vr.span); idx0_c.rhs = tu_int(ast, 0, vr.span)
+                let mut s_ret = tu_blank_stmt(ST_RETURN, vr.span)
+                s_ret.expr = tu_add_expr(ast, idx0_c)
+                let s_ret_id = tu_add_stmt(ast, s_ret)
+
+                let bss: i32 = ast.stmt_ids.count() as i32
+                ast.stmt_ids.push(s_let_id)
+                ast.stmt_ids.push(s_tag_id)
+                let mut bsc: i32 = 3
+                if s_pay_id >= 0 { ast.stmt_ids.push(s_pay_id); bsc = 4 }
+                ast.stmt_ids.push(s_ret_id)
+
+                let mut blk = tu_blank_stmt(ST_BLOCK, vr.span)
+                blk.st_start = bss; blk.st_count = bsc
+                let blk_id = tu_add_stmt(ast, blk)
+
+                let nfid: i32 = ast.fns.count() as i32
+                ast.fns.push(FnAst {
+                    name: cname, span: vr.span, file_id: d.file_id,
+                    param_start: ps, param_count: pc, is_variadic: false,
+                    ret_tn: ret_tn, body: blk_id, tp_start: 0, tp_count: 0,
+                    resolved_ret: -1, is_const: false, is_async: false, lam_expr_body: false,
+                    cap_start: 0, cap_count: 0, clos_env_ty: -1,
+                    is_extern: false, extern_abi: Str::from_cstr("")
+                })
+                let ndid: i32 = ast.decls.count() as i32
+                ast.decls.push(DeclAst {
+                    kind: DK_FN, span: vr.span, file_id: d.file_id, name: cname,
+                    trait_name: Str::from_cstr(""), f_start: 0, f_count: 0, fn_id: nfid,
+                    ext_start: 0, ext_count: 0, var_start: 0, var_count: 0,
+                    tp_start: 0, tp_count: 0, const_tn: -1, const_expr: -1, is_mut: false, resolved_ty: -1
+                })
+                new_top.push(ndid)
+                v += 1
+            }
+            i += 1
+        }
+        ast.top_decls.free()
+        ast.top_decls = new_top
+    }
+}

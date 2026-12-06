@@ -1,0 +1,24 @@
+{
+  "name": "nexus-lang",
+  "displayName": "NEXUS Language + LSP",
+  "description": "Syntax highlighting, real-time diagnostics, hover, go-to-definition, and completions for NEXUS (.nxd / .nx)",
+  "version": "25.0.0",
+  "publisher": "nexus-lang",
+  "engines": { "vscode": "^1.85.0" },
+  "categories": ["Programming Languages"],
+  "activationEvents": ["onLanguage:nexus"],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [{
+      "id": "nexus",
+      "aliases": ["NEXUS", "nexus"],
+      "extensions": [".nxd", ".nx"],
+      "configuration": "./language-configuration.json"
+    }],
+    "grammars": [{
+      "language": "nexus",
+      "scopeName": "source.nexus",
+      "path": "./syntaxes/nexus.tmLanguage.json"
+    }]
+  }
+}

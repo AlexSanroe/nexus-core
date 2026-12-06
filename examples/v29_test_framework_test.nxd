@@ -1,0 +1,46 @@
+// NEXUS Universal Expansion Chunk 1: std/test Unit Testing & Micro-Benchmarking Suite
+import "std/test" as t
+
+fn test_assertions() {
+    t.assert_true(2 + 2 == 4, "basic math")
+    t.assert_false(10 < 3, "false check")
+    t.assert_eq("nexus", "nexus", "string equality")
+    t.assert_ne(100, 200, "inequality")
+    t.assert_near(3.14159, 3.1416, 0.001, "float tolerance")
+}
+
+fn bad_fn() {
+    throw "boom"
+}
+
+fn test_throw_capture() {
+    t.assert_throws(bad_fn, "captures thrown errors")
+}
+
+fn failing_case() {
+    t.assert_eq(1, 2, "intentional mismatch")
+}
+
+s = t.suite("std/test-core")
+s.test("assertions", test_assertions)
+s.test("throw_capture", test_throw_capture)
+res = s.run()
+assert(res.passed == 2 and res.failed == 0 and res.total == 2, "passing suite counts exact")
+
+s_fail = t.suite("std/test-failure-isolation")
+s_fail.quiet = true
+s_fail.test("intentional_fail", failing_case)
+res_fail = s_fail.run()
+assert(res_fail.passed == 0 and res_fail.failed == 1 and len(res_fail.failures) == 1, "failure isolation exact")
+
+fn bench_work() {
+    acc = 0
+    k = 0
+    while k < 200 { acc += k; k += 1 }
+    return acc
+}
+
+b = t.bench("loop_200", 50, bench_work)
+assert(b.iterations == 50 and b.ms >= 0.0, "bench metrics valid")
+
+print("[PASS] v29 std/test Unit Testing & Micro-Benchmark Suite Verified!")

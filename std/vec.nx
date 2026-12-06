@@ -1,0 +1,78 @@
+// NEXUS Standard Library: Zero-Cost Monomorphized Generic Dynamic Array Vec<T>
+import "std/mem"
+
+extern "C" {
+    fn realloc(p: ptr<void>, size: usize) -> ptr<void>
+}
+
+struct Vec<T> {
+    data: ptr<T>
+    len: usize
+    cap: usize
+}
+
+impl Vec<T> {
+    fn new(initial_cap: usize) -> Vec<T> {
+        let mut c: usize = initial_cap
+        if c < 4 { c = 4 }
+        let mut p: ptr<T> = null
+        unsafe {
+            p = malloc(c * sizeof(T)) as ptr<T>
+        }
+        return Vec<T> { data: p, len: 0, cap: c }
+    }
+
+    fn push(mut self, val: T) {
+        if self.len >= self.cap {
+            let new_cap: usize = self.cap * 2
+            unsafe {
+                self.data = realloc(self.data as ptr<void>, new_cap * sizeof(T)) as ptr<T>
+            }
+            self.cap = new_cap
+        }
+        unsafe {
+            self.data[self.len] = val
+        }
+        self.len += 1
+    }
+
+    fn get(self, idx: usize) -> T {
+        unsafe {
+            return self.data[idx]
+        }
+    }
+
+    fn set(mut self, idx: usize, val: T) {
+        unsafe {
+            self.data[idx] = val
+        }
+    }
+
+    fn pop(mut self) -> T {
+        self.len -= 1
+        unsafe {
+            return self.data[self.len]
+        }
+    }
+
+    fn count(self) -> usize {
+        return self.len
+    }
+
+    fn as_slice(self) -> slice<T> {
+        unsafe {
+            return self.data[0..self.len]
+        }
+    }
+
+    fn free(mut self) {
+        unsafe {
+            if self.data != null {
+                free(self.data as ptr<void>)
+                self.data = null
+            }
+        }
+        self.len = 0
+        self.cap = 0
+    }
+}

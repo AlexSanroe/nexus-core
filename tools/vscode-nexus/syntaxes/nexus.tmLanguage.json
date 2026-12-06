@@ -1,0 +1,14 @@
+{
+  "scopeName": "source.nexus",
+  "patterns": [
+    { "name": "comment.line.double-slash.nexus", "match": "//.*$" },
+    { "name": "string.quoted.double.nexus", "begin": "\"", "end": "\"", "patterns": [
+      { "name": "constant.character.escape.nexus", "match": "\\\\." },
+      { "name": "meta.embedded.expression.nexus", "begin": "\\$\\{", "end": "\\}" }
+    ]},
+    { "name": "keyword.control.nexus", "match": "\\b(fn|def|class|extends|import|as|global|match|if|else|while|for|in|return|break|continue|try|catch|throw|and|or)\\b" },
+    { "name": "constant.language.nexus", "match": "\\b(true|false|nil|this|super)\\b" },
+    { "name": "constant.numeric.nexus", "match": "\\b(0x[0-9a-fA-F]+|\\d+(\\.\\d+)?)\\b" },
+    { "name": "entity.name.function.nexus", "match": "\\b([A-Za-z_]\\w*)(?=\\s*\\()" }
+  ]
+}

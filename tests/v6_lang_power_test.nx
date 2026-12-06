@@ -1,0 +1,137 @@
+import "std/mem"
+import "std/test"
+
+// 1. Traits / Interfaces with Self substitution
+trait Metric {
+    fn norm2(self) -> f64
+    fn scale_by(self, k: f64) -> Self
+}
+
+struct Vec2 {
+    x: f64
+    y: f64
+}
+
+impl Metric for Vec2 {
+    fn norm2(self) -> f64 {
+        return self.x * self.x + self.y * self.y
+    }
+
+    fn scale_by(self, k: f64) -> Vec2 {
+        return Vec2 { x: self.x * k, y: self.y * k }
+    }
+}
+
+// 2. First-Class Operator Overloading (+, -, *, ==, !=, <)
+impl Vec2 {
+    fn op_add(self, rhs: Vec2) -> Vec2 {
+        return Vec2 { x: self.x + rhs.x, y: self.y + rhs.y }
+    }
+
+    fn op_sub(self, rhs: Vec2) -> Vec2 {
+        return Vec2 { x: self.x - rhs.x, y: self.y - rhs.y }
+    }
+
+    fn op_mul(self, s: f64) -> Vec2 {
+        return Vec2 { x: self.x * s, y: self.y * s }
+    }
+
+    fn op_eq(self, rhs: Vec2) -> bool {
+        return self.x == rhs.x && self.y == rhs.y
+    }
+
+    fn op_lt(self, rhs: Vec2) -> bool {
+        return self.norm2() < rhs.norm2()
+    }
+}
+
+// 3. Automatic RAII Destructors via fn drop(mut self)
+let mut DROP_COUNT: i64 = 0
+let mut DROP_ORDER: i64 = 0
+
+struct ManagedBuf {
+    id: i64
+    data: ptr<i64>
+    len: usize
+}
+
+impl ManagedBuf {
+    fn new(id: i64, n: usize) -> ManagedBuf {
+        let mut p: ptr<i64> = null
+        unsafe {
+            p = malloc(n * sizeof(i64)) as ptr<i64>
+            for i in 0..n { p[i] = id * 10 + (i as i64) }
+        }
+        return ManagedBuf { id: id, data: p, len: n }
+    }
+
+    fn drop(mut self) {
+        unsafe {
+            if self.data != null {
+                free(self.data as ptr<void>)
+                self.data = null
+            }
+        }
+        DROP_COUNT += 1
+        DROP_ORDER = DROP_ORDER * 10 + self.id
+    }
+}
+
+fn make_managed(id: i64) -> ManagedBuf {
+    // Returning 'b' elides auto-drop so ownership transfers cleanly to caller!
+    let b = ManagedBuf::new(id, 4)
+    return b
+}
+
+fn test_early_return_raii(early: bool) -> i64 {
+    let b = ManagedBuf::new(7, 4)
+    if early {
+        return 77 // b MUST auto-drop here!
+    }
+    return 0
+}
+
+fn main() -> i32 {
+    // Verify Trait + Operator Overloading
+    let a = Vec2 { x: 1.0, y: 2.0 }
+    let b = Vec2 { x: 3.0, y: 4.0 }
+    let c = (a + b) * 2.0 - a       // (4, 6)*2 - (1, 2) = (7, 10)
+    assert_near_f64(c.x, 7.0, 0.0001, "Operator overloading (a + b) * 2.0 - a => x=7")
+    assert_near_f64(c.y, 10.0, 0.0001, "Operator overloading (a + b) * 2.0 - a => y=10")
+    assert_true(c == Vec2 { x: 7.0, y: 10.0 }, "Operator == on struct")
+    assert_true(a != b, "Operator != auto-derived from op_eq")
+    assert_true(a < b, "Operator < on struct")
+    assert_near_f64(b.norm2(), 25.0, 0.0001, "Trait Metric::norm2")
+    assert_true(a.scale_by(3.0) == Vec2 { x: 3.0, y: 6.0 }, "Trait Metric::scale_by returning Self")
+
+    // Verify RAII LIFO drop order (b2 drops before b1)
+    {
+        let b1 = ManagedBuf::new(1, 8)
+        let b2 = ManagedBuf::new(2, 8)
+        unsafe { assert_eq_i64(b1.data[0] + b2.data[0], 30, "ManagedBuf live heap values") }
+    }
+    assert_eq_i64(DROP_COUNT, 2, "RAII auto-dropped 2 buffers at scope exit")
+    assert_eq_i64(DROP_ORDER, 21, "RAII LIFO reverse drop order (2 then 1)")
+
+    // Verify return-move elision (factory doesn't prematurely drop, caller scope drops!)
+    {
+        let moved = make_managed(5)
+        assert_eq_i64(DROP_COUNT, 2, "Return-move elided drop inside factory")
+        unsafe { assert_eq_i64(moved.data[3], 53, "Returned ManagedBuf heap still valid") }
+    }
+    assert_eq_i64(DROP_COUNT, 3, "Caller scope auto-dropped returned ManagedBuf")
+
+    // Verify early return auto-drop
+    assert_eq_i64(test_early_return_raii(true), 77, "Early return value")
+    assert_eq_i64(DROP_COUNT, 4, "RAII auto-dropped on early return")
+
+    // Verify break inside loop auto-drop
+    let mut k: i64 = 0
+    while k < 5 {
+        let tmp = ManagedBuf::new(9, 2)
+        if k == 2 { break }
+        k += 1
+    }
+    assert_eq_i64(DROP_COUNT, 7, "RAII auto-dropped on 3 loop iterations incl. break")
+    return 0
+}

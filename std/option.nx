@@ -1,0 +1,96 @@
+// NEXUS Standard Library: Zero-Cost Monomorphized Option<T> & Result<T, E>
+import "std/str"
+
+extern "C" {
+    fn abort() -> void
+}
+
+struct Option<T> {
+    has_val: bool
+    val: T
+}
+
+impl Option<T> {
+    fn some(v: T) -> Option<T> {
+        return Option<T> { has_val: true, val: v }
+    }
+
+    fn none() -> Option<T> {
+        let z: [T; 1] = []
+        return Option<T> { has_val: false, val: z[0] }
+    }
+
+    fn is_some(self) -> bool {
+        return self.has_val
+    }
+
+    fn is_none(self) -> bool {
+        return !self.has_val
+    }
+
+    fn unwrap(self) -> T {
+        if !self.has_val {
+            unsafe {
+                printf("[NEXUS PANIC] called Option::unwrap() on None\n")
+                abort()
+            }
+        }
+        return self.val
+    }
+
+    fn unwrap_or(self, fallback: T) -> T {
+        if self.has_val { return self.val }
+        return fallback
+    }
+}
+
+struct Result<T, E> {
+    ok_flag: bool
+    ok_val: T
+    err_val: E
+}
+
+impl Result<T, E> {
+    fn ok(v: T) -> Result<T, E> {
+        let ze: [E; 1] = []
+        return Result<T, E> { ok_flag: true, ok_val: v, err_val: ze[0] }
+    }
+
+    fn err(e: E) -> Result<T, E> {
+        let zt: [T; 1] = []
+        return Result<T, E> { ok_flag: false, ok_val: zt[0], err_val: e }
+    }
+
+    fn is_ok(self) -> bool {
+        return self.ok_flag
+    }
+
+    fn is_err(self) -> bool {
+        return !self.ok_flag
+    }
+
+    fn unwrap(self) -> T {
+        if !self.ok_flag {
+            unsafe {
+                printf("[NEXUS PANIC] called Result::unwrap() on Err\n")
+                abort()
+            }
+        }
+        return self.ok_val
+    }
+
+    fn unwrap_err(self) -> E {
+        if self.ok_flag {
+            unsafe {
+                printf("[NEXUS PANIC] called Result::unwrap_err() on Ok\n")
+                abort()
+            }
+        }
+        return self.err_val
+    }
+
+    fn unwrap_or(self, fallback: T) -> T {
+        if self.ok_flag { return self.ok_val }
+        return fallback
+    }
+}

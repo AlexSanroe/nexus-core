@@ -1,0 +1,64 @@
+import "std/mem"
+import "std/str"
+import "std/fs"
+import "std/net"
+import "std/thread"
+import "std/test"
+
+extern "kernel32" {
+    fn Sleep(ms: u32) -> void
+}
+
+fn echo_server(arg: ptr<void>) -> u32 {
+    let mut srv: u64 = 0
+    unsafe { srv = arg as u64 }
+    let cli = net_accept(srv)
+    if cli == INVALID_SOCK { return 1 }
+    defer net_close(cli)
+
+    let mut req: [u8; 256] = []
+    let n = net_recv_buf(cli, &req[0], 256)
+    if n > 0 {
+        net_send_str(cli, Str::from_cstr("PONG:NEXUS_V1"))
+    }
+    return 0
+}
+
+fn main() -> i32 {
+    // 1. Native File I/O round-trip
+    let mut arena = arena_new(4096)
+    defer arena_free(&arena)
+    let payload = Str::from_cstr("NEXUS v1.0.0 fs_net_test payload")
+    assert_true(fs_write_file("build\\v1_fs_check.txt", payload), "fs_write_file")
+    assert_true(fs_exists("build\\v1_fs_check.txt"), "fs_exists")
+    let got = fs_read_file(&arena, "build\\v1_fs_check.txt")
+    assert_true(got.eq(payload), "fs_read_file exact round-trip")
+
+    // 2. Native Winsock2 TCP client/server across OS threads
+    assert_true(net_init(), "net_init WSAStartup")
+    defer net_cleanup()
+
+    let port: u16 = 18845
+    let srv = net_tcp_listen(port)
+    assert_true(srv != INVALID_SOCK, "net_tcp_listen")
+    defer net_close(srv)
+
+    let mut th: ptr<void> = null
+    unsafe {
+        th = thread_spawn(echo_server, srv as ptr<void>)
+        Sleep(35)
+    }
+
+    let cli = net_tcp_connect_localhost(port)
+    assert_true(cli != INVALID_SOCK, "net_tcp_connect_localhost")
+    defer net_close(cli)
+
+    net_send_str(cli, Str::from_cstr("PING"))
+    let mut resp: [u8; 256] = []
+    let rn = net_recv_buf(cli, &resp[0], 256)
+    thread_join(th)
+
+    assert_true(rn > 0, "net_recv_buf received bytes")
+    assert_true(Str::from_cstr(&resp[0]).eq(Str::from_cstr("PONG:NEXUS_V1")), "TCP PONG exact match")
+    return 0
+}

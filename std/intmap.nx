@@ -1,0 +1,161 @@
+// NEXUS Standard Library: Zero-Cost Monomorphized HashMap (IntMap<V>)
+import "std/mem"
+
+fn im_hash_u64(k: i64) -> u64 {
+    let mut x: u64 = k as u64
+    x = (x ^ (x >> 30)) * 0x2545f4914f6cdd1d
+    x = (x ^ (x >> 27)) * 0x45d9f3b
+    return x ^ (x >> 31)
+}
+
+// states: 0 = empty, 1 = occupied, 2 = tombstone
+struct IntMap<V> {
+    keys: ptr<i64>
+    vals: ptr<V>
+    states: ptr<u8>
+    len: usize
+    used: usize
+    cap: usize
+}
+
+impl IntMap<V> {
+    fn new(initial_cap: usize) -> IntMap<V> {
+        let mut c: usize = 8
+        while c < initial_cap { c = c * 2 }
+        let mut ks: ptr<i64> = null
+        let mut vs: ptr<V> = null
+        let mut st: ptr<u8> = null
+        unsafe {
+            ks = malloc(c * sizeof(i64)) as ptr<i64>
+            vs = malloc(c * sizeof(V)) as ptr<V>
+            st = malloc(c) as ptr<u8>
+            for i in 0..c { st[i] = 0 }
+        }
+        return IntMap<V> { keys: ks, vals: vs, states: st, len: 0, used: 0, cap: c }
+    }
+
+    fn set(mut self, key: i64, val: V) {
+        if (self.used + 1) * 10 >= self.cap * 7 {
+            let new_cap: usize = self.cap * 2
+            let mut nks: ptr<i64> = null
+            let mut nvs: ptr<V> = null
+            let mut nst: ptr<u8> = null
+            unsafe {
+                nks = malloc(new_cap * sizeof(i64)) as ptr<i64>
+                nvs = malloc(new_cap * sizeof(V)) as ptr<V>
+                nst = malloc(new_cap) as ptr<u8>
+                for i in 0..new_cap { nst[i] = 0 }
+
+                let nmask: usize = new_cap - 1
+                for i in 0..self.cap {
+                    if self.states[i] == 1 {
+                        let ok: i64 = self.keys[i]
+                        let ov: V = self.vals[i]
+                        let mut slot: usize = (im_hash_u64(ok) as usize) & nmask
+                        while nst[slot] == 1 {
+                            slot = (slot + 1) & nmask
+                        }
+                        nks[slot] = ok
+                        nvs[slot] = ov
+                        nst[slot] = 1
+                    }
+                }
+                free(self.keys as ptr<void>)
+                free(self.vals as ptr<void>)
+                free(self.states as ptr<void>)
+            }
+            self.keys = nks
+            self.vals = nvs
+            self.states = nst
+            self.cap = new_cap
+            self.used = self.len
+        }
+
+        let mask: usize = self.cap - 1
+        let mut idx: usize = (im_hash_u64(key) as usize) & mask
+        let mut first_tomb: usize = self.cap
+        unsafe {
+            while self.states[idx] != 0 {
+                if self.states[idx] == 1 && self.keys[idx] == key {
+                    self.vals[idx] = val
+                    return
+                }
+                if self.states[idx] == 2 && first_tomb == self.cap {
+                    first_tomb = idx
+                }
+                idx = (idx + 1) & mask
+            }
+            let target: usize = first_tomb
+            if target < self.cap {
+                self.keys[target] = key
+                self.vals[target] = val
+                self.states[target] = 1
+            } else {
+                self.keys[idx] = key
+                self.vals[idx] = val
+                self.states[idx] = 1
+                self.used += 1
+            }
+        }
+        self.len += 1
+    }
+
+    fn has(self, key: i64) -> bool {
+        let mask: usize = self.cap - 1
+        let mut idx: usize = (im_hash_u64(key) as usize) & mask
+        unsafe {
+            while self.states[idx] != 0 {
+                if self.states[idx] == 1 && self.keys[idx] == key {
+                    return true
+                }
+                idx = (idx + 1) & mask
+            }
+        }
+        return false
+    }
+
+    fn get(self, key: i64, fallback: V) -> V {
+        let mask: usize = self.cap - 1
+        let mut idx: usize = (im_hash_u64(key) as usize) & mask
+        unsafe {
+            while self.states[idx] != 0 {
+                if self.states[idx] == 1 && self.keys[idx] == key {
+                    return self.vals[idx]
+                }
+                idx = (idx + 1) & mask
+            }
+        }
+        return fallback
+    }
+
+    fn remove(mut self, key: i64) -> bool {
+        let mask: usize = self.cap - 1
+        let mut idx: usize = (im_hash_u64(key) as usize) & mask
+        unsafe {
+            while self.states[idx] != 0 {
+                if self.states[idx] == 1 && self.keys[idx] == key {
+                    self.states[idx] = 2
+                    self.len -= 1
+                    return true
+                }
+                idx = (idx + 1) & mask
+            }
+        }
+        return false
+    }
+
+    fn count(self) -> usize {
+        return self.len
+    }
+
+    fn free(mut self) {
+        unsafe {
+            if self.keys != null { free(self.keys as ptr<void>); self.keys = null }
+            if self.vals != null { free(self.vals as ptr<void>); self.vals = null }
+            if self.states != null { free(self.states as ptr<void>); self.states = null }
+        }
+        self.len = 0
+        self.used = 0
+        self.cap = 0
+    }
+}

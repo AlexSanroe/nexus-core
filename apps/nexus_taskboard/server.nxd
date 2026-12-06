@@ -1,0 +1,100 @@
+// NEXUS 1.0 Flagship Web App: Full-Stack Taskboard (Browser UI + std/web + Parameterized SQL + Crash-Safe WAL)
+import "std/web" as web
+
+DB = sql_open("build/nexus_taskboard.nxsql")
+sql_exec(DB, "CREATE TABLE tasks (id, title, done)")
+WAL = wal_open("build/nexus_taskboard_audit")
+NEXT_ID = [1]
+
+fn join_parts(parts) {
+    out = ""
+    i = 0
+    while i < len(parts) { out += parts[i]; i += 1 }
+    return out
+}
+
+HTML_UI = join_parts([
+  "<!DOCTYPE html><html><head><meta charset='utf-8'><title>NEXUS 1.0 Taskboard</title>",
+  "<style>body{margin:0;background:#09090B;color:#FFF;font-family:system-ui;padding:32px;max-width:680px;margin:auto}",
+  "h1{color:#FF5500;letter-spacing:1px}form{display:flex;gap:8px;margin-bottom:20px}",
+  "input{flex:1;padding:10px;background:#141418;border:1px solid #2A2A32;color:#FFF;border-radius:6px}",
+  "button{padding:10px 18px;background:#FF5500;border:none;color:#FFF;font-weight:700;border-radius:6px;cursor:pointer}",
+  ".item{display:flex;justify-content:space-between;padding:12px;background:#141418;border:1px solid #222;border-radius:6px;margin-bottom:8px}",
+  "</style></head><body><h1>NEXUS 1.0 TASKBOARD</h1>",
+  "<form id='f'><input id='t' placeholder='Add a task...' required><button>ADD</button></form><div id='list'></div>",
+  "<script>async function load(){const r=await(await fetch('/api/tasks')).json();",
+  "const el=document.getElementById('list');let h='';",
+  "for(let i=0;i<r.tasks.length;i++){const x=r.tasks[i];const mark=x.done?'[DONE] ':'';",
+  "h+='<div class=\"item\"><span>'+mark+x.title+'</span><span>';",
+  "h+='<button onclick=\"tog('+x.id+')\">Toggle</button> ';",
+  "h+='<button onclick=\"del('+x.id+')\">Del</button></span></div>';}",
+  "el.innerHTML=h;}",
+  "document.getElementById('f').onsubmit=async e=>{e.preventDefault();const v=document.getElementById('t');",
+  "await fetch('/api/tasks',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:v.value})});v.value='';load();};",
+  "async function tog(id){await fetch('/api/tasks/'+id,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({done:1})});load();}",
+  "async function del(id){await fetch('/api/tasks/'+id,{method:'DELETE'});load();}load();</script></body></html>"
+])
+
+app = web.create_app()
+app.use_cors("*")
+
+fn on_home(req) { return web.html_res(200, HTML_UI) }
+
+fn on_list(req) {
+    rows = sql_exec(DB, "SELECT * FROM tasks ORDER BY id ASC")
+    return web.json_res(200, { tasks: rows, count: len(rows) })
+}
+
+fn on_create(req) {
+    title = (req.json != nil and map_has(req.json, "title")) ? str_trim(str(req.json["title"])) : ""
+    if len(title) == 0 { return web.json_res(400, { error: "title_required" }) }
+    id = NEXT_ID[0]
+    NEXT_ID[0] = id + 1
+    sql_exec(DB, "INSERT INTO tasks (id, title, done) VALUES (?, ?, ?)", [id, title, 0])
+    wal_set(WAL, "audit:create:${id}", { id: id, title: title, ts: time_iso() })
+    return web.json_res(201, { id: id, title: title, done: 0 })
+}
+
+fn on_update(req) {
+    id = int(req.params["id"])
+    done = (req.json != nil and map_has(req.json, "done")) ? int(req.json["done"]) : 1
+    n = sql_exec(DB, "UPDATE tasks SET done = ? WHERE id = ?", [done, id])
+    if n == 0 { return web.json_res(404, { error: "not_found" }) }
+    wal_set(WAL, "audit:update:${id}", { id: id, done: done })
+    return web.json_res(200, { id: id, done: done })
+}
+
+fn on_delete(req) {
+    id = int(req.params["id"])
+    n = sql_exec(DB, "DELETE FROM tasks WHERE id = ?", [id])
+    if n == 0 { return web.json_res(404, { error: "not_found" }) }
+    wal_set(WAL, "audit:delete:${id}", { id: id })
+    return web.json_res(200, { deleted: id })
+}
+
+app.get("/", on_home)
+app.get("/api/tasks", on_list)
+app.post("/api/tasks", on_create)
+app.put("/api/tasks/:id", on_update)
+app.del("/api/tasks/:id", on_delete)
+
+args = cli_args()
+if len(args) >= 1 and args[0] == "--ci" {
+    sql_exec(DB, "DELETE FROM tasks")
+    app.listen(8795, 5)
+    wal_checkpoint(WAL)
+    wal_close(WAL)
+} else if len(args) >= 1 and args[0] == "--self-test" {
+    sql_exec(DB, "DELETE FROM tasks")
+    r1 = app.handle({ method: "POST", path: "/api/tasks", query: "", headers: {}, body: "{\"title\":\"Ship NEXUS 1.0\"}" })
+    assert(r1.status == 201, "create task OK")
+    r2 = app.handle({ method: "GET", path: "/api/tasks", query: "", headers: {}, body: "" })
+    assert(json_parse(r2.body).count == 1, "list task OK")
+    wal_checkpoint(WAL)
+    wal_close(WAL)
+    print("[PASS] App 1 (nexus_taskboard) standalone self-test OK!")
+} else {
+    print("[NEXUS Taskboard] Running at http://127.0.0.1:8080 (Ctrl+C to stop)")
+    app.listen(8080, 0)
+    wal_close(WAL)
+}

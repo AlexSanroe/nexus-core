@@ -1,0 +1,519 @@
+// NEXUS v6.0.0 -- Subsystem 20: Dynamic Reverse-Mode Autograd + Adam + BitNet b1.58 Packed Ternary Engine
+import "std/mem"
+import "std/vec"
+
+const AG_LEAF: i32     = 0
+const AG_MATMUL: i32   = 1
+const AG_ADDBIAS: i32  = 2
+const AG_RELU: i32     = 3
+const AG_RELU2: i32    = 4
+const AG_SIGMOID: i32  = 5
+const AG_MSE: i32      = 6
+const AG_ADD: i32      = 7
+const AG_MUL: i32      = 8
+
+fn ag_abs(x: f64) -> f64 { if x < 0.0 { return -x } return x }
+
+fn ag_sqrt(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let mut g: f64 = x
+    if g < 1.0 { g = 1.0 }
+    let mut i: usize = 0
+    while i < 32 { g = 0.5 * (g + x / g); i += 1 }
+    return g
+}
+
+fn ag_exp(x: f64) -> f64 {
+    let mut cx: f64 = x
+    if cx > 20.0 { cx = 20.0 }
+    if cx < -20.0 { cx = -20.0 }
+    let u: f64 = cx / 16.0
+    let mut term: f64 = 1.0
+    let mut sum: f64 = 1.0
+    let mut i: i64 = 1
+    while i < 10 {
+        term = term * u / (i as f64)
+        sum += term
+        i += 1
+    }
+    sum = sum * sum
+    sum = sum * sum
+    sum = sum * sum
+    sum = sum * sum
+    return sum
+}
+
+fn ag_sigmoid_s(x: f64) -> f64 { return 1.0 / (1.0 + ag_exp(-x)) }
+
+fn ag_alloc_f64(n: usize) -> ptr<f64> {
+    unsafe {
+        let p = malloc(n * sizeof(f64)) as ptr<f64>
+        let mut i: usize = 0
+        while i < n { p[i] = 0.0; i += 1 }
+        return p
+    }
+}
+
+struct AgNode {
+    rows: usize
+    cols: usize
+    len: usize
+    op: i32
+    p0: i64
+    p1: i64
+    requires_grad: bool
+    data: ptr<f64>
+    grad: ptr<f64>
+    m: ptr<f64>
+    v: ptr<f64>
+}
+
+struct Tape {
+    nodes: Vec<AgNode>
+    step_num: i64
+}
+
+impl Tape {
+    fn new() -> Tape {
+        return Tape { nodes: Vec<AgNode>::new(32), step_num: 0 }
+    }
+
+    fn alloc_node(mut self, rows: usize, cols: usize, op: i32, p0: i64, p1: i64, req_grad: bool) -> usize {
+        let n: usize = rows * cols
+        let id: usize = self.nodes.count()
+        let mut mv: ptr<f64> = null
+        let mut vv: ptr<f64> = null
+        if op == AG_LEAF && req_grad {
+            mv = ag_alloc_f64(n)
+            vv = ag_alloc_f64(n)
+        }
+        let nd = AgNode {
+            rows: rows, cols: cols, len: n, op: op, p0: p0, p1: p1,
+            requires_grad: req_grad,
+            data: ag_alloc_f64(n), grad: ag_alloc_f64(n),
+            m: mv, v: vv
+        }
+        self.nodes.push(nd)
+        return id
+    }
+
+    fn tensor(mut self, rows: usize, cols: usize, req_grad: bool) -> usize {
+        return self.alloc_node(rows, cols, AG_LEAF, -1, -1, req_grad)
+    }
+
+    fn set(mut self, id: usize, idx: usize, val: f64) {
+        let nd = self.nodes.get(id)
+        unsafe { if idx < nd.len { nd.data[idx] = val } }
+    }
+
+    fn get(self, id: usize, idx: usize) -> f64 {
+        let nd = self.nodes.get(id)
+        unsafe { if idx < nd.len { return nd.data[idx] } }
+        return 0.0
+    }
+
+    fn grad_at(self, id: usize, idx: usize) -> f64 {
+        let nd = self.nodes.get(id)
+        unsafe { if idx < nd.len { return nd.grad[idx] } }
+        return 0.0
+    }
+
+    fn matmul(mut self, a_id: usize, b_id: usize) -> usize {
+        let a = self.nodes.get(a_id)
+        let b = self.nodes.get(b_id)
+        let m: usize = a.rows
+        let k: usize = a.cols
+        let n: usize = b.cols
+        let cid = self.alloc_node(m, n, AG_MATMUL, a_id as i64, b_id as i64, a.requires_grad || b.requires_grad)
+        let c = self.nodes.get(cid)
+        unsafe {
+            let mut i: usize = 0
+            while i < m {
+                let mut j: usize = 0
+                while j < n {
+                    let mut sum: f64 = 0.0
+                    let mut kk: usize = 0
+                    while kk < k {
+                        sum += a.data[i * k + kk] * b.data[kk * n + j]
+                        kk += 1
+                    }
+                    c.data[i * n + j] = sum
+                    j += 1
+                }
+                i += 1
+            }
+        }
+        return cid
+    }
+
+    fn add_bias(mut self, x_id: usize, b_id: usize) -> usize {
+        let x = self.nodes.get(x_id)
+        let b = self.nodes.get(b_id)
+        let cid = self.alloc_node(x.rows, x.cols, AG_ADDBIAS, x_id as i64, b_id as i64, x.requires_grad || b.requires_grad)
+        let c = self.nodes.get(cid)
+        unsafe {
+            let mut i: usize = 0
+            while i < x.rows {
+                let mut j: usize = 0
+                while j < x.cols {
+                    c.data[i * x.cols + j] = x.data[i * x.cols + j] + b.data[j]
+                    j += 1
+                }
+                i += 1
+            }
+        }
+        return cid
+    }
+
+    fn add(mut self, a_id: usize, b_id: usize) -> usize {
+        let a = self.nodes.get(a_id)
+        let b = self.nodes.get(b_id)
+        let cid = self.alloc_node(a.rows, a.cols, AG_ADD, a_id as i64, b_id as i64, a.requires_grad || b.requires_grad)
+        let c = self.nodes.get(cid)
+        unsafe {
+            let mut i: usize = 0
+            while i < a.len { c.data[i] = a.data[i] + b.data[i]; i += 1 }
+        }
+        return cid
+    }
+
+    fn mul(mut self, a_id: usize, b_id: usize) -> usize {
+        let a = self.nodes.get(a_id)
+        let b = self.nodes.get(b_id)
+        let cid = self.alloc_node(a.rows, a.cols, AG_MUL, a_id as i64, b_id as i64, a.requires_grad || b.requires_grad)
+        let c = self.nodes.get(cid)
+        unsafe {
+            let mut i: usize = 0
+            while i < a.len { c.data[i] = a.data[i] * b.data[i]; i += 1 }
+        }
+        return cid
+    }
+
+    fn relu(mut self, x_id: usize) -> usize {
+        let x = self.nodes.get(x_id)
+        let cid = self.alloc_node(x.rows, x.cols, AG_RELU, x_id as i64, -1, x.requires_grad)
+        let c = self.nodes.get(cid)
+        unsafe {
+            let mut i: usize = 0
+            while i < x.len {
+                let v: f64 = x.data[i]
+                if v > 0.0 { c.data[i] = v } else { c.data[i] = 0.0 }
+                i += 1
+            }
+        }
+        return cid
+    }
+
+    // BitNet b1.58 Squared ReLU activation: max(0, x)^2
+    fn relu2(mut self, x_id: usize) -> usize {
+        let x = self.nodes.get(x_id)
+        let cid = self.alloc_node(x.rows, x.cols, AG_RELU2, x_id as i64, -1, x.requires_grad)
+        let c = self.nodes.get(cid)
+        unsafe {
+            let mut i: usize = 0
+            while i < x.len {
+                let v: f64 = x.data[i]
+                if v > 0.0 { c.data[i] = v * v } else { c.data[i] = 0.0 }
+                i += 1
+            }
+        }
+        return cid
+    }
+
+    fn sigmoid(mut self, x_id: usize) -> usize {
+        let x = self.nodes.get(x_id)
+        let cid = self.alloc_node(x.rows, x.cols, AG_SIGMOID, x_id as i64, -1, x.requires_grad)
+        let c = self.nodes.get(cid)
+        unsafe {
+            let mut i: usize = 0
+            while i < x.len { c.data[i] = ag_sigmoid_s(x.data[i]); i += 1 }
+        }
+        return cid
+    }
+
+    fn mse_loss(mut self, pred_id: usize, tgt_id: usize) -> usize {
+        let p = self.nodes.get(pred_id)
+        let t = self.nodes.get(tgt_id)
+        let cid = self.alloc_node(1, 1, AG_MSE, pred_id as i64, tgt_id as i64, p.requires_grad || t.requires_grad)
+        let c = self.nodes.get(cid)
+        unsafe {
+            let mut acc: f64 = 0.0
+            let mut i: usize = 0
+            while i < p.len {
+                let d: f64 = p.data[i] - t.data[i]
+                acc += d * d
+                i += 1
+            }
+            c.data[0] = acc / (p.len as f64)
+        }
+        return cid
+    }
+
+    fn zero_grad(mut self) {
+        let cnt: usize = self.nodes.count()
+        let mut n: usize = 0
+        unsafe {
+            while n < cnt {
+                let nd = self.nodes.get(n)
+                let mut i: usize = 0
+                while i < nd.len { nd.grad[i] = 0.0; i += 1 }
+                n += 1
+            }
+        }
+    }
+
+    fn backward(mut self, loss_id: usize) {
+        let root = self.nodes.get(loss_id)
+        unsafe { root.grad[0] = 1.0 }
+        let mut cur: i64 = loss_id as i64
+        while cur >= 0 {
+            let nd = self.nodes.get(cur as usize)
+            if nd.op == AG_MATMUL {
+                let a = self.nodes.get(nd.p0 as usize)
+                let b = self.nodes.get(nd.p1 as usize)
+                let m: usize = a.rows
+                let k: usize = a.cols
+                let n: usize = b.cols
+                unsafe {
+                    let mut i: usize = 0
+                    while i < m {
+                        let mut j: usize = 0
+                        while j < n {
+                            let dc: f64 = nd.grad[i * n + j]
+                            let mut kk: usize = 0
+                            while kk < k {
+                                if a.requires_grad { a.grad[i * k + kk] += dc * b.data[kk * n + j] }
+                                if b.requires_grad { b.grad[kk * n + j] += a.data[i * k + kk] * dc }
+                                kk += 1
+                            }
+                            j += 1
+                        }
+                        i += 1
+                    }
+                }
+            } else if nd.op == AG_ADDBIAS {
+                let x = self.nodes.get(nd.p0 as usize)
+                let b = self.nodes.get(nd.p1 as usize)
+                unsafe {
+                    let mut i: usize = 0
+                    while i < x.rows {
+                        let mut j: usize = 0
+                        while j < x.cols {
+                            let dy: f64 = nd.grad[i * x.cols + j]
+                            if x.requires_grad { x.grad[i * x.cols + j] += dy }
+                            if b.requires_grad { b.grad[j] += dy }
+                            j += 1
+                        }
+                        i += 1
+                    }
+                }
+            } else if nd.op == AG_ADD {
+                let a = self.nodes.get(nd.p0 as usize)
+                let b = self.nodes.get(nd.p1 as usize)
+                unsafe {
+                    let mut i: usize = 0
+                    while i < nd.len {
+                        let dy: f64 = nd.grad[i]
+                        if a.requires_grad { a.grad[i] += dy }
+                        if b.requires_grad { b.grad[i] += dy }
+                        i += 1
+                    }
+                }
+            } else if nd.op == AG_MUL {
+                let a = self.nodes.get(nd.p0 as usize)
+                let b = self.nodes.get(nd.p1 as usize)
+                unsafe {
+                    let mut i: usize = 0
+                    while i < nd.len {
+                        let dy: f64 = nd.grad[i]
+                        if a.requires_grad { a.grad[i] += dy * b.data[i] }
+                        if b.requires_grad { b.grad[i] += dy * a.data[i] }
+                        i += 1
+                    }
+                }
+            } else if nd.op == AG_RELU {
+                let x = self.nodes.get(nd.p0 as usize)
+                if x.requires_grad {
+                    unsafe {
+                        let mut i: usize = 0
+                        while i < nd.len {
+                            if x.data[i] > 0.0 { x.grad[i] += nd.grad[i] }
+                            i += 1
+                        }
+                    }
+                }
+            } else if nd.op == AG_RELU2 {
+                let x = self.nodes.get(nd.p0 as usize)
+                if x.requires_grad {
+                    unsafe {
+                        let mut i: usize = 0
+                        while i < nd.len {
+                            if x.data[i] > 0.0 { x.grad[i] += 2.0 * x.data[i] * nd.grad[i] }
+                            i += 1
+                        }
+                    }
+                }
+            } else if nd.op == AG_SIGMOID {
+                let x = self.nodes.get(nd.p0 as usize)
+                if x.requires_grad {
+                    unsafe {
+                        let mut i: usize = 0
+                        while i < nd.len {
+                            let y: f64 = nd.data[i]
+                            x.grad[i] += y * (1.0 - y) * nd.grad[i]
+                            i += 1
+                        }
+                    }
+                }
+            } else if nd.op == AG_MSE {
+                let p = self.nodes.get(nd.p0 as usize)
+                let t = self.nodes.get(nd.p1 as usize)
+                unsafe {
+                    let scale: f64 = (2.0 / (p.len as f64)) * nd.grad[0]
+                    let mut i: usize = 0
+                    while i < p.len {
+                        let diff: f64 = p.data[i] - t.data[i]
+                        if p.requires_grad { p.grad[i] += scale * diff }
+                        if t.requires_grad { t.grad[i] -= scale * diff }
+                        i += 1
+                    }
+                }
+            }
+            cur -= 1
+        }
+    }
+
+    fn adam_step(mut self, lr: f64) {
+        self.step_num += 1
+        let b1: f64 = 0.9
+        let b2: f64 = 0.999
+        let eps: f64 = 0.00000001
+        let mut b1t: f64 = 1.0
+        let mut b2t: f64 = 1.0
+        let mut s: i64 = 0
+        while s < self.step_num {
+            b1t = b1t * b1
+            b2t = b2t * b2
+            s += 1
+        }
+        let corr1: f64 = 1.0 - b1t
+        let corr2: f64 = 1.0 - b2t
+
+        let cnt: usize = self.nodes.count()
+        let mut n: usize = 0
+        unsafe {
+            while n < cnt {
+                let nd = self.nodes.get(n)
+                if nd.op == AG_LEAF && nd.requires_grad && nd.m != null && nd.v != null {
+                    let mut i: usize = 0
+                    while i < nd.len {
+                        let g: f64 = nd.grad[i]
+                        let nm: f64 = b1 * nd.m[i] + (1.0 - b1) * g
+                        let nv: f64 = b2 * nd.v[i] + (1.0 - b2) * g * g
+                        nd.m[i] = nm
+                        nd.v[i] = nv
+                        let mhat: f64 = nm / corr1
+                        let vhat: f64 = nv / corr2
+                        nd.data[i] = nd.data[i] - lr * mhat / (ag_sqrt(vhat) + eps)
+                        i += 1
+                    }
+                }
+                n += 1
+            }
+        }
+    }
+
+    // Free transient forward/backward nodes while keeping leaf parameter nodes [0..keep)
+    fn truncate(mut self, keep: usize) {
+        let cnt: usize = self.nodes.count()
+        let mut n: usize = keep
+        unsafe {
+            while n < cnt {
+                let nd = self.nodes.get(n)
+                if nd.data != null { free(nd.data as ptr<void>) }
+                if nd.grad != null { free(nd.grad as ptr<void>) }
+                if nd.m != null { free(nd.m as ptr<void>) }
+                if nd.v != null { free(nd.v as ptr<void>) }
+                n += 1
+            }
+        }
+        while self.nodes.count() > keep {
+            self.nodes.pop()
+        }
+    }
+
+    fn free(mut self) {
+        self.truncate(0)
+        self.nodes.free()
+    }
+}
+
+// BitNet b1.58 Absmean 2-Bit Packed Ternary Layer (4 weights/byte -> 16x compression vs FP32)
+// Encoding per 2 bits: 0 = 0, 1 = +1, 2 = -1
+struct BitLinear {
+    out_dim: usize
+    in_dim: usize
+    gamma: f64
+    packed: ptr<u8>
+    packed_len: usize
+}
+
+impl BitLinear {
+    fn from_f64(out_dim: usize, in_dim: usize, w: ptr<f64>) -> BitLinear {
+        let total: usize = out_dim * in_dim
+        let mut abs_sum: f64 = 0.0
+        unsafe {
+            let mut i: usize = 0
+            while i < total { abs_sum += ag_abs(w[i]); i += 1 }
+        }
+        let gamma: f64 = abs_sum / (total as f64)
+        let denom: f64 = gamma + 0.00000001
+        let plen: usize = (total + 3) / 4
+        let mut pbuf: ptr<u8> = null
+        unsafe {
+            pbuf = malloc(plen) as ptr<u8>
+            let mut b: usize = 0
+            while b < plen { pbuf[b] = 0; b += 1 }
+            let mut i: usize = 0
+            while i < total {
+                let scaled: f64 = w[i] / denom
+                let mut code: u8 = 0
+                if scaled >= 0.5 { code = 1 }       // +1
+                else if scaled <= -0.5 { code = 2 } // -1
+                let bi: usize = i >> 2
+                let sh: u8 = ((i & 3) * 2) as u8
+                pbuf[bi] = pbuf[bi] | (code << sh)
+                i += 1
+            }
+        }
+        return BitLinear { out_dim: out_dim, in_dim: in_dim, gamma: gamma, packed: pbuf, packed_len: plen }
+    }
+
+    // Multiplication-free ternary GEMV: inner loop uses ONLY additions & subtractions
+    fn matvec(self, x: ptr<f64>, y: ptr<f64>) {
+        unsafe {
+            let mut r: usize = 0
+            while r < self.out_dim {
+                let mut acc: f64 = 0.0
+                let row_off: usize = r * self.in_dim
+                let mut c: usize = 0
+                while c < self.in_dim {
+                    let idx: usize = row_off + c
+                    let code: u8 = (self.packed[idx >> 2] >> (((idx & 3) * 2) as u8)) & 3
+                    if code == 1 { acc += x[c] }
+                    else if code == 2 { acc -= x[c] }
+                    c += 1
+                }
+                y[r] = acc * self.gamma
+                r += 1
+            }
+        }
+    }
+
+    fn free(mut self) {
+        unsafe {
+            if self.packed != null { free(self.packed as ptr<void>); self.packed = null }
+        }
+        self.packed_len = 0
+    }
+}

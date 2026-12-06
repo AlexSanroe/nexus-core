@@ -1,0 +1,314 @@
+// NEXUS Standard Library: std/dataframe -- Tabular DataFrame Engine (CSV, Filter, GroupBy, Sort, Describe, Tensor Bridge)
+
+fn _is_num_str(s) {
+    t = str_trim(s)
+    n = len(t)
+    if n == 0 { return false }
+    i = 0
+    if str_sub(t, 0, 1) == "-" or str_sub(t, 0, 1) == "+" {
+        i = 1
+        if n == 1 { return false }
+    }
+    dots = 0
+    digits = 0
+    while i < n {
+        ch = str_sub(t, i, i + 1)
+        if ch == "." {
+            dots += 1
+            if dots > 1 { return false }
+        } else if str_index_of("0123456789", ch) >= 0 {
+            digits += 1
+        } else {
+            return false
+        }
+        i += 1
+    }
+    return digits > 0
+}
+
+fn _parse_csv_line(line) {
+    fields = []
+    cur = ""
+    in_q = false
+    n = len(line)
+    i = 0
+    while i < n {
+        ch = str_sub(line, i, i + 1)
+        if in_q {
+            if ch == "\"" {
+                if i + 1 < n and str_sub(line, i + 1, i + 2) == "\"" {
+                    cur += "\""
+                    i += 1
+                } else {
+                    in_q = false
+                }
+            } else {
+                cur += ch
+            }
+        } else {
+            if ch == "\"" {
+                in_q = true
+            } else if ch == "," {
+                list_push(fields, cur)
+                cur = ""
+            } else {
+                cur += ch
+            }
+        }
+        i += 1
+    }
+    list_push(fields, cur)
+    return fields
+}
+
+fn _csv_escape(val) {
+    s = str(val)
+    if str_contains(s, ",") or str_contains(s, "\"") or str_contains(s, "\n") {
+        return "\"" + str_replace(s, "\"", "\"\"") + "\""
+    }
+    return s
+}
+
+// Column-aware tabular DataFrame with functional transforms and direct tensor export
+class DataFrame {
+    fn init(columns, rows) {
+        this.columns = columns
+        this.rows = rows
+    }
+
+    fn count() { return len(this.rows) }
+
+    // Return all values in a single column as a list
+    fn col(name) {
+        out = []
+        i = 0
+        n = len(this.rows)
+        while i < n {
+            list_push(out, this.rows[i][name])
+            i += 1
+        }
+        return out
+    }
+
+    // Return first n rows as a new DataFrame
+    fn head(n) {
+        lim = n < len(this.rows) ? n : len(this.rows)
+        out = []
+        i = 0
+        while i < lim { list_push(out, this.rows[i]); i += 1 }
+        return DataFrame(this.columns, out)
+    }
+
+    // Select a subset of columns
+    fn select(cols) {
+        out = []
+        r = 0
+        while r < len(this.rows) {
+            row = this.rows[r]
+            nr = {}
+            c = 0
+            while c < len(cols) {
+                cn = cols[c]
+                nr[cn] = row[cn]
+                c += 1
+            }
+            list_push(out, nr)
+            r += 1
+        }
+        return DataFrame(cols, out)
+    }
+
+    // Filter rows matching predicate(row) -> bool
+    fn filter(pred_fn) {
+        out = []
+        i = 0
+        while i < len(this.rows) {
+            if pred_fn(this.rows[i]) { list_push(out, this.rows[i]) }
+            i += 1
+        }
+        return DataFrame(this.columns, out)
+    }
+
+    // Append a computed column via fn_row(row) -> value
+    fn add_col(name, fn_row) {
+        ncols = []
+        c = 0
+        while c < len(this.columns) { list_push(ncols, this.columns[c]); c += 1 }
+        list_push(ncols, name)
+        out = []
+        r = 0
+        while r < len(this.rows) {
+            row = this.rows[r]
+            nr = {}
+            k = 0
+            while k < len(this.columns) {
+                cn = this.columns[k]
+                nr[cn] = row[cn]
+                k += 1
+            }
+            nr[name] = fn_row(row)
+            list_push(out, nr)
+            r += 1
+        }
+        return DataFrame(ncols, out)
+    }
+
+    // Sort rows by column value (set desc=true for descending)
+    fn sort_by(col_name, desc) {
+        is_desc = desc ?? false
+        out = []
+        i = 0
+        n = len(this.rows)
+        while i < n { list_push(out, this.rows[i]); i += 1 }
+        i = 1
+        while i < n {
+            cur = out[i]
+            cv = cur[col_name]
+            j = i - 1
+            while j >= 0 and (is_desc ? (out[j][col_name] < cv) : (out[j][col_name] > cv)) {
+                out[j + 1] = out[j]
+                j -= 1
+            }
+            out[j + 1] = cur
+            i += 1
+        }
+        return DataFrame(this.columns, out)
+    }
+
+    // Group rows by group_col and aggregate numeric val_col (count, sum, mean, min, max)
+    fn group_agg(group_col, val_col) {
+        groups = {}
+        i = 0
+        while i < len(this.rows) {
+            row = this.rows[i]
+            gk = str(row[group_col])
+            v = float(row[val_col])
+            if !map_has(groups, gk) {
+                groups[gk] = { count: 1, sum: v, min: v, max: v, mean: v }
+            } else {
+                g = groups[gk]
+                g["count"] = g["count"] + 1
+                g["sum"] = g["sum"] + v
+                if v < g["min"] { g["min"] = v }
+                if v > g["max"] { g["max"] = v }
+                g["mean"] = g["sum"] / g["count"]
+            }
+            i += 1
+        }
+        return groups
+    }
+
+    // Summary statistics for a numeric column
+    fn describe_col(col_name) {
+        n = len(this.rows)
+        if n == 0 { return { count: 0, sum: 0.0, mean: 0.0, std: 0.0, min: 0.0, max: 0.0 } }
+        s = 0.0
+        lo = float(this.rows[0][col_name])
+        hi = lo
+        i = 0
+        while i < n {
+            v = float(this.rows[i][col_name])
+            s += v
+            if v < lo { lo = v }
+            if v > hi { hi = v }
+            i += 1
+        }
+        mu = s / n
+        va = 0.0
+        i = 0
+        while i < n {
+            d = float(this.rows[i][col_name]) - mu
+            va += d * d
+            i += 1
+        }
+        return { count: n, sum: s, mean: mu, std: math_sqrt(va / n), min: lo, max: hi }
+    }
+
+    // Export numeric columns directly into a packed AVX2 float64 tensor (nrows * len(cols))
+    fn to_tensor(cols) {
+        nr = len(this.rows)
+        nc = len(cols)
+        t = tensor_new(nr * nc, 0.0)
+        r = 0
+        while r < nr {
+            row = this.rows[r]
+            c = 0
+            while c < nc {
+                t[r * nc + c] = float(row[cols[c]])
+                c += 1
+            }
+            r += 1
+        }
+        return t
+    }
+
+    // Serialize DataFrame back to CSV text
+    fn to_csv() {
+        lines = []
+        hdr = []
+        c = 0
+        while c < len(this.columns) { list_push(hdr, _csv_escape(this.columns[c])); c += 1 }
+        list_push(lines, str_join(hdr, ","))
+        r = 0
+        while r < len(this.rows) {
+            row = this.rows[r]
+            cells = []
+            c = 0
+            while c < len(this.columns) {
+                list_push(cells, _csv_escape(row[this.columns[c]]))
+                c += 1
+            }
+            list_push(lines, str_join(cells, ","))
+            r += 1
+        }
+        return str_join(lines, "\n") + "\n"
+    }
+}
+
+// Construct a DataFrame from column list and row maps
+fn from_rows(columns, rows) {
+    return DataFrame(columns, rows)
+}
+
+// Parse CSV text into a DataFrame with optional numeric type inference
+fn from_csv(csv_text, coerce_nums) {
+    coerce = coerce_nums ?? true
+    clean = str_replace(str_replace(csv_text, "\r\n", "\n"), "\r", "\n")
+    raw_lines = str_split(clean, "\n")
+    non_empty = []
+    i = 0
+    while i < len(raw_lines) {
+        if len(str_trim(raw_lines[i])) > 0 { list_push(non_empty, raw_lines[i]) }
+        i += 1
+    }
+    if len(non_empty) == 0 { return DataFrame([], []) }
+    cols = _parse_csv_line(non_empty[0])
+    c = 0
+    while c < len(cols) { cols[c] = str_trim(cols[c]); c += 1 }
+
+    rows = []
+    r = 1
+    while r < len(non_empty) {
+        vals = _parse_csv_line(non_empty[r])
+        m = {}
+        c = 0
+        while c < len(cols) {
+            raw_v = c < len(vals) ? str_trim(vals[c]) : ""
+            m[cols[c]] = (coerce and _is_num_str(raw_v)) ? float(raw_v) : raw_v
+            c += 1
+        }
+        list_push(rows, m)
+        r += 1
+    }
+    return DataFrame(cols, rows)
+}
+
+// Load a CSV file from disk into a DataFrame
+fn read_csv(path, coerce_nums) {
+    return from_csv(read_file(path), coerce_nums ?? true)
+}
+
+// Write a DataFrame to disk as CSV
+fn write_csv(df, path) {
+    return write_file(path, df.to_csv())
+}

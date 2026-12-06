@@ -1,0 +1,4 @@
+fn main() -> i32 {
+    let bad: str = 123 as str
+    return 0
+}

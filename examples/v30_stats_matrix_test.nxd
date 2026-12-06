@@ -1,0 +1,69 @@
+// NEXUS Universal Expansion Chunk 2 Verification: std/stats + std/matrix (AVX2 Linear Algebra)
+import "std/test" as t
+import "std/stats" as st
+import "std/matrix" as mx
+
+fn test_stats_core() {
+    xs = [2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]
+    t.assert_near(st.mean(xs), 5.0, 0.000001, "mean")
+    t.assert_near(st.median(xs), 4.5, 0.000001, "median")
+    t.assert_near(st.variance(xs), 4.0, 0.000001, "variance")
+    t.assert_near(st.stddev(xs), 2.0, 0.000001, "stddev")
+    t.assert_near(st.min_val(xs), 2.0, 0.000001, "min")
+    t.assert_near(st.max_val(xs), 9.0, 0.000001, "max")
+    d = st.describe(xs)
+    t.assert_eq(d.count, 8, "describe count")
+    t.assert_near(d.mean, 5.0, 0.000001, "describe mean")
+    norm = st.normalize(xs)
+    t.assert_near(norm[0], 0.0, 0.000001, "normalize min")
+    t.assert_near(norm[7], 1.0, 0.000001, "normalize max")
+}
+
+fn test_regression() {
+    x = [1.0, 2.0, 3.0, 4.0, 5.0]
+    y = [3.0, 5.0, 7.0, 9.0, 11.0]
+    reg = st.linear_regression(x, y)
+    t.assert_near(reg.slope, 2.0, 0.000001, "slope")
+    t.assert_near(reg.intercept, 1.0, 0.000001, "intercept")
+    t.assert_near(reg.r2, 1.0, 0.000001, "r2")
+    t.assert_near(st.correlation(x, y), 1.0, 0.000001, "correlation")
+}
+
+fn test_matrix_ops() {
+    a = mx.from_list(2, 3, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    b = mx.from_list(3, 2, [7.0, 8.0, 9.0, 10.0, 11.0, 12.0])
+    c = a.matmul(b)
+    t.assert_near(c.at(0, 0), 58.0, 0.000001, "matmul 0,0")
+    t.assert_near(c.at(0, 1), 64.0, 0.000001, "matmul 0,1")
+    t.assert_near(c.at(1, 0), 139.0, 0.000001, "matmul 1,0")
+    t.assert_near(c.at(1, 1), 154.0, 0.000001, "matmul 1,1")
+
+    at = a.transpose()
+    t.assert_eq(at.rows, 3, "transpose rows")
+    t.assert_eq(at.cols, 2, "transpose cols")
+    t.assert_near(at.at(2, 1), 6.0, 0.000001, "transpose element")
+}
+
+fn test_linear_solver_and_det() {
+    // 2x + y - z = 8; -3x - y + 2z = -11; -2x + y + 2z = -3  => x=2, y=3, z=-1, det=-1
+    A = mx.from_list(3, 3, [
+        2.0,  1.0, -1.0,
+       -3.0, -1.0,  2.0,
+       -2.0,  1.0,  2.0
+    ])
+    t.assert_near(A.det(), -1.0, 0.000001, "3x3 determinant")
+    x = A.solve([8.0, -11.0, -3.0])
+    t.assert_near(x[0],  2.0, 0.000001, "solve x0")
+    t.assert_near(x[1],  3.0, 0.000001, "solve x1")
+    t.assert_near(x[2], -1.0, 0.000001, "solve x2")
+}
+
+s = t.suite("std/stats-and-matrix")
+s.test("stats_core", test_stats_core)
+s.test("linear_regression", test_regression)
+s.test("matrix_avx2_matmul_transpose", test_matrix_ops)
+s.test("linear_solver_and_det", test_linear_solver_and_det)
+res = s.run()
+assert(res.failed == 0 and res.passed == 4, "v30 stats & matrix suite failed")
+
+print("[PASS] v30 std/stats + std/matrix (AVX2 Linear Algebra & Gaussian Solver) Verified!")

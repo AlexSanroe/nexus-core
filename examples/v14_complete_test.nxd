@@ -1,0 +1,78 @@
+// NEXUS v14.0.0 -- Cross-Function Native JIT + Packed Tensor Engine + Full Production Stdlib
+fn is_prime(n) {
+    if n < 2 { return 0 }
+    d = 2
+    while d * d <= n {
+        if n % d == 0 { return 0 }
+        d += 1
+    }
+    return 1
+}
+fn count_primes_via_helper(limit) {
+    cnt = 0
+    n = 2
+    while n <= limit {
+        cnt += is_prime(n)
+        n += 1
+    }
+    return cnt
+}
+
+fn sq_f(x) { return x * x + 0.5 }
+fn sum_sq_f(n) {
+    acc = 0.0
+    i = 0.0
+    while i < n {
+        acc += sq_f(i)
+        i += 1.0
+    }
+    return acc
+}
+
+t0 = time_ms()
+p_cnt = count_primes_via_helper(200000)
+t1 = time_ms()
+sf = sum_sq_f(1000000.0)
+t2 = time_ms()
+assert(p_cnt == 17984, "Cross-Fn Int64 JIT primes(200k) == 17984")
+assert(sf > 333332833333000000.0, "Cross-Fn SSE2 JIT sum_sq_f(1M) accurate")
+
+a = tensor_from([1, -2, 3, -4])
+r = tensor_relu(a)
+assert(r[0] == 1 and r[1] == 0 and r[2] == 3 and r[3] == 0 and len(r) == 4, "tensor_relu + direct O(1) indexing")
+r[-1] = 10
+assert(tensor_sum(r) == 14 and tensor_dot(r, tensor_from([2, 1, 2, 1])) == 18, "tensor_sum + tensor_dot")
+
+N = 256
+m1 = tensor_new(N * N, 1.5)
+m2 = tensor_new(N * N, 2.0)
+tm0 = time_ms()
+m3 = tensor_matmul(m1, m2, N, N, N)
+tm1 = time_ms()
+assert(len(m3) == N * N and m3[0] == 768.0 and m3[-1] == 768.0, "256x256 tensor_matmul exact")
+
+cfg = { host: "127.0.0.1", port: 8080, secret: "xyz", mode: "prod" }
+assert(map_has(cfg, "secret") == true, "map_has true")
+assert(map_del(cfg, "secret") == true and map_has(cfg, "secret") == false, "map_del removed key cleanly")
+assert(cfg.mode == "prod" and cfg.port == 8080, "map_del preserved linear-probe chain")
+
+nums = [5, 2, 9, 1, 7]
+list_sort(nums)
+assert(nums[0] == 1 and nums[-1] == 9, "list_sort verified")
+evens_x10 = list_map(list_filter([1, 2, 3, 4, 5, 6], fn(x) { return x % 2 == 0 }), fn(x) { return x * 10 })
+assert(len(evens_x10) == 3 and evens_x10[0] == 20 and evens_x10[2] == 60, "list_filter + list_map with lambdas")
+assert(len(list_slice(nums, 1, 4)) == 3, "list_slice verified")
+
+assert(write_file("build/v14_fs_probe.txt", "ok") and fs_exists("build/v14_fs_probe.txt"), "fs_exists verified")
+files = fs_list("examples")
+assert(len(files) >= 5, "fs_list enumerated examples/")
+assert(fs_remove("build/v14_fs_probe.txt") and !fs_exists("build/v14_fs_probe.txt"), "fs_remove verified")
+cap = str_trim(exec_capture("echo NEXUS-SUBPROC-OK"))
+assert(cap == "NEXUS-SUBPROC-OK", "exec_capture captured stdout")
+
+print("[PASS] v14 Complete Suite:")
+print("  Cross-Fn Int64 JIT primes(200k)=" + p_cnt + " in " + (t1 - t0) + " ms")
+print("  Cross-Fn SSE2  JIT sum_sq_f(1M) in " + (t2 - t1) + " ms")
+print("  Packed Tensor 256x256 MatMul (33.5M FLOPs) in " + (tm1 - tm0) + " ms")
+jit_stats()
+gc_stats()

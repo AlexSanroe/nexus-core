@@ -1,0 +1,40 @@
+import "std/async"
+import "std/sync"
+import "std/test"
+
+async fn worker_job(acc: ptr<i64>, mu: ptr<Mutex>, iters: i64, bonus: i64) {
+    let mut local_sum: i64 = 0
+    for i in 1..(iters + 1) {
+        await yield_now()
+        local_sum += i
+    }
+    unsafe {
+        (*mu).lock()
+        *acc += local_sum + bonus
+        (*mu).unlock()
+    }
+}
+
+fn main() -> i32 {
+    let mut reactor = Reactor::new(4)
+    defer reactor.free()
+
+    let mut mu = Mutex::new()
+    defer mu.free()
+
+    let mut total: i64 = 0
+    // Spawn 24 yielding async tasks across 4 OS work-stealing threads
+    // Each task sums 1..5 (= 15) + bonus (t), total = 24*15 + (0..23 sum = 276) = 360 + 276 = 636
+    let mut t: i64 = 0
+    while t < 24 {
+        unsafe {
+            reactor.spawn(worker_job(&total, &mu, 5, t))
+        }
+        t += 1
+    }
+
+    let ticks = reactor.run()
+    assert_true(ticks >= 144, "Reactor ran at least 24 * 6 polls")
+    assert_eq_i64(total, 636, "24 concurrent work-stealing async tasks sum == 636")
+    return 0
+}

@@ -1,0 +1,114 @@
+import "std/vec"
+import "std/str"
+import "std/test"
+
+trait Evaluable {
+    fn eval(self) -> i64
+}
+
+struct Scale {
+    factor: i64
+    base: i64
+}
+
+impl Evaluable for Scale {
+    fn eval(self) -> i64 {
+        return self.factor * 10 + self.base
+    }
+}
+
+struct PairBox<A, B> {
+    first: A
+    second: B
+}
+
+fn eval_twice<T: Evaluable>(item: T) -> i64 {
+    return item.eval() + item.eval()
+}
+
+fn read_ptr_val(r: ptr<i64>) -> i64 {
+    unsafe { return *r + 1 }
+}
+
+fn bump_ptr_val(r: ptr<i64>, delta: i64) {
+    unsafe { *r = *r + delta }
+}
+
+fn make_mul_acc(factor: i64, init: i64) -> Fn(i64) -> i64 {
+    let mut acc = init
+    return |x: i64| -> i64 {
+        acc += factor * x
+        return acc
+    }
+}
+
+fn add_ten(x: i64) -> i64 {
+    return x + 10
+}
+
+fn run_fn_twice(f: Fn(i64) -> i64, v: i64) -> i64 {
+    return f(f(v))
+}
+
+struct OwnedCounter {
+    log: ptr<i64>
+    id: i64
+}
+
+impl OwnedCounter {
+    fn drop(mut self) {
+        if self.log != null && self.id > 0 {
+            unsafe { *(self.log) += self.id }
+            self.id = 0
+        }
+    }
+}
+
+enum Msg {
+    Empty
+    Num(i64)
+}
+
+fn main() -> i32 {
+    // 1. Nested generic closing `>>`: Vec<ptr<u8>>
+    let mut ptrs = Vec<ptr<u8>>::new(4)
+    defer ptrs.free()
+    ptrs.push("alpha")
+    ptrs.push("beta")
+    assert_eq_u64(ptrs.count() as u64, 2, "Vec<ptr<u8>> nested >> works")
+
+    // 2. Generic struct & trait-bounded generic function inference
+    let pb = PairBox<i64, i64> { first: 11, second: 31 }
+    assert_eq_i64(pb.first + pb.second, 42, "PairBox<i64, i64> sum")
+    assert_eq_i64(eval_twice(Scale { factor: 3, base: 7 }), 74, "Generic trait bound eval_twice")
+
+    // 3. Pointer reads/writes + operator mutation
+    let mut rv: i64 = 40
+    assert_eq_i64(read_ptr_val(&rv), 41, "ptr<i64> read")
+    bump_ptr_val(&rv, 2)
+    assert_eq_i64(rv, 42, "ptr<i64> mutation")
+
+    // 4. Stateful Fn(...) closure + fn -> Fn thunk coercion
+    let cl = make_mul_acc(3, 5)
+    assert_eq_i64(cl(2), 11, "closure call 1: 5 + 3*2")
+    assert_eq_i64(cl(4), 23, "closure call 2: 11 + 3*4")
+    assert_eq_i64(run_fn_twice(add_ten, 5), 25, "fn coerced to Fn twice")
+
+    // 5. Tagged enum + match + RAII/defer ordering
+    let m = Msg::Num(19)
+    let mut mv: i64 = 0
+    match m {
+        Msg::Empty => { mv = -1 }
+        Msg::Num(n) => { mv = n * 2 }
+    }
+    assert_eq_i64(mv, 38, "Tagged enum match payload")
+
+    let mut drop_sum: i64 = 0
+    {
+        let oc = OwnedCounter { log: &drop_sum, id: 100 }
+        defer { drop_sum += 7 }
+        let _ = oc.id
+    }
+    assert_eq_i64(drop_sum, 107, "defer and RAII drop both executed")
+    return 0
+}

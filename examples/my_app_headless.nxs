@@ -1,0 +1,8 @@
+app "MyApplication":
+    window:
+        title = "My NEXUS v5 App"
+        size = 640x420
+        headless = true
+        button "Click Me":
+            on click:
+                show "Hello from NEXUS button!"

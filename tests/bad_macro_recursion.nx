@@ -1,0 +1,7 @@
+macro inf(x) {
+    inf!(x + 1)
+}
+
+fn main() -> i32 {
+    return inf!(1) as i32
+}

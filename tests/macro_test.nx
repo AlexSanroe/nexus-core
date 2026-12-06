@@ -1,0 +1,142 @@
+import "macro_lib.nx"
+
+struct HBox {
+    tmp: i64
+}
+
+struct MPair {
+    x: i64
+    y: i64
+}
+
+macro double_expr($v: expr) {
+    (($v) + ($v))
+}
+
+macro def_adder($fname: ident, $k: expr) {
+    fn $fname(x: i64) -> i64 {
+        return x + $k
+    }
+}
+
+macro def_vec2($SName: ident, $T: ty) {
+    struct $SName {
+        x: $T
+        y: $T
+    }
+}
+
+macro loop_sum(out_sum, limit) {
+    for i in 0..limit {
+        out_sum += i
+    }
+}
+
+macro inner_acc(v) {
+    (|a: i64| => a + 1)(v)
+}
+
+macro outer_acc(out_res, z) {
+    let acc = inner_acc!(z)
+    let tmp = acc * 2
+    out_res = tmp + acc
+}
+
+macro make_mpair(out_p, v) {
+    let mut x = (v) + 1
+    out_p = MPair { x: x, y: (v) * 2 }
+    x = 999
+}
+
+macro apply_k(val, k) {
+    (|x: i64| => x * 10 + k)(val)
+}
+
+macro touch_hbox(bx, delta) {
+    let tmp = bx.tmp + delta
+    bx.tmp = tmp * 2
+}
+
+def_adder!(add_seven, 7)
+def_vec2!(Pt2, i64)
+
+async fn async_with_macro(v: i64) -> i64 {
+    let mut a: i64 = double_expr!(v)
+    let mut b: i64 = 10
+    lib_swap!(a, b)
+    yield_now().await
+    return a + b
+}
+
+fn main() -> i32 {
+    // 1. Delimiter forms & basic expressions
+    if double_expr!(5) != 10 { return 1 }
+    if double_expr![3 + 4] != 14 { return 2 }
+    if double_expr!{6} != 12 { return 3 }
+    if add_seven(35) != 42 { return 4 }
+
+    let pt = Pt2 { x: 11, y: 31 }
+    if pt.x + pt.y != 42 { return 5 }
+
+    // 2. Imported cross-module macros & caller-named 'tmp' hygiene
+    if lib_add_mul!(2, 3, 4) != 20 { return 6 }
+
+    let mut tmp: i64 = 100
+    let mut other: i64 = 25
+    lib_swap!(tmp, other)
+    if tmp != 25 || other != 100 { return 7 }
+
+    // 3. 'for i in' loop hygiene against caller's local 'i'
+    let i: i64 = 777
+    let mut lsum: i64 = 0
+    loop_sum!(lsum, 5)
+    if i != 777 || lsum != 10 { return 8 }
+
+    // 4. Nested macros with local binders colliding with caller locals
+    let acc: i64 = 500
+    let mut out1: i64 = 0
+    outer_acc!(out1, 4) // inner_acc!(4) = 5 -> 5*2 + 5 = 15
+    if acc != 500 || tmp != 25 || out1 != 15 { return 9 }
+
+    // 5. Struct literal field key ('x:') NOT corrupted while value ('x') is hygienically renamed
+    let x: i64 = 55
+    let mut p_out = MPair { x: 0, y: 0 }
+    let x_save = x
+    if true {
+        let mut p_check: i64 = 0
+        let _ = x_save
+        // Use struct field access & mutation hygiene
+        let mut hb = HBox { tmp: 10 }
+        touch_hbox!(hb, tmp) // hb.tmp = (10 + 25) * 2 = 70; caller 'tmp' stays 25
+        if hb.tmp != 70 || tmp != 25 { return 10 }
+        p_out = MPair { x: x, y: p_check }
+    }
+    if p_out.x != 55 { return 11 }
+
+    // 6. Struct lit field hygiene inside macro stmt
+    let mut check_pair = MPair { x: 0, y: 0 }
+    if true {
+        make_mpair!(check_pair, 10)
+        // check_pair.x == 11 and caller x stays 55
+        if check_pair.x != 11 || check_pair.y != 20 || x != 55 { return 12 }
+    }
+    check_pair = MPair { x: 1, y: 2 }
+    if check_pair.x + check_pair.y != 3 { return 13 }
+
+    // 7. Lambda parameter hygiene: macro '|x: i64|' must not capture caller's 'x' argument
+    let lres = apply_k!(3, x) // 3 * 10 + 55 = 85 (if captured, would be 3*10 + 3 = 33)
+    if lres != 85 { return 14 }
+
+    // 8. Macros + async/await + comptime
+    let c_val: i64 = comptime {
+        let mut s: i64 = 0
+        for j in 0..4 { s += j }
+        return double_expr!(s)
+    }
+    if c_val != 12 { return 15 }
+    let cres: i64 = block_on(async_with_macro(16))
+    if cres != 42 { return 16 }
+
+    let _ = x
+    return 0
+}

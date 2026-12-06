@@ -1,0 +1,377 @@
+// NEXUS v3.0.0 Standard Library: Dynamic Typing Runtime (Python/JS/PHP-style Dyn)
+import "std/mem"
+import "std/str"
+import "std/vec"
+
+const DYN_NULL: i32  = 0
+const DYN_BOOL: i32  = 1
+const DYN_INT: i32   = 2
+const DYN_FLOAT: i32 = 3
+const DYN_STR: i32   = 4
+const DYN_LIST: i32  = 5
+const DYN_DICT: i32  = 6
+
+struct DynPool {
+    buf: ptr<u8>
+    pos: usize
+    cap: usize
+}
+
+impl DynPool {
+    fn new(cap_bytes: usize) -> DynPool {
+        let mut c: usize = cap_bytes
+        if c < 65536 { c = 65536 }
+        let mut p: ptr<u8> = null
+        unsafe { p = malloc(c) as ptr<u8> }
+        return DynPool { buf: p, pos: 0, cap: c }
+    }
+
+    fn alloc(mut self, n: usize) -> ptr<void> {
+        let aligned: usize = (self.pos + 7) & (0xFFFFFFFFFFFFFFF8 as usize)
+        if aligned + n > self.cap { return null }
+        self.pos = aligned + n
+        unsafe { return (&self.buf[aligned]) as ptr<void> }
+    }
+
+    fn copy_str(mut self, s: Str) -> Str {
+        let n: usize = s.len()
+        unsafe {
+            let mem = self.alloc(n + 1) as ptr<u8>
+            for i in 0..n { mem[i] = s.at(i) }
+            mem[n] = 0
+            return Str::from_slice(mem[0..n])
+        }
+    }
+
+    fn free(mut self) {
+        unsafe {
+            if self.buf != null { free(self.buf as ptr<void>); self.buf = null }
+        }
+        self.pos = 0
+        self.cap = 0
+    }
+}
+
+struct Dyn {
+    kind: i32
+    bval: bool
+    ival: i64
+    fval: f64
+    sval: Str
+    obj: ptr<void>
+}
+
+struct DynList {
+    items: ptr<Dyn>
+    len: usize
+    cap: usize
+}
+
+struct DynDict {
+    keys: ptr<Str>
+    vals: ptr<Dyn>
+    len: usize
+    cap: usize
+}
+
+fn dyn_nil() -> Dyn {
+    return Dyn { kind: DYN_NULL, bval: false, ival: 0, fval: 0.0, sval: Str::from_cstr(""), obj: null }
+}
+
+fn dyn_push_cstr(out: ptr<Vec<u8>>, s: ptr<u8>) {
+    unsafe {
+        let mut i: usize = 0
+        while s[i] != 0 { out.push(s[i]); i += 1 }
+    }
+}
+
+fn dyn_push_str(out: ptr<Vec<u8>>, s: Str) {
+    let n: usize = s.len()
+    unsafe {
+        for i in 0..n { out.push(s.at(i)) }
+    }
+}
+
+fn dyn_push_i64(out: ptr<Vec<u8>>, val: i64) {
+    let mut n: i64 = val
+    unsafe {
+        if n == 0 { out.push('0'); return }
+        if n < 0 { out.push('-'); n = -n }
+        let mut tmp: [u8; 32] = []
+        let mut len: usize = 0
+        while n > 0 {
+            tmp[len] = ('0' as u8) + ((n % 10) as u8)
+            n = n / 10
+            len += 1
+        }
+        while len > 0 { len -= 1; out.push(tmp[len]) }
+    }
+}
+
+fn dyn_push_f64(out: ptr<Vec<u8>>, val: f64) {
+    let mut v: f64 = val
+    unsafe {
+        if v < 0.0 { out.push('-'); v = -v }
+        let whole: i64 = v as i64
+        let frac_i: i64 = ((v - (whole as f64)) * 1000.0 + 0.5) as i64
+        dyn_push_i64(out, whole)
+        out.push('.')
+        if frac_i < 100 { out.push('0') }
+        if frac_i < 10 { out.push('0') }
+        dyn_push_i64(out, frac_i)
+    }
+}
+
+fn dyn_write_repr(out: ptr<Vec<u8>>, v: Dyn, as_json: bool) {
+    unsafe {
+        if v.kind == DYN_NULL {
+            dyn_push_cstr(out, "null")
+        } else if v.kind == DYN_BOOL {
+            if v.bval { dyn_push_cstr(out, "true") } else { dyn_push_cstr(out, "false") }
+        } else if v.kind == DYN_INT {
+            dyn_push_i64(out, v.ival)
+        } else if v.kind == DYN_FLOAT {
+            dyn_push_f64(out, v.fval)
+        } else if v.kind == DYN_STR {
+            if as_json { out.push(34) }
+            let n: usize = v.sval.len()
+            for i in 0..n {
+                let c: u8 = v.sval.at(i)
+                if as_json && c == 34 { out.push(92); out.push(34) }
+                else if as_json && c == 92 { out.push(92); out.push(92) }
+                else if as_json && c == 10 { out.push(92); out.push('n') }
+                else { out.push(c) }
+            }
+            if as_json { out.push(34) }
+        } else if v.kind == DYN_LIST {
+            let lst = v.obj as ptr<DynList>
+            out.push('[')
+            for i in 0..lst.len {
+                if i > 0 { out.push(',') }
+                dyn_write_repr(out, lst.items[i], true)
+            }
+            out.push(']')
+        } else if v.kind == DYN_DICT {
+            let dc = v.obj as ptr<DynDict>
+            out.push('{')
+            for i in 0..dc.len {
+                if i > 0 { out.push(',') }
+                out.push(34)
+                dyn_push_str(out, dc.keys[i])
+                out.push(34)
+                out.push(':')
+                dyn_write_repr(out, dc.vals[i], true)
+            }
+            out.push('}')
+        }
+    }
+}
+
+impl Dyn {
+    fn nil() -> Dyn { return dyn_nil() }
+
+    fn from_bool(b: bool) -> Dyn {
+        let mut d = dyn_nil()
+        d.kind = DYN_BOOL
+        d.bval = b
+        return d
+    }
+
+    fn from_int(i: i64) -> Dyn {
+        let mut d = dyn_nil()
+        d.kind = DYN_INT
+        d.ival = i
+        d.fval = i as f64
+        return d
+    }
+
+    fn from_float(f: f64) -> Dyn {
+        let mut d = dyn_nil()
+        d.kind = DYN_FLOAT
+        d.fval = f
+        return d
+    }
+
+    fn from_str(s: Str) -> Dyn {
+        let mut d = dyn_nil()
+        d.kind = DYN_STR
+        d.sval = s
+        return d
+    }
+
+    fn list(pool: ptr<DynPool>) -> Dyn {
+        unsafe {
+            let lst = pool.alloc(sizeof(DynList)) as ptr<DynList>
+            lst.cap = 16
+            lst.len = 0
+            lst.items = pool.alloc(16 * sizeof(Dyn)) as ptr<Dyn>
+            let mut d = dyn_nil()
+            d.kind = DYN_LIST
+            d.obj = lst as ptr<void>
+            return d
+        }
+    }
+
+    fn dict(pool: ptr<DynPool>) -> Dyn {
+        unsafe {
+            let dc = pool.alloc(sizeof(DynDict)) as ptr<DynDict>
+            dc.cap = 16
+            dc.len = 0
+            dc.keys = pool.alloc(16 * sizeof(Str)) as ptr<Str>
+            dc.vals = pool.alloc(16 * sizeof(Dyn)) as ptr<Dyn>
+            let mut d = dyn_nil()
+            d.kind = DYN_DICT
+            d.obj = dc as ptr<void>
+            return d
+        }
+    }
+
+    fn type_name(self) -> Str {
+        if self.kind == DYN_NULL { return Str::from_cstr("null") }
+        if self.kind == DYN_BOOL { return Str::from_cstr("bool") }
+        if self.kind == DYN_INT { return Str::from_cstr("int") }
+        if self.kind == DYN_FLOAT { return Str::from_cstr("float") }
+        if self.kind == DYN_STR { return Str::from_cstr("str") }
+        if self.kind == DYN_LIST { return Str::from_cstr("list") }
+        return Str::from_cstr("dict")
+    }
+
+    fn as_i64(self) -> i64 {
+        if self.kind == DYN_FLOAT { return self.fval as i64 }
+        return self.ival
+    }
+
+    fn as_f64(self) -> f64 {
+        if self.kind == DYN_INT { return self.ival as f64 }
+        return self.fval
+    }
+
+    fn as_str(self) -> Str { return self.sval }
+
+    fn is_truthy(self) -> bool {
+        if self.kind == DYN_NULL { return false }
+        if self.kind == DYN_BOOL { return self.bval }
+        if self.kind == DYN_INT { return self.ival != 0 }
+        if self.kind == DYN_FLOAT { return self.fval != 0.0 }
+        if self.kind == DYN_STR { return self.sval.len() > 0 }
+        return self.len() > 0
+    }
+
+    fn len(self) -> usize {
+        if self.kind == DYN_STR { return self.sval.len() }
+        unsafe {
+            if self.kind == DYN_LIST { return (self.obj as ptr<DynList>).len }
+            if self.kind == DYN_DICT { return (self.obj as ptr<DynDict>).len }
+        }
+        return 0
+    }
+
+    fn push(self, pool: ptr<DynPool>, val: Dyn) {
+        if self.kind != DYN_LIST { return }
+        unsafe {
+            let lst = self.obj as ptr<DynList>
+            if lst.len >= lst.cap {
+                let ncap: usize = lst.cap * 2
+                let nitems = pool.alloc(ncap * sizeof(Dyn)) as ptr<Dyn>
+                for i in 0..lst.len { nitems[i] = lst.items[i] }
+                lst.items = nitems
+                lst.cap = ncap
+            }
+            lst.items[lst.len] = val
+            lst.len += 1
+        }
+    }
+
+    fn at(self, idx: usize) -> Dyn {
+        if self.kind != DYN_LIST { return dyn_nil() }
+        unsafe {
+            let lst = self.obj as ptr<DynList>
+            if idx >= lst.len { return dyn_nil() }
+            return lst.items[idx]
+        }
+    }
+
+    fn set(self, pool: ptr<DynPool>, key: Str, val: Dyn) {
+        if self.kind != DYN_DICT { return }
+        unsafe {
+            let dc = self.obj as ptr<DynDict>
+            for i in 0..dc.len {
+                let k: Str = dc.keys[i]
+                if k.eq(key) { dc.vals[i] = val; return }
+            }
+            if dc.len >= dc.cap {
+                let ncap: usize = dc.cap * 2
+                let nks = pool.alloc(ncap * sizeof(Str)) as ptr<Str>
+                let nvs = pool.alloc(ncap * sizeof(Dyn)) as ptr<Dyn>
+                for i in 0..dc.len { nks[i] = dc.keys[i]; nvs[i] = dc.vals[i] }
+                dc.keys = nks
+                dc.vals = nvs
+                dc.cap = ncap
+            }
+            dc.keys[dc.len] = pool.copy_str(key)
+            dc.vals[dc.len] = val
+            dc.len += 1
+        }
+    }
+
+    fn get(self, key: Str) -> Dyn {
+        if self.kind != DYN_DICT { return dyn_nil() }
+        unsafe {
+            let dc = self.obj as ptr<DynDict>
+            for i in 0..dc.len {
+                let k: Str = dc.keys[i]
+                if k.eq(key) { return dc.vals[i] }
+            }
+        }
+        return dyn_nil()
+    }
+
+    fn to_str(self, pool: ptr<DynPool>) -> Str {
+        let mut out = Vec<u8>::new(64)
+        defer out.free()
+        dyn_write_repr(&out, self, false)
+        let n: usize = out.count()
+        unsafe {
+            let mem = pool.alloc(n + 1) as ptr<u8>
+            for i in 0..n { mem[i] = out.get(i) }
+            mem[n] = 0
+            return Str::from_slice(mem[0..n])
+        }
+    }
+
+    fn to_json(self, pool: ptr<DynPool>) -> Str {
+        let mut out = Vec<u8>::new(64)
+        defer out.free()
+        dyn_write_repr(&out, self, true)
+        let n: usize = out.count()
+        unsafe {
+            let mem = pool.alloc(n + 1) as ptr<u8>
+            for i in 0..n { mem[i] = out.get(i) }
+            mem[n] = 0
+            return Str::from_slice(mem[0..n])
+        }
+    }
+
+    fn add(self, pool: ptr<DynPool>, other: Dyn) -> Dyn {
+        if self.kind == DYN_INT && other.kind == DYN_INT {
+            return Dyn::from_int(self.ival + other.ival)
+        }
+        if (self.kind == DYN_INT || self.kind == DYN_FLOAT) && (other.kind == DYN_INT || other.kind == DYN_FLOAT) {
+            return Dyn::from_float(self.as_f64() + other.as_f64())
+        }
+        if self.kind == DYN_STR || other.kind == DYN_STR {
+            let mut out = Vec<u8>::new(64)
+            defer out.free()
+            dyn_write_repr(&out, self, false)
+            dyn_write_repr(&out, other, false)
+            let n: usize = out.count()
+            unsafe {
+                let mem = pool.alloc(n + 1) as ptr<u8>
+                for i in 0..n { mem[i] = out.get(i) }
+                mem[n] = 0
+                return Dyn::from_str(Str::from_slice(mem[0..n]))
+            }
+        }
+        return dyn_nil()
+    }
+}

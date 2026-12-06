@@ -1,0 +1,17 @@
+fn main() -> i32 {
+    let a = f32x4__new(1.0, 2.0, 3.0, 4.0)
+    let b = f32x4__splat(2.0)
+    let c = a * b + f32x4__splat(1.0)
+    if c.sum() < 23.9 || c.sum() > 24.1 { return 1 }
+
+    let x = f32x8__splat(1.5)
+    let y = -x
+    let z = x + y
+    if !(z == f32x8__zero()) { return 2 }
+
+    let ia = i64x4__new(10, 20, -30, 40)
+    let ib = i64x4__splat(2)
+    let ic = (ia << ib) + ib
+    if ic[0] != 42 || ic[2] != -118 { return 3 }
+    return 0
+}

@@ -1,0 +1,27 @@
+// NEXUS Standard Library: Zero-Dependency WebAssembly Linear-Memory Heap Allocator
+// Linear memory layout: [0..1KB reserved] [1KB..64KB strings] [64KB..128KB stack] [128KB..4MB heap]
+struct WasmHeap {
+    cursor: usize
+    limit: usize
+}
+
+impl WasmHeap {
+    fn init() -> WasmHeap {
+        return WasmHeap { cursor: 131072, limit: 4194304 }
+    }
+
+    fn alloc(mut self, bytes: usize) -> ptr<u8> {
+        let aligned: usize = (self.cursor + 7) & (0xFFFFFFF8 as usize)
+        if aligned + bytes > self.limit { return null }
+        self.cursor = aligned + bytes
+        unsafe { return aligned as ptr<u8> }
+    }
+
+    fn reset(mut self) {
+        self.cursor = 131072
+    }
+
+    fn used(self) -> usize {
+        return self.cursor - 131072
+    }
+}

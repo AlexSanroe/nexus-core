@@ -1,0 +1,8 @@
+async fn foo() -> i64 {
+    return 42
+}
+
+fn main() -> i32 {
+    let x = await foo()
+    return x as i32
+}

@@ -1,0 +1,488 @@
+// NEXUS Self-Hosted Compiler -- Core Pools, Byte Buffers, Paths & Diagnostics
+import "std/mem"
+import "std/str"
+import "std/vec"
+import "std/fs"
+
+extern "C" {
+    fn memcpy(dst: ptr<void>, src: ptr<void>, n: usize) -> ptr<void>
+    fn memcmp(a: ptr<void>, b: ptr<void>, n: usize) -> i32
+    fn strlen(s: ptr<u8>) -> usize
+    fn strtod(s: ptr<u8>, endptr: ptr<ptr<u8>>) -> f64
+}
+
+extern "kernel32" {
+    fn GetFullPathNameA(lpFileName: ptr<u8>, nBufferLength: u32, lpBuffer: ptr<u8>, lpFilePart: ptr<ptr<u8>>) -> u32
+    fn GetModuleFileNameA(hModule: ptr<void>, lpFilename: ptr<u8>, nSize: u32) -> u32
+}
+
+// ---------------- Growable Memory Pool (Zero Leaks, Zero Fixed Limit) ----------------
+struct MemPool {
+    slabs: Vec<ptr<u8>>
+    cur: ptr<u8>
+    off: usize
+    cap: usize
+}
+
+fn pool_new() -> MemPool {
+    let cap: usize = 262144
+    let mut mem: ptr<u8> = null
+    unsafe {
+        mem = malloc(cap) as ptr<u8>
+        if mem != null { memset(mem as ptr<void>, 0, cap) }
+    }
+    let mut slabs = Vec<ptr<u8>>::new(8)
+    slabs.push(mem)
+    return MemPool { slabs: slabs, cur: mem, off: 0, cap: cap }
+}
+
+fn pool_alloc(p: ptr<MemPool>, size: usize, align: usize) -> ptr<void> {
+    let mut al: usize = align
+    if al == 0 { al = 8 }
+    let mut sz: usize = size
+    if sz == 0 { sz = 1 }
+    unsafe {
+        let mask: usize = al - 1
+        let aligned: usize = (p.off + mask) & (0 - al)
+        if p.cur == null || aligned + sz > p.cap {
+            let mut ncap: usize = p.cap * 2
+            if ncap < 524288 { ncap = 524288 }
+            if ncap < sz + al + 64 { ncap = sz + al + 4096 }
+            let nmem = malloc(ncap) as ptr<u8>
+            if nmem == null { return null }
+            memset(nmem as ptr<void>, 0, ncap)
+            p.slabs.push(nmem)
+            p.cur = nmem
+            p.off = sz
+            p.cap = ncap
+            return nmem as ptr<void>
+        }
+        let addr: usize = (p.cur as usize) + aligned
+        p.off = aligned + sz
+        return addr as ptr<void>
+    }
+}
+
+fn pool_cstr(p: ptr<MemPool>, s: Str) -> ptr<u8> {
+    let n: usize = s.len()
+    unsafe {
+        let out = pool_alloc(p, n + 1, 1) as ptr<u8>
+        if n > 0 && s.bytes.ptr != null {
+            memcpy(out as ptr<void>, s.bytes.ptr as ptr<void>, n)
+        }
+        out[n] = 0
+        return out
+    }
+}
+
+fn pool_str(p: ptr<MemPool>, s: Str) -> Str {
+    let n: usize = s.len()
+    if n == 0 { return Str::from_cstr("") }
+    unsafe {
+        let out = pool_cstr(p, s)
+        return Str { bytes: out[0..n] }
+    }
+}
+
+fn pool_cat2(p: ptr<MemPool>, a: Str, b: Str) -> Str {
+    let la: usize = a.len()
+    let lb: usize = b.len()
+    let tot: usize = la + lb
+    unsafe {
+        let out = pool_alloc(p, tot + 1, 1) as ptr<u8>
+        if la > 0 && a.bytes.ptr != null {
+            memcpy(out as ptr<void>, a.bytes.ptr as ptr<void>, la)
+        }
+        if lb > 0 && b.bytes.ptr != null {
+            let dst_b = ((out as usize) + la) as ptr<void>
+            memcpy(dst_b, b.bytes.ptr as ptr<void>, lb)
+        }
+        out[tot] = 0
+        return Str { bytes: out[0..tot] }
+    }
+}
+
+fn pool_cat3(p: ptr<MemPool>, a: Str, b: Str, c: Str) -> Str {
+    return pool_cat2(p, pool_cat2(p, a, b), c)
+}
+
+fn pool_i64_str(p: ptr<MemPool>, val: i64) -> Str {
+    let mut v: i64 = val
+    let mut buf: [u8; 32] = []
+    let mut len: usize = 0
+    let mut neg: bool = false
+    if v == 0 {
+        return Str::from_cstr("0")
+    }
+    if v < 0 {
+        neg = true
+        if v < -9223372036854775807 {
+            return Str::from_cstr("-9223372036854775808")
+        }
+        v = -v
+    }
+    let mut rev: [u8; 32] = []
+    let mut rc: usize = 0
+    while v > 0 && rc < 30 {
+        let d: u8 = (('0' as i64) + (v % 10)) as u8
+        rev[rc] = d
+        rc += 1
+        v = v / 10
+    }
+    if neg {
+        buf[len] = '-'
+        len += 1
+    }
+    while rc > 0 {
+        rc -= 1
+        buf[len] = rev[rc]
+        len += 1
+    }
+    unsafe {
+        let out = pool_alloc(p, len + 1, 1) as ptr<u8>
+        memcpy(out as ptr<void>, &buf[0] as ptr<void>, len)
+        out[len] = 0
+        return Str { bytes: out[0..len] }
+    }
+}
+
+fn pool_u64_hex16(p: ptr<MemPool>, val: u64) -> Str {
+    let hex = "0123456789abcdef"
+    unsafe {
+        let out = pool_alloc(p, 17, 1) as ptr<u8>
+        let mut i: usize = 0
+        while i < 16 {
+            let shift: u64 = ((15 - i) * 4) as u64
+            let nib: usize = ((val >> shift) & 15) as usize
+            out[i] = hex[nib]
+            i += 1
+        }
+        out[16] = 0
+        return Str { bytes: out[0..16] }
+    }
+}
+
+fn pool_free(p: ptr<MemPool>) {
+    unsafe {
+        let n: usize = p.slabs.count()
+        let mut i: usize = 0
+        while i < n {
+            let s = p.slabs.get(i)
+            if s != null { free(s as ptr<void>) }
+            i += 1
+        }
+        p.slabs.free()
+        p.cur = null
+        p.off = 0
+        p.cap = 0
+    }
+}
+
+// ---------------- Growable Byte Buffer for PE32+ / ELF64 / C Output ----------------
+struct ByteBuf {
+    data: Vec<u8>
+}
+
+fn bb_new(cap: usize) -> ByteBuf {
+    return ByteBuf { data: Vec<u8>::new(cap) }
+}
+fn bb_free(b: ptr<ByteBuf>) { unsafe { b.data.free() } }
+fn bb_len(b: ptr<ByteBuf>) -> usize { unsafe { return b.data.count() } }
+fn bb_u8(b: ptr<ByteBuf>, v: u8) { unsafe { b.data.push(v) } }
+fn bb_u16(b: ptr<ByteBuf>, v: u16) {
+    bb_u8(b, (v & 0xFF) as u8)
+    bb_u8(b, ((v >> 8) & 0xFF) as u8)
+}
+fn bb_u32(b: ptr<ByteBuf>, v: u32) {
+    bb_u8(b, (v & 0xFF) as u8)
+    bb_u8(b, ((v >> 8) & 0xFF) as u8)
+    bb_u8(b, ((v >> 16) & 0xFF) as u8)
+    bb_u8(b, ((v >> 24) & 0xFF) as u8)
+}
+fn bb_u64(b: ptr<ByteBuf>, v: u64) {
+    bb_u32(b, (v & 0xFFFFFFFF) as u32)
+    bb_u32(b, ((v >> 32) & 0xFFFFFFFF) as u32)
+}
+fn bb_i32(b: ptr<ByteBuf>, v: i32) { bb_u32(b, v as u32) }
+fn bb_str(b: ptr<ByteBuf>, s: Str) {
+    let n: usize = s.len()
+    let mut i: usize = 0
+    while i < n { bb_u8(b, s.at(i)); i += 1 }
+}
+fn bb_str0(b: ptr<ByteBuf>, s: Str) {
+    bb_str(b, s)
+    bb_u8(b, 0)
+}
+fn bb_cstr(b: ptr<ByteBuf>, c: ptr<u8>) {
+    if c == null { return }
+    unsafe {
+        let mut i: usize = 0
+        while c[i] != 0 { bb_u8(b, c[i]); i += 1 }
+    }
+}
+fn bb_zeros(b: ptr<ByteBuf>, n: usize) {
+    let mut i: usize = 0
+    while i < n { bb_u8(b, 0); i += 1 }
+}
+fn bb_align(b: ptr<ByteBuf>, a: usize) {
+    if a <= 1 { return }
+    while (bb_len(b) % a) != 0 { bb_u8(b, 0) }
+}
+fn bb_append_buf(dst: ptr<ByteBuf>, src: ptr<ByteBuf>) {
+    unsafe {
+        let n: usize = src.data.count()
+        let mut i: usize = 0
+        while i < n { dst.data.push(src.data.get(i)); i += 1 }
+    }
+}
+fn bb_patch_i32(b: ptr<ByteBuf>, off: usize, v: i32) {
+    let u: u32 = v as u32
+    unsafe {
+        b.data.set(off + 0, (u & 0xFF) as u8)
+        b.data.set(off + 1, ((u >> 8) & 0xFF) as u8)
+        b.data.set(off + 2, ((u >> 16) & 0xFF) as u8)
+        b.data.set(off + 3, ((u >> 24) & 0xFF) as u8)
+    }
+}
+fn bb_patch_u64(b: ptr<ByteBuf>, off: usize, v: u64) {
+    let mut i: usize = 0
+    while i < 8 {
+        unsafe { b.data.set(off + i, ((v >> ((i * 8) as u64)) & 0xFF) as u8) }
+        i += 1
+    }
+}
+fn bb_write_file(b: ptr<ByteBuf>, path: ptr<u8>) -> bool {
+    unsafe {
+        let n: usize = b.data.count()
+        if n == 0 {
+            return fs_write_file(path, Str::from_cstr(""))
+        }
+        return fs_write_file(path, Str { bytes: b.data.data[0..n] })
+    }
+}
+
+// ---------------- String / Path / Math Utilities ----------------
+fn nx_fnv1a(s: Str) -> u64 {
+    let mut h: u64 = 14695981039346656037
+    let n: usize = s.len()
+    let mut i: usize = 0
+    while i < n {
+        h = (h ^ (s.at(i) as u64)) * 1099511628211
+        i += 1
+    }
+    return h
+}
+
+fn nx_str_ends_with(s: Str, suf: Str) -> bool {
+    let ls: usize = s.len()
+    let lq: usize = suf.len()
+    if lq > ls { return false }
+    let off: usize = ls - lq
+    let mut i: usize = 0
+    while i < lq {
+        if s.at(off + i) != suf.at(i) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn nx_str_parse_f64(p: ptr<MemPool>, s: Str) -> f64 {
+    // Strip '_' separators before calling strtod
+    let n: usize = s.len()
+    unsafe {
+        let buf = pool_alloc(p, n + 1, 1) as ptr<u8>
+        let mut j: usize = 0
+        let mut i: usize = 0
+        while i < n {
+            let c = s.at(i)
+            if c != '_' { buf[j] = c; j += 1 }
+            i += 1
+        }
+        buf[j] = 0
+        return strtod(buf, null)
+    }
+}
+
+fn nx_align_up(v: usize, a: usize) -> usize {
+    if a <= 1 { return v }
+    return (v + a - 1) & (0 - a)
+}
+
+fn nx_path_norm(p: ptr<MemPool>, s: Str) -> Str {
+    let n: usize = s.len()
+    unsafe {
+        let out = pool_alloc(p, n + 1, 1) as ptr<u8>
+        let mut i: usize = 0
+        while i < n {
+            let mut c = s.at(i)
+            if c == '/' { c = '\\' }
+            out[i] = c
+            i += 1
+        }
+        out[n] = 0
+        return Str { bytes: out[0..n] }
+    }
+}
+
+fn nx_path_dirname(p: ptr<MemPool>, s: Str) -> Str {
+    let n: usize = s.len()
+    let mut last: i64 = -1
+    let mut i: usize = 0
+    while i < n {
+        let c = s.at(i)
+        if c == '/' || c == '\\' { last = i as i64 }
+        i += 1
+    }
+    if last < 0 { return Str::from_cstr(".") }
+    if last == 0 { return s.sub(0, 1) }
+    return pool_str(p, s.sub(0, last as usize))
+}
+
+fn nx_path_canon(p: ptr<MemPool>, s: Str) -> Str {
+    let sc = pool_cstr(p, s)
+    unsafe {
+        let buf = pool_alloc(p, 1024, 1) as ptr<u8>
+        let n = GetFullPathNameA(sc, 1024, buf, null) as usize
+        if n == 0 || n >= 1024 {
+            return nx_path_norm(p, s)
+        }
+        let mut i: usize = 0
+        while i < n {
+            let mut c = buf[i]
+            if c >= 'A' && c <= 'Z' { c = c + 32 }
+            if c == '/' { c = '\\' }
+            buf[i] = c
+            i += 1
+        }
+        buf[n] = 0
+        return Str { bytes: buf[0..n] }
+    }
+}
+
+fn nx_exe_dir(p: ptr<MemPool>) -> Str {
+    unsafe {
+        let buf = pool_alloc(p, 1024, 1) as ptr<u8>
+        let n = GetModuleFileNameA(null, buf, 1024) as usize
+        if n == 0 || n >= 1024 { return Str::from_cstr(".") }
+        return nx_path_dirname(p, Str { bytes: buf[0..n] })
+    }
+}
+
+fn nx_fs_read_heap(p: ptr<MemPool>, path: ptr<u8>) -> Str {
+    unsafe {
+        let f = fopen(path, "rb")
+        if f == null { return Str::from_cstr("") }
+        fseek(f, 0, SEEK_END)
+        let sz_i32 = ftell(f)
+        fseek(f, 0, SEEK_SET)
+        if sz_i32 <= 0 {
+            fclose(f)
+            return Str::from_cstr("")
+        }
+        let sz: usize = sz_i32 as usize
+        let raw = pool_alloc(p, sz + 1, 8)
+        if raw == null { fclose(f); return Str::from_cstr("") }
+        let buf = raw as ptr<u8>
+        let got = fread(raw, 1, sz, f)
+        buf[got] = 0
+        fclose(f)
+        return Str { bytes: buf[0..got] }
+    }
+}
+
+// ---------------- Spans & Structured Caret Diagnostics ----------------
+const DIAG_NOTE: i32  = 0
+const DIAG_WARN: i32  = 1
+const DIAG_ERROR: i32 = 2
+
+struct Span {
+    file_id: i32
+    line: i32
+    col: i32
+    offset: i32
+    len: i32
+}
+
+struct SrcFile {
+    path: Str
+    canon: Str
+    src: Str
+    valid: bool
+}
+
+struct SrcRegistry {
+    files: Vec<SrcFile>
+    error_count: i32
+    warn_count: i32
+}
+
+fn diag_new() -> SrcRegistry {
+    return SrcRegistry { files: Vec<SrcFile>::new(16), error_count: 0, warn_count: 0 }
+}
+
+fn diag_free(r: ptr<SrcRegistry>) { unsafe { r.files.free() } }
+
+fn diag_add_file(r: ptr<SrcRegistry>, path: Str, canon: Str, src: Str) -> i32 {
+    unsafe {
+        let id: i32 = r.files.count() as i32
+        r.files.push(SrcFile { path: path, canon: canon, src: src, valid: true })
+        return id
+    }
+}
+
+fn span_zero() -> Span {
+    return Span { file_id: -1, line: 1, col: 1, offset: 0, len: 1 }
+}
+
+fn diag_report(r: ptr<SrcRegistry>, p: ptr<MemPool>, level: i32, sp: Span, msg: Str) {
+    let mut tag = "error"
+    if level == DIAG_WARN {
+        tag = "warning"
+        unsafe { r.warn_count += 1 }
+    } else if level == DIAG_NOTE {
+        tag = "note"
+    } else {
+        unsafe { r.error_count += 1 }
+    }
+
+    let msg_c = pool_cstr(p, msg)
+    unsafe {
+        if sp.file_id >= 0 && (sp.file_id as usize) < r.files.count() {
+            let sf = r.files.get(sp.file_id as usize)
+            let path_c = pool_cstr(p, sf.path)
+            printf("%s:%d:%d: %s: %s\n", path_c, sp.line, sp.col, tag, msg_c)
+            // Extract and print source line + caret
+            let txt = sf.src
+            let tn: usize = txt.len()
+            let mut ls: usize = 0
+            let mut cur_line: i32 = 1
+            while ls < tn && cur_line < sp.line {
+                if txt.at(ls) == 10 { cur_line += 1 }
+                ls += 1
+            }
+            let mut le: usize = ls
+            while le < tn && txt.at(le) != 10 && txt.at(le) != 13 { le += 1 }
+            if le > ls {
+                let line_c = pool_cstr(p, txt.sub(ls, le))
+                printf("%6d | %s\n", sp.line, line_c)
+                printf("       | ")
+                let mut k: i32 = 1
+                while k < sp.col && k < 120 {
+                    let idx: usize = ls + ((k - 1) as usize)
+                    if idx < le && txt.at(idx) == 9 { printf("\t") } else { printf(" ") }
+                    k += 1
+                }
+                printf("^")
+                let mut w: i32 = 1
+                while w < sp.len && w < 32 { printf("~"); w += 1 }
+                printf("\n")
+            }
+        } else {
+            printf("<nexus>:%d:%d: %s: %s\n", sp.line, sp.col, tag, msg_c)
+        }
+    }
+}
+
+fn diag_err(r: ptr<SrcRegistry>, p: ptr<MemPool>, sp: Span, msg: Str) {
+    diag_report(r, p, DIAG_ERROR, sp, msg)
+}

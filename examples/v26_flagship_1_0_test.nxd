@@ -1,0 +1,25 @@
+// NEXUS 1.0.0 (v26.0.0) -- Stage 6 Master Dogfood & Spec-Freeze Verification Suite
+
+assert(fs_exists("docs/SPEC-1.0.md") and fs_exists("docs/STDLIB-1.0.md") and fs_exists("docs/CLI-AND-IDE.md"), "1.0 docs present")
+assert(fs_exists("apps/nexus_vault_api/server.nxd") and fs_exists("apps/nexus_data_pipeline/main.nxd") and fs_exists("apps/nexus_gfx_studio/main.nxd"), "Flagship apps present")
+
+import "apps/nexus_vault_api/auth" as vauth
+import "apps/nexus_vault_api/store" as vstore
+
+tok = vauth.issue_token("release-bot", "maintainer")
+cl = vauth.verify_token(tok)
+assert(cl != nil and cl.sub == "release-bot" and cl.role == "maintainer", "Dogfood App 1 JWT auth module OK")
+
+wb = "build/v26_dogfood_wal"
+fs_remove(wb + ".snap"); fs_remove(wb + ".wal")
+w = vstore.open_vault(wb)
+sealed = vauth.seal_secret("1.0-freeze-key", { milestone: "NEXUS 1.0.0", suites: 35, stages: 6 })
+assert(vstore.put_tx(w, "release", sealed), "Dogfood App 1 WAL TX commit OK")
+opened = vauth.open_secret("1.0-freeze-key", vstore.get_val(w, "release"))
+assert(opened.milestone == "NEXUS 1.0.0" and opened.suites == 35 and opened.stages == 6, "Dogfood App 1 full-stack decrypt OK")
+vstore.compact_and_close(w)
+
+info = arch_info()
+assert(info.version == "26.0.0" and info.arm64_jit_ready == true, "NEXUS 1.0.0 (v26.0.0) runtime telemetry verified")
+
+print("[PASS] v26 Stage-6 Flagship 1.0 Suite: Dogfood Apps + Frozen 1.0 Spec + Docs + Telemetry (${info.os}/${info.arch})!")

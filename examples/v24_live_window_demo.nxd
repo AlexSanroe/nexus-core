@@ -1,0 +1,18 @@
+// Interactive 60 FPS Native Win32 Desktop Window Demo (Obsidian Black + Blaze Orange + White)
+// Run directly: .\build\nexus-dyn.exe examples\v24_live_window_demo.nxd
+w = win_open(640, 400, "NEXUS v24 Native 60 FPS Window (Press ESC to close)", false)
+x = 60; vx = 4; y = 160; vy = 3
+while win_poll(w) {
+    if win_key("ESC") { break }
+    win_clear(w, 0x09090B)
+    win_rect(w, 20, 20, 600, 360, 0x141418)
+    win_circle(w, x, y, 28, 0xFF5500)
+    m = win_mouse(w)
+    win_circle(w, m.x, m.y, 10, 0xFFFFFF)
+    win_present(w)
+    x += vx; y += vy
+    if x < 50 or x > 590 { vx = -vx }
+    if y < 50 or y > 350 { vy = -vy }
+    sleep_ms(16)
+}
+win_close(w)

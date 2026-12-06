@@ -1,0 +1,9 @@
+const fn evil(x: i64) -> i64 {
+    unsafe {
+        return x + 1
+    }
+}
+
+fn main() -> i32 {
+    return (comptime evil(3)) as i32
+}

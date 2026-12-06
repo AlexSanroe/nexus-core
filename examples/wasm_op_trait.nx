@@ -1,0 +1,8 @@
+trait Norm { fn sq(self) -> i64 }
+struct Pt { x: i64, y: i64 }
+impl Norm for Pt { fn sq(self) -> i64 { return self.x * self.x + self.y * self.y } }
+impl Pt { fn op_add(self, o: Pt) -> Pt { return Pt { x: self.x + o.x, y: self.y + o.y } } }
+fn wasm_pt_test() -> i64 {
+    let p = Pt { x: 1, y: 2 } + Pt { x: 2, y: 2 } // (3, 4) -> sq = 25
+    return p.sq()
+}

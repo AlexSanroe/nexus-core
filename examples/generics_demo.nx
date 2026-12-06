@@ -1,0 +1,57 @@
+// NEXUS 0.9.0 -- Compile-Time Monomorphized Generics (Vec<i64>, Vec<f64>, Vec<Point>, Pair<A, B>)
+import "std/vec"
+
+extern "C" {
+    fn printf(fmt: ptr<u8>, ...) -> i32
+}
+
+struct Point {
+    x: f64
+    y: f64
+}
+
+struct Pair<A, B> {
+    first: A
+    second: B
+}
+
+impl Pair<A, B> {
+    fn make(a: A, b: B) -> Pair<A, B> {
+        return Pair<A, B> { first: a, second: b }
+    }
+}
+
+fn main() -> i32 {
+    // 1. Vec<i64> with automatic heap growth (4 -> 8 -> 16)
+    let mut nums = Vec<i64>::new(4)
+    defer nums.free()
+    for i in 1..13 {
+        nums.push(i * 10)
+    }
+    let popped = nums.pop()
+    let sl = nums.as_slice()
+    let mut sum: i64 = 0
+    for i in 0..sl.len { sum += sl[i] }
+
+    // 2. Vec<Point> (generic over a user-defined struct!)
+    let mut pts = Vec<Point>::new(2)
+    defer pts.free()
+    pts.push(Point { x: 1.5, y: 2.5 })
+    pts.push(Point { x: 3.0, y: 4.0 })
+    pts.push(Point { x: 5.5, y: 6.5 })
+    let p2 = pts.get(2)
+
+    // 3. Multi-parameter generic struct Pair<i64, f64>
+    let pr = Pair<i64, f64>::make(42, 3.14159)
+
+    unsafe {
+        printf("=== NEXUS 0.9.0 Monomorphized Generics ===\n")
+        printf("  Vec<i64>      : len=%llu cap=%llu popped=%lld sum=%lld\n",
+               nums.count() as u64, nums.cap as u64, popped, sum)
+        printf("  Vec<Point>    : len=%llu cap=%llu pts[2]=(%.1f, %.1f)\n",
+               pts.count() as u64, pts.cap as u64, p2.x, p2.y)
+        printf("  Pair<i64,f64> : (%lld, %.5f) | sizeof=%llu bytes\n",
+               pr.first, pr.second, sizeof(Pair<i64, f64>) as u64)
+    }
+    return 0
+}

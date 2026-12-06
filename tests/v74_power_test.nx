@@ -1,0 +1,94 @@
+import "std/mem"
+import "std/str"
+import "std/vec"
+import "std/iter"
+import "std/llm"
+import "std/regex"
+import "std/test"
+
+fn apply_twice(f: fn(i64) -> i64, x: i64) -> i64 {
+    return f(f(x))
+}
+
+fn main() -> i32 {
+    // 1. First-Class Anonymous Lambdas + Higher-Order Functional Pipelines
+    let sq = |x: i64| -> i64 => x * x
+    let zero_arg = || -> i64 => 42
+    assert_eq_i64(sq(9), 81, "Inline expression lambda sq(9) == 81")
+    assert_eq_i64(zero_arg(), 42, "Zero-arg lambda || -> i64 => 42")
+    assert_eq_i64((|a: i64, b: i64| -> i64 => a * 10 + b)(3, 7), 37, "Immediately invoked 2-arg lambda")
+    assert_eq_i64(apply_twice(|v: i64| -> i64 => v + 5, 10), 20, "Higher-order lambda passed to apply_twice")
+
+    let block_lam = |n: i64| -> i64 {
+        let mut s: i64 = 0
+        let mut i: i64 = 1
+        while i <= n { s += i; i += 1 }
+        return s
+    }
+    assert_eq_i64(block_lam(10), 55, "Multi-statement block lambda sum(1..10) == 55")
+
+    let nums: [i64; 6] = [5, 2, 8, 1, 9, 4]
+    let mut doubled = map_i64(nums[0..6], |x: i64| -> i64 => x * 2)
+    defer doubled.free()
+    assert_eq_i64(doubled.get(2), 16, "map_i64 with inline lambda")
+
+    let mut evens = filter_i64(nums[0..6], |x: i64| -> bool => (x % 2) == 0)
+    defer evens.free()
+    assert_eq_u64(evens.count() as u64, 3, "filter_i64 kept 3 evens")
+
+    let total = reduce_i64(nums[0..6], 0, |acc: i64, x: i64| -> i64 => acc + x)
+    assert_eq_i64(total, 29, "reduce_i64 sum == 29")
+    assert_true(any_i64(nums[0..6], |x: i64| -> bool => x == 9), "any_i64 found 9")
+    assert_true(all_i64(nums[0..6], |x: i64| -> bool => x > 0), "all_i64 all positive")
+
+    sort_by_i64(&doubled, |a: i64, b: i64| -> bool => a > b) // Descending sort via lambda
+    assert_eq_i64(doubled.get(0), 18, "sort_by_i64 descending [0] == 18")
+    assert_eq_i64(doubled.get(5), 2,  "sort_by_i64 descending [5] == 2")
+
+    // 2. Transformer LLM Core: RMSNorm + Softmax + Causal Self-Attention + Tokenizer
+    let r_in: [f64; 4] = [3.0, 4.0, 0.0, 0.0] // mean(x^2) = 25/4 = 6.25, rms = 2.5
+    let r_w: [f64; 4]  = [1.0, 1.0, 1.0, 1.0]
+    let mut r_out: [f64; 4] = []
+    llm_rmsnorm(&r_in[0], &r_w[0], &r_out[0], 4, 0.0)
+    assert_near_f64(r_out[0], 1.2, 0.0001, "RMSNorm out[0] == 3.0 / 2.5 = 1.2")
+    assert_near_f64(r_out[1], 1.6, 0.0001, "RMSNorm out[1] == 4.0 / 2.5 = 1.6")
+
+    // 3 tokens x 2 dims causal self-attention
+    let q: [f64; 6] = [1.0, 0.0,  0.0, 1.0,  1.0, 1.0]
+    let k: [f64; 6] = [1.0, 0.0,  0.0, 1.0,  1.0, 1.0]
+    let v: [f64; 6] = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]
+    let mut a_out: [f64; 6] = []
+    let mut a_w: [f64; 9] = []
+    llm_causal_attention(&q[0], &k[0], &v[0], &a_out[0], 3, 2, &a_w[0])
+    assert_near_f64(a_w[0], 1.0, 0.0001, "Causal attention token 0 self-weight == 1.0")
+    assert_near_f64(a_w[1], 0.0, 0.0001, "Causal attention masks future token 1 == 0.0")
+    assert_near_f64(a_w[2], 0.0, 0.0001, "Causal attention masks future token 2 == 0.0")
+    assert_near_f64(a_out[0], 10.0, 0.0001, "Causal attention token 0 output == V[0]")
+    assert_near_f64(a_w[6] + a_w[7] + a_w[8], 1.0, 0.0001, "Causal attention row 2 probs sum == 1.0")
+    assert_true(a_w[8] > a_w[6] && a_w[8] > a_w[7], "Token 2 attends strongest to matching self-key")
+
+    let mut tok = SimpleTokenizer::new()
+    defer tok.free()
+    let id_nx = tok.add_token(Str::from_cstr("NEXUS"))
+    let id_sp = tok.add_token(Str::from_cstr(" "))
+    let id_ai = tok.add_token(Str::from_cstr("AI"))
+    let id_v7 = tok.add_token(Str::from_cstr("v7.4"))
+    let mut ids = tok.encode(Str::from_cstr("NEXUS AI v7.4"))
+    defer ids.free()
+    assert_eq_u64(ids.count() as u64, 5, "Tokenizer encoded 5 tokens")
+    assert_eq_i64(ids.get(0), id_nx, "Tokenizer token 0 == NEXUS")
+    assert_eq_i64(ids.get(4), id_v7, "Tokenizer token 4 == v7.4")
+    let mut arena = arena_new(16384)
+    defer arena_free(&arena)
+    assert_true(tok.decode(&arena, &ids).eq(Str::from_cstr("NEXUS AI v7.4")), "Tokenizer decode round-trip")
+
+    // 3. Backtracking NFA Regular Expression Engine
+    assert_true(regex_full_match(Str::from_cstr("^a+a$"), Str::from_cstr("aaaa")), "Regex greedy backtracking a+a matches aaaa")
+    assert_true(regex_full_match(Str::from_cstr("^[a-zA-Z0-9_]+@[a-z]+\\.[a-z]+$"), Str::from_cstr("dev_1@nexus.org")), "Regex email full match")
+    assert_true(!regex_full_match(Str::from_cstr("^[a-z]+$"), Str::from_cstr("abc123")), "Regex rejects non-alpha")
+    assert_true(regex_match(Str::from_cstr("[^0-9]+"), Str::from_cstr("999NEXUS888")), "Regex negated class")
+    let m = regex_find_span(Str::from_cstr("v\\d+\\.\\d+\\.\\d+"), Str::from_cstr("Release NEXUS v7.4.0 live!"))
+    assert_true(m.found && Str::from_cstr("Release NEXUS v7.4.0 live!").sub(m.start, m.end).eq(Str::from_cstr("v7.4.0")),
+                "Regex find extracted exact version 'v7.4.0'")
+    return 0
+}

@@ -1,0 +1,46 @@
+import "std/test"
+
+struct Pair<A, B> {
+    first: A
+    second: B
+}
+
+fn nx_max<T>(a: T, b: T) -> T {
+    if a > b { return a }
+    return b
+}
+
+fn nx_clamp<T>(v: T, lo: T, hi: T) -> T {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+
+fn nx_sum_slice<T>(s: slice<T>) -> T {
+    let mut acc: T = 0 as T
+    for i in 0..s.len {
+        acc += s[i]
+    }
+    return acc
+}
+
+fn nx_flip<A, B>(a: A, b: B) -> Pair<B, A> {
+    return Pair<B, A> { first: b, second: a }
+}
+
+fn main() -> i32 {
+    assert_eq_i64(nx_max<i64>(10, 42), 42, "generic fn nx_max<i64>")
+    assert_near_f64(nx_max<f64>(3.14, 2.71), 3.14, 0.0001, "generic fn nx_max<f64>")
+    assert_eq_i64(nx_clamp<i64>(150, 0, 100), 100, "generic fn nx_clamp<i64>")
+    assert_near_f64(nx_clamp<f64>(-5.5, 0.0, 10.0), 0.0, 0.0001, "generic fn nx_clamp<f64>")
+
+    let a: [i64; 5] = [10, 20, 30, 40, 50]
+    let f: [f64; 3] = [1.5, 2.5, 6.0]
+    assert_eq_i64(nx_sum_slice<i64>(a[0..5]), 150, "generic fn nx_sum_slice<i64>")
+    assert_near_f64(nx_sum_slice<f64>(f[0..3]), 10.0, 0.0001, "generic fn nx_sum_slice<f64>")
+
+    let p = nx_flip<i64, f64>(7, 9.5)
+    assert_near_f64(p.first, 9.5, 0.0001, "generic fn nx_flip<i64,f64>.first")
+    assert_eq_i64(p.second, 7, "generic fn nx_flip<i64,f64>.second")
+    return 0
+}

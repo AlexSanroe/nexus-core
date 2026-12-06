@@ -1,0 +1,19 @@
+SECRET = "nexus-1.0-vault-signing-key"
+
+fn issue_token(user, role) {
+    return jwt_sign({ sub: user, role: role, iat: time_unix() }, SECRET)
+}
+
+fn verify_token(tok) {
+    return jwt_verify(tok, SECRET)
+}
+
+fn seal_secret(master_key, payload_obj) {
+    return crypto_encrypt(master_key, compress_str(json_stringify(payload_obj)))
+}
+
+fn open_secret(master_key, blob) {
+    plain = crypto_decrypt(master_key, blob)
+    if plain == nil { return nil }
+    return json_parse(decompress_str(plain))
+}

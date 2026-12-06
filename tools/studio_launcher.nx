@@ -1,0 +1,9 @@
+extern "kernel32" {
+    fn WinExec(cmd: ptr<u8>, show_cmd: u32) -> u32
+}
+fn main() -> i32 {
+    unsafe {
+        WinExec("cmd /c if exist \"studio\\server.js\" (node \"studio\\server.js\" --desktop) else if exist \"..\\studio\\server.js\" (node \"..\\studio\\server.js\" --desktop) else if exist \"tools\\studio\\server.js\" (node \"tools\\studio\\server.js\" --desktop) else (node \"%USERPROFILE%\\.nexus\\studio\\server.js\" --desktop)", 0)
+    }
+    return 0
+}

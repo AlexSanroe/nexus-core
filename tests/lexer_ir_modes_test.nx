@@ -1,0 +1,25 @@
+import "std/str"
+import "std/test"
+
+/* Outer block comment
+   /* Nested block comment */
+   still inside outer comment */
+
+fn main() -> i32 {
+    let bin_v: i64 = 0b1010_0101
+    let oct_v: i64 = 0o755
+    let hex_v: u64 = 0xDEAD_BEEF
+    let sci_hi: f64 = 1.5e3
+    let sci_lo: f64 = 2.5e-2
+    let esc_a: i64 = '\x41'
+    let raw_s = Str::from_cstr(r#"alpha\nbeta"#)
+
+    assert_eq_i64(bin_v, 165, "binary literal 0b1010_0101 == 165")
+    assert_eq_i64(oct_v, 493, "octal literal 0o755 == 493")
+    assert_eq_u64(hex_v, 3735928559, "hex literal with underscore")
+    assert_near_f64(sci_hi, 1500.0, 0.0001, "scientific float 1.5e3")
+    assert_near_f64(sci_lo, 0.025, 0.00001, "scientific float 2.5e-2")
+    assert_eq_i64(esc_a, 65, "hex char escape \\x41 == 65")
+    assert_eq_u64(raw_s.len() as u64, 11, "raw string preserves backslash")
+    return 0
+}

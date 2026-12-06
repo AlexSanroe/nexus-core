@@ -1,0 +1,7 @@
+fn wasm_v8_test(k: i64) -> i64 {
+    return match k {
+        1 => 10,
+        2 => 55,
+        _ => 0
+    }
+}

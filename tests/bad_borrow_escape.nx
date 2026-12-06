@@ -1,0 +1,9 @@
+fn bad_local_ref() -> &i64 {
+    let x: i64 = 42
+    return &x
+}
+
+fn main() -> i32 {
+    let r = bad_local_ref()
+    return (*r) as i32
+}

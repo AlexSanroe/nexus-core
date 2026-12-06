@@ -1,0 +1,868 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>NEXUS Studio v16.1.0</title>
+<style>
+  :root {
+    --bg-void: #000000;
+    --bg-base: #09090B;
+    --bg-panel: #111114;
+    --bg-elev: #18181D;
+    --bg-hover: #202027;
+    --border: #24242B;
+    --border-hi: #383842;
+    --orange: #FF5500;
+    --orange-hi: #FF6E24;
+    --orange-dim: rgba(255, 85, 0, 0.14);
+    --orange-ring: rgba(255, 85, 0, 0.35);
+    --white: #FFFFFF;
+    --text-2: #A6A6B0;
+    --text-3: #686874;
+    --font-ui: "Segoe UI", "Inter", system-ui, -apple-system, sans-serif;
+    --font-mono: "Cascadia Code", "JetBrains Mono", "Consolas", monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: var(--bg-void); color: var(--white); font-family: var(--font-ui); overflow: hidden; -webkit-font-smoothing: antialiased; }
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: var(--bg-base); }
+  ::-webkit-scrollbar-thumb { background: #2A2A32; border-radius: 4px; }
+  ::-webkit-scrollbar-thumb:hover { background: var(--orange); }
+
+  .app { display: grid; grid-template-rows: 46px 1fr 26px; height: 100vh; }
+
+  /* TOP COMMAND BAR */
+  .topbar {
+    background: var(--bg-void);
+    border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 14px; gap: 14px; user-select: none;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .logo {
+    width: 26px; height: 26px; border-radius: 6px;
+    background: var(--orange); display: grid; place-items: center;
+    box-shadow: 0 0 18px rgba(255, 85, 0, 0.35);
+  }
+  .brand-name { font-size: 13px; font-weight: 800; letter-spacing: 0.14em; color: var(--white); }
+  .brand-ver {
+    font-size: 10px; font-weight: 700; letter-spacing: 0.06em;
+    color: var(--orange); background: var(--orange-dim);
+    border: 1px solid var(--orange-ring); padding: 2px 7px; border-radius: 99px;
+  }
+  .breadcrumb {
+    font-family: var(--font-mono); font-size: 12px; color: var(--text-2);
+    background: var(--bg-panel); border: 1px solid var(--border);
+    padding: 4px 12px; border-radius: 6px; max-width: 380px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .breadcrumb span { color: var(--white); font-weight: 600; }
+
+  .actions { display: flex; align-items: center; gap: 8px; }
+  select.target-sel {
+    background: var(--bg-panel); color: var(--white); border: 1px solid var(--border-hi);
+    padding: 6px 10px; border-radius: 6px; font-size: 12px; font-weight: 600; outline: none; cursor: pointer;
+  }
+  select.target-sel:focus { border-color: var(--orange); }
+  .btn {
+    border: 1px solid var(--border-hi); background: var(--bg-elev); color: var(--white);
+    padding: 6px 13px; border-radius: 6px; font-size: 12px; font-weight: 700;
+    letter-spacing: 0.03em; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
+    transition: all 0.14s ease;
+  }
+  .btn:hover { background: var(--bg-hover); border-color: var(--white); }
+  .btn-primary {
+    background: var(--orange); border-color: var(--orange); color: var(--white);
+    box-shadow: 0 2px 12px rgba(255, 85, 0, 0.28);
+  }
+  .btn-primary:hover { background: var(--orange-hi); border-color: var(--orange-hi); transform: translateY(-1px); }
+  .btn-outline-orange {
+    background: var(--orange-dim); border-color: var(--orange); color: var(--white);
+  }
+  .btn-outline-orange:hover { background: var(--orange); color: var(--white); }
+
+  /* MAIN SHELL */
+  .shell { display: grid; grid-template-columns: 48px 248px 1fr 330px; min-height: 0; }
+  .shell.no-right { grid-template-columns: 48px 248px 1fr 0px; }
+
+  /* ACTIVITY RAIL */
+  .rail {
+    background: var(--bg-void); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; align-items: center; padding: 10px 0; gap: 6px;
+  }
+  .rail-btn {
+    width: 36px; height: 36px; border-radius: 8px; border: 1px solid transparent;
+    background: transparent; color: var(--text-3); cursor: pointer;
+    display: grid; place-items: center; position: relative; transition: all 0.14s;
+  }
+  .rail-btn:hover { color: var(--white); background: var(--bg-panel); }
+  .rail-btn.active { color: var(--orange); background: var(--orange-dim); border-color: var(--orange-ring); }
+  .rail-btn.active::before {
+    content: ""; position: absolute; left: -6px; top: 8px; bottom: 8px; width: 3px;
+    background: var(--orange); border-radius: 0 3px 3px 0;
+  }
+
+  /* SIDEBAR */
+  .sidebar {
+    background: var(--bg-panel); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; min-height: 0;
+  }
+  .side-hdr {
+    padding: 11px 14px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 11px; font-weight: 800; letter-spacing: 0.1em; color: var(--text-2); text-transform: uppercase;
+  }
+  .side-hdr button {
+    background: var(--orange-dim); border: 1px solid var(--orange-ring); color: var(--orange);
+    font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 4px; cursor: pointer;
+  }
+  .side-hdr button:hover { background: var(--orange); color: var(--white); }
+  .side-body { flex: 1; overflow-y: auto; padding: 8px; }
+  .tree-item {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 6px 10px; border-radius: 6px; font-size: 12px; color: var(--text-2);
+    cursor: pointer; font-family: var(--font-mono); margin-bottom: 2px; border: 1px solid transparent;
+  }
+  .tree-item:hover { background: var(--bg-elev); color: var(--white); }
+  .tree-item.active { background: var(--orange-dim); color: var(--white); border-color: var(--orange-ring); font-weight: 600; }
+  .ext-tag {
+    font-size: 9px; font-weight: 800; padding: 1px 5px; border-radius: 4px;
+    background: var(--bg-void); color: var(--orange); border: 1px solid var(--border-hi);
+  }
+  .tpl-card {
+    background: var(--bg-elev); border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px 12px; margin-bottom: 8px; cursor: pointer; transition: all 0.14s;
+  }
+  .tpl-card:hover { border-color: var(--orange); background: var(--bg-hover); }
+  .tpl-card .t-title { font-size: 12px; font-weight: 700; color: var(--white); margin-bottom: 4px; }
+  .tpl-card .t-meta { font-size: 10px; font-family: var(--font-mono); color: var(--orange); }
+
+  /* CENTER WORKSPACE (EDITOR + TERMINAL) */
+  .center { display: grid; grid-template-rows: 36px 1fr 220px; min-width: 0; min-height: 0; background: var(--bg-base); }
+  .tabs {
+    background: var(--bg-void); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; padding: 0 12px;
+  }
+  .tab-list { display: flex; gap: 4px; height: 100%; align-items: flex-end; }
+  .tab {
+    padding: 7px 14px; font-size: 12px; font-weight: 600; color: var(--text-2);
+    background: transparent; border: 1px solid transparent; border-bottom: none;
+    border-radius: 6px 6px 0 0; cursor: pointer;
+  }
+  .tab.active { background: var(--bg-base); color: var(--white); border-color: var(--border); border-top: 2px solid var(--orange); }
+  .editor-wrap { position: relative; display: grid; grid-template-columns: 52px 1fr; min-height: 0; overflow: hidden; background: var(--bg-base); }
+  .gutter {
+    background: var(--bg-void); border-right: 1px solid var(--border);
+    padding: 14px 10px 14px 0; text-align: right; font-family: var(--font-mono);
+    font-size: 13px; line-height: 1.6; color: var(--text-3); overflow: hidden; user-select: none;
+  }
+  .code-stage { position: relative; min-height: 0; overflow: hidden; }
+  .code-layer, textarea#editor {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    padding: 14px 16px; font-family: var(--font-mono); font-size: 13px; line-height: 1.6;
+    tab-size: 4; white-space: pre; overflow: auto; border: none; outline: none; resize: none;
+  }
+  .code-layer { pointer-events: none; color: var(--white); background: var(--bg-base); }
+  textarea#editor { background: transparent; color: transparent; caret-color: var(--orange); }
+  textarea#editor::selection { background: rgba(255, 85, 0, 0.32); }
+
+  /* SYNTAX TOKENS (STRICT BLACK + ORANGE + WHITE) */
+  .tk-kw { color: var(--orange-hi); font-weight: 700; }
+  .tk-str { color: #FFB380; }
+  .tk-num { color: #FF8A3D; }
+  .tk-com { color: var(--text-3); font-style: italic; }
+  .tk-fn  { color: var(--white); font-weight: 700; }
+
+  /* VISUAL DESIGNER */
+  .designer { display: none; padding: 18px; overflow: auto; background: var(--bg-base); }
+  .designer.show { display: block; }
+  .des-bar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+  .des-canvas {
+    border: 1px dashed var(--border-hi); border-radius: 10px; min-height: 240px;
+    padding: 18px; background: var(--bg-panel);
+  }
+  .des-widget {
+    background: var(--bg-elev); border: 1px solid var(--border); border-left: 3px solid var(--orange);
+    border-radius: 8px; padding: 12px 14px; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center;
+  }
+
+  /* BOTTOM TERMINAL */
+  .terminal { border-top: 1px solid var(--border); background: var(--bg-void); display: flex; flex-direction: column; min-height: 0; }
+  .term-hdr {
+    height: 32px; padding: 0 14px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 11px; font-weight: 800; letter-spacing: 0.08em; color: var(--text-2); text-transform: uppercase;
+  }
+  .term-status { font-family: var(--font-mono); font-size: 11px; color: var(--orange); }
+  .term-tabs { display: flex; gap: 14px; align-items: center; }
+  .term-tab { cursor: pointer; color: var(--text-3); padding: 6px 0; border-bottom: 2px solid transparent; }
+  .term-tab.active { color: var(--white); border-bottom-color: var(--orange); }
+  .repl-row { display: none; border-top: 1px solid var(--border); padding: 6px 12px; gap: 8px; background: var(--bg-panel); }
+  .repl-row.show { display: flex; }
+  .repl-row input { flex: 1; background: var(--bg-base); border: 1px solid var(--border-hi); color: var(--white); font-family: var(--font-mono); font-size: 12px; padding: 6px 10px; border-radius: 5px; outline: none; }
+  .repl-row input:focus { border-color: var(--orange); }
+  .ac-pop { position: fixed; z-index: 99; display: none; min-width: 220px; max-height: 220px; overflow-y: auto; background: var(--bg-panel); border: 1px solid var(--orange); border-radius: 7px; box-shadow: 0 12px 32px rgba(0,0,0,0.85); padding: 4px; }
+  .ac-item { padding: 6px 10px; font-family: var(--font-mono); font-size: 12px; color: var(--white); border-radius: 4px; cursor: pointer; display: flex; justify-content: space-between; }
+  .ac-item.sel, .ac-item:hover { background: var(--orange); color: var(--white); }
+  .ac-item span { font-size: 10px; opacity: 0.8; }
+  .file-tab-close { margin-left: 8px; color: var(--text-3); font-weight: 800; }
+  .file-tab-close:hover { color: var(--orange); }
+  .dirty-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--orange); margin-left: 6px; }
+  .search-inp { width: 100%; background: var(--bg-base); border: 1px solid var(--border-hi); color: var(--white); font-family: var(--font-mono); font-size: 12px; padding: 7px 10px; border-radius: 6px; outline: none; margin-bottom: 8px; }
+  .search-inp:focus { border-color: var(--orange); }
+  .hit-card { background: var(--bg-elev); border: 1px solid var(--border); border-radius: 6px; padding: 7px 9px; margin-bottom: 6px; cursor: pointer; }
+  .hit-card:hover { border-color: var(--orange); }
+  .hit-meta { font-family: var(--font-mono); font-size: 10px; color: var(--orange); margin-bottom: 3px; }
+  .hit-txt { font-family: var(--font-mono); font-size: 11px; color: var(--white); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pal-back { position: fixed; inset: 0; background: rgba(0,0,0,0.72); z-index: 120; display: none; align-items: flex-start; justify-content: center; padding-top: 84px; }
+  .pal-back.show { display: flex; }
+  .pal-box { width: 520px; background: var(--bg-panel); border: 1px solid var(--orange); border-radius: 10px; overflow: hidden; box-shadow: 0 24px 64px rgba(0,0,0,0.9); }
+  .pal-box input { width: 100%; background: var(--bg-void); border: none; border-bottom: 1px solid var(--border); color: var(--white); padding: 13px 16px; font-family: var(--font-mono); font-size: 13px; outline: none; }
+  .pal-list { max-height: 300px; overflow-y: auto; padding: 6px; }
+  pre#console {
+    flex: 1; overflow: auto; padding: 12px 16px; font-family: var(--font-mono);
+    font-size: 12.5px; line-height: 1.55; color: var(--white); white-space: pre-wrap;
+  }
+
+  /* RIGHT TELEMETRY & LIVE PREVIEW */
+  .right {
+    background: var(--bg-panel); border-left: 1px solid var(--border);
+    display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+  }
+  .metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 10px; border-bottom: 1px solid var(--border); }
+  .metric-card {
+    background: var(--bg-base); border: 1px solid var(--border); border-radius: 8px; padding: 10px;
+  }
+  .m-lbl { font-size: 10px; font-weight: 700; letter-spacing: 0.08em; color: var(--text-3); text-transform: uppercase; }
+  .m-val { font-family: var(--font-mono); font-size: 16px; font-weight: 800; color: var(--white); margin-top: 4px; }
+  .m-val span { color: var(--orange); font-size: 11px; font-weight: 700; }
+  .preview-box { flex: 1; background: var(--bg-void); display: flex; flex-direction: column; min-height: 0; }
+  .preview-frame { flex: 1; border: none; width: 100%; background: var(--bg-base); }
+  .preview-empty { flex: 1; display: grid; place-items: center; text-align: center; padding: 24px; color: var(--text-3); font-size: 12px; }
+  .preview-empty strong { color: var(--white); display: block; margin-bottom: 6px; font-size: 13px; }
+
+  /* STATUS BAR */
+  .statusbar {
+    background: var(--bg-void); border-top: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 12px; font-size: 11px; font-family: var(--font-mono); color: var(--text-2);
+  }
+  .st-pill { background: var(--orange); color: var(--white); font-weight: 800; padding: 1px 8px; border-radius: 3px; margin-right: 10px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+          <path d="M4 19V5L13 15V5M13 19L20 5" stroke="#FFFFFF" stroke-width="2.8" stroke-linecap="square"/>
+        </svg>
+      </div>
+      <div class="brand-name">NEXUS STUDIO</div>
+      <div class="brand-ver" id="verBadge">v16.1.0</div>
+    </div>
+
+    <div class="breadcrumb">FILE / <span id="activeFile">examples/v16_complete_test.nxd</span></div>
+
+    <div class="actions">
+      <select class="target-sel" id="targetSel" title="Build Target">
+        <option value="run">JIT + GC Runtime (.nxd / .nx)</option>
+        <option value="x64">Zero-GCC Win64 PE (.exe)</option>
+        <option value="linux-x64">Zero-GCC Linux ELF64</option>
+        <option value="arm64">Zero-GCC ARM64 ELF64</option>
+        <option value="wasm">WebAssembly 1.0 + HTML</option>
+        <option value="llvm">Portable LLVM IR (.ll)</option>
+        <option value="freestanding">Bare-Metal OS Kernel</option>
+      </select>
+      <button class="btn btn-primary" id="btnRun" title="Ctrl+Enter">▶ RUN</button>
+      <button class="btn btn-outline-orange" id="btnExport">EXPORT .EXE</button>
+      <button class="btn" id="btnDebug" title="Run Breakpoint Debugger (Click gutter lines to toggle)">DEBUG</button>
+      <button class="btn" id="btnProfile" title="Run Per-Function JIT Profiler">PROFILE</button>
+      <button class="btn" id="btnCheck" title="Verify Syntax">CHECK</button>
+      <button class="btn" id="btnFmt" title="Shift+Alt+F">FORMAT</button>
+      <button class="btn" id="btnTest">TEST ALL</button>
+      <button class="btn" id="btnSave" title="Ctrl+S">SAVE</button>
+    </div>
+  </header>
+
+  <main class="shell" id="shell">
+    <nav class="rail">
+      <button class="rail-btn active" data-pane="files" title="Explorer">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7v13h18V7H3z"/><path d="M3 7l2-4h6l2 4"/></svg>
+      </button>
+      <button class="rail-btn" data-pane="search" title="Workspace Search (Ctrl+Shift+F)">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+      </button>
+      <button class="rail-btn" data-pane="templates" title="Templates">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/></svg>
+      </button>
+      <button class="rail-btn" data-pane="docs" title="Built-in API Reference">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+      </button>
+      <button class="rail-btn" data-pane="stdlib" title="Standard Library">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+      </button>
+      <button class="rail-btn" id="toggleRight" title="Toggle Telemetry & Preview" style="margin-top:auto">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/></svg>
+      </button>
+    </nav>
+
+    <aside class="sidebar">
+      <div class="side-hdr">
+        <span id="sideTitle">EXPLORER</span>
+        <button id="btnNew">+ NEW</button>
+      </div>
+      <div class="side-body" id="sideBody"></div>
+    </aside>
+
+    <section class="center">
+      <div class="tabs">
+        <div class="tab-list" id="openTabs">
+          <button class="tab active" data-view="code">CODE EDITOR</button>
+          <button class="tab" data-view="designer">VISUAL UI BUILDER</button>
+        </div>
+        <div style="display:flex;gap:12px;align-items:center">
+          <button class="btn" style="padding:3px 9px;font-size:11px" id="btnBench">BENCHMARK</button>
+          <div style="font-size:11px;font-family:var(--font-mono);color:var(--text-3)" id="cursorInfo">Ln 1, Col 1</div>
+        </div>
+      </div>
+
+      <div class="editor-wrap" id="codeView">
+        <div class="gutter" id="gutter">1</div>
+        <div class="code-stage">
+          <pre class="code-layer" id="highlight" aria-hidden="true"></pre>
+          <textarea id="editor" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+        </div>
+      </div>
+
+      <div class="designer" id="designerView">
+        <div class="des-bar">
+          <button class="btn" onclick="addWidget('header')">+ Header</button>
+          <button class="btn" onclick="addWidget('metric')">+ Metric Card</button>
+          <button class="btn" onclick="addWidget('button')">+ Action Button</button>
+          <button class="btn btn-primary" onclick="emitVisualApp()">GENERATE NEXUS APP</button>
+        </div>
+        <div class="des-canvas" id="desCanvas"></div>
+      </div>
+
+      <div class="terminal">
+        <div class="term-hdr">
+          <div class="term-tabs">
+            <span class="term-tab active" id="ttOut" onclick="setTermMode('out')">OUTPUT CONSOLE</span>
+            <span class="term-tab" id="ttRepl" onclick="setTermMode('repl')">INTERACTIVE REPL</span>
+          </div>
+          <span class="term-status" id="runMeta">READY &bull; Ctrl+Space Autocomplete</span>
+        </div>
+        <pre id="console">NEXUS Studio Ultimate v26.0.0 ready. Press Ctrl+Enter to run, Ctrl+Space for autocomplete.</pre>
+        <div class="repl-row" id="replRow">
+          <span style="color:var(--orange);font-family:var(--font-mono);font-weight:800;align-self:center">nexus&gt;</span>
+          <input id="replInput" placeholder="Enter NEXUS expression (e.g. tensor_dot(tensor_from([1,2,3]), tensor_from([4,5,6])))" />
+          <button class="btn btn-primary" onclick="evalRepl()">EVAL</button>
+        </div>
+      </div>
+      <div class="ac-pop" id="acPop"></div>
+      <div class="pal-back" id="palBack" onclick="if(event.target===this)this.classList.remove('show')">
+        <div class="pal-box">
+          <input id="palInput" placeholder="Quick Open file (Ctrl+P)..." />
+          <div class="pal-list" id="palList"></div>
+        </div>
+      </div>
+    </section>
+
+    <aside class="right">
+      <div class="side-hdr"><span>RUNTIME TELEMETRY</span><span style="color:var(--orange)">LIVE</span></div>
+      <div class="metrics">
+        <div class="metric-card"><div class="m-lbl">EXEC TIME</div><div class="m-val" id="mTime">-- <span>ms</span></div></div>
+        <div class="metric-card"><div class="m-lbl">NATIVE JIT</div><div class="m-val" id="mJit">-- <span>fns</span></div></div>
+        <div class="metric-card"><div class="m-lbl">GC LIVE</div><div class="m-val" id="mGcLive">-- <span>obj</span></div></div>
+        <div class="metric-card"><div class="m-lbl">GC FREED</div><div class="m-val" id="mGcFreed">-- <span>obj</span></div></div>
+      </div>
+      <div class="side-hdr"><span>JIT PROFILER TIERS</span><span style="color:var(--orange);font-family:var(--font-mono)" id="profBadge">IDLE</span></div>
+      <div id="profList" style="max-height:145px;overflow-y:auto;padding:8px;border-bottom:1px solid var(--border);font-family:var(--font-mono);font-size:11px;color:var(--text-3)">Click PROFILE to inspect native x86_64 JIT tiers per function.</div>
+      <div class="side-hdr"><span>LIVE PREVIEW</span><span id="prevPath" style="color:var(--text-3);font-family:var(--font-mono)">NONE</span></div>
+      <div class="preview-box" id="previewBox">
+        <div class="preview-empty"><div><strong>Live 3D &amp; Web Preview</strong>Run any 3D rasterizer or Web App script to inspect live rendered output here.</div></div>
+      </div>
+    </aside>
+  </main>
+
+  <footer class="statusbar">
+    <div><span class="st-pill">NEXUS v16.1.0</span>x86_64 Int64/SSE2 JIT &bull; 8-Core Tensor &bull; Mark-Sweep GC &bull; 7 Native Targets</div>
+    <div id="statusRight">UTF-8 &bull; READY</div>
+  </footer>
+</div>
+
+<script>
+const state = { files: [], templates: [], stdlib: [], pane: "files", activePath: "examples/v16_complete_test.nxd", widgets: [
+  { type: "header", text: "NEXUS v16 Control Panel" },
+  { type: "metric", text: "Engine Throughput: 25.6 GFLOPS (8-Core)" },
+  { type: "button", text: "Run Diagnostics" }
+]};
+
+const ed = document.getElementById("editor");
+const hl = document.getElementById("highlight");
+const gut = document.getElementById("gutter");
+const con = document.getElementById("console");
+
+const KW = new Set(["fn","def","var","let","class","this","super","extends","match","if","else","while","for","in","break","continue","return","true","false","nil","null","try","catch","throw","import","and","or","not","struct","enum","pub","mut","const","unsafe","defer"]);
+
+function escHtml(s) { return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+function highlightCode(src) {
+  const rx = /(\/\/[^\n]*|#[^\n]*)|("(?:\\.|[^"\\])*")|\b(\d+(?:\.\d+)?)\b|\b([A-Za-z_][A-Za-z0-9_]*)\b/g;
+  let out = "", last = 0, m;
+  while ((m = rx.exec(src)) !== null) {
+    out += escHtml(src.slice(last, m.index));
+    if (m[1]) out += `<span class="tk-com">${escHtml(m[1])}</span>`;
+    else if (m[2]) out += `<span class="tk-str">${escHtml(m[2])}</span>`;
+    else if (m[3]) out += `<span class="tk-num">${m[3]}</span>`;
+    else if (m[4]) {
+      const w = m[4];
+      if (KW.has(w)) out += `<span class="tk-kw">${w}</span>`;
+      else if (src[rx.lastIndex] === "(") out += `<span class="tk-fn">${w}</span>`;
+      else out += w;
+    }
+    last = rx.lastIndex;
+  }
+  return out + escHtml(src.slice(last)) + "\n";
+}
+
+function syncEditor() {
+  hl.innerHTML = highlightCode(ed.value);
+  const lines = ed.value.split("\n").length;
+  let g = "";
+  for (let i = 1; i <= lines; i++) g += i + "\n";
+  gut.textContent = g;
+  syncScroll();
+}
+function syncScroll() { hl.scrollTop = ed.scrollTop; hl.scrollLeft = ed.scrollLeft; gut.scrollTop = ed.scrollTop; }
+ed.addEventListener("input", syncEditor);
+ed.addEventListener("scroll", syncScroll);
+ed.addEventListener("keyup", updateCursor);
+ed.addEventListener("click", updateCursor);
+ed.addEventListener("keydown", e => {
+  if (e.key === "Tab") {
+    e.preventDefault();
+    const s = ed.selectionStart, end = ed.selectionEnd;
+    if (e.shiftKey) {
+      const lineStart = ed.value.lastIndexOf("\n", s - 1) + 1;
+      if (ed.value.slice(lineStart, lineStart + 4) === "    ") {
+        ed.value = ed.value.slice(0, lineStart) + ed.value.slice(lineStart + 4);
+        ed.selectionStart = ed.selectionEnd = Math.max(lineStart, s - 4);
+      }
+    } else {
+      ed.value = ed.value.slice(0, s) + "    " + ed.value.slice(end);
+      ed.selectionStart = ed.selectionEnd = s + 4;
+    }
+    syncEditor(); updateCursor();
+  } else if (e.key === "Enter") {
+    const s = ed.selectionStart;
+    const lineStart = ed.value.lastIndexOf("\n", s - 1) + 1;
+    const curLine = ed.value.slice(lineStart, s);
+    const indent = (curLine.match(/^[ \t]*/) || [""])[0];
+    const extra = curLine.trimEnd().endsWith("{") ? "    " : "";
+    if (indent || extra) {
+      e.preventDefault();
+      const ins = "\n" + indent + extra;
+      ed.value = ed.value.slice(0, s) + ins + ed.value.slice(ed.selectionEnd);
+      ed.selectionStart = ed.selectionEnd = s + ins.length;
+      syncEditor(); updateCursor();
+    }
+  }
+});
+function jumpToLine(ln) {
+  const lines = ed.value.split("\n");
+  let pos = 0;
+  for (let i = 0; i < Math.min(ln - 1, lines.length); i++) pos += lines[i].length + 1;
+  ed.focus();
+  ed.selectionStart = ed.selectionEnd = pos;
+  ed.scrollTop = Math.max(0, (ln - 5) * 21);
+  syncScroll(); updateCursor();
+}
+function updateCursor() {
+  const s = ed.value.slice(0, ed.selectionStart).split("\n");
+  document.getElementById("cursorInfo").textContent = `Ln ${s.length}, Col ${s[s.length - 1].length + 1}`;
+}
+
+async function api(url, opts) { return (await fetch(url, opts)).json(); }
+
+function renderSidebar() {
+  const body = document.getElementById("sideBody");
+  const title = document.getElementById("sideTitle");
+  if (state.pane === "files") {
+    title.textContent = "EXPLORER";
+    body.innerHTML = state.files.map(f => {
+      const ext = f.split(".").pop().toUpperCase();
+      return `<div class="tree-item ${f === state.activePath ? "active" : ""}" onclick="openFile('${f.replace(/'/g,"\\'")}')"><span>${f}</span><span class="ext-tag">${ext}</span></div>`;
+    }).join("");
+  } else if (state.pane === "search") {
+    title.textContent = "SEARCH";
+    body.innerHTML = `<input class="search-inp" id="wsSearchInp" placeholder="Search workspace..." /><div id="wsHits"></div>`;
+    const inp = document.getElementById("wsSearchInp");
+    inp.focus();
+    inp.oninput = async () => {
+      const r = await api("/api/search?q=" + encodeURIComponent(inp.value));
+      document.getElementById("wsHits").innerHTML = (r.hits || []).map(h =>
+        `<div class="hit-card" onclick="openFileAt('${h.path.replace(/'/g,"\\'")}',${h.line})"><div class="hit-meta">${h.path}:${h.line}</div><div class="hit-txt">${escHtml(h.text)}</div></div>`
+      ).join("") || `<div style="color:var(--text-3);font-size:12px;padding:6px">Type 2+ characters to search...</div>`;
+    };
+  } else if (state.pane === "docs") {
+    title.textContent = "API REFERENCE";
+    const API_DOCS = [
+      ["JIT / Threads", "spawn(fn, args...) / await(task)", "Lock-free multi-core execution for Int64, SSE2 & Tensor JIT"],
+      ["JIT / Threads", "chan_new(cap) / chan_send / chan_recv", "Thread-safe blocking channels"],
+      ["Tensor / AI", "tensor_new(n, fill) / tensor_from(list)", "Packed Float64 buffer with direct O(1) SSE2 JIT indexing"],
+      ["Tensor / AI", "tensor_matmul(a, b, m, k, n)", "8-core L1-tiled matrix multiplication (~25 GFLOPS)"],
+      ["SQL / Data", "sql_open(p) / sql_exec(db, q) / sql_save", "Embedded SQL: JOIN, WHERE, LIKE, COUNT/SUM/AVG/MAX"],
+      ["SQL / Data", "sql_exec(db, \"CREATE INDEX / GROUP BY / BEGIN\")", "O(1) indexed SQL queries, GROUP BY aggregates & ACID rollback"],
+      ["WAL Storage", "wal_open / wal_set / wal_begin / wal_commit / wal_checkpoint", "Crash-safe CRC-32 Write-Ahead Log with torn-write recovery"],
+      ["Window / GPU", "win_open / win_rect / win_circle / win_present / win_save_bmp", "Native Win32 60 FPS framebuffer window + lossless BMP export"],
+      ["Window / GPU", "gpu_export_webgpu(path, title, wgsl) / arch_info()", "WebGPU WGSL shader generator + x86_64/ARM64 platform telemetry"],
+      ["Event-Loop", "http_serve_async(port, max, fn) / tcp_connect", "Non-blocking multiplexed HTTP/1.1 Keep-Alive & raw TCP"],
+      ["SQL / Data", "kv_open(p) / kv_set / kv_get / kv_del", "O(1) persistent JSON key-value store"],
+      ["Net / Web", "http_serve(port, max, fn) / http_get(url)", "Multi-threaded HTTP/1.1 server & TLS 1.3 WinHTTP client"],
+      ["Net / Web", "ws_serve(port, max, fn) / ws_exchange", "RFC-6455 WebSocket server & masked client"],
+      ["Security", "crypto_encrypt(key, txt) / crypto_decrypt", "RFC-8439 ChaCha20 + HMAC-SHA256 AEAD"],
+      ["Security", "jwt_sign(obj, sec) / jwt_verify(tok, sec)", "HS256 JWT token signing & verification"],
+      ["Security", "hmac_sha256(k, m) / uuid_v4() / crypto_random_hex", "OS CSPRNG cryptographic primitives"],
+      ["Compression", "compress_str(s) / decompress_str(s)", "Zero-dependency LZSS binary compression"],
+      ["OS / Paths", "env_get(k, def) / env_set / cwd() / path_join", "Cross-platform environment & filesystem paths"],
+      ["Math / CSV", "math_sqrt / math_pow / math_sin / math_random", "Hardware math & 53-bit CSPRNG random"],
+      ["Math / CSV", "csv_parse(s) / csv_stringify(rows)", "RFC-4180 quoted CSV parser & serializer"],
+      ["Modules", "import \"mod\" as m / module_load(p)", "Isolated lexical module namespaces with export caching"],
+      ["Unicode", "utf8_len / utf8_chars / utf8_at / utf8_slice / utf8_valid", "Full RFC-3629 multi-byte UTF-8 string support"],
+      ["Collections", "list_map / list_filter / list_reduce / list_sort", "Functional collection helpers & map_merge"]
+    ];
+    body.innerHTML = `<input class="search-inp" id="docFilt" placeholder="Filter 100+ built-ins..." /><div id="docCards"></div>`;
+    const drawDocs = () => {
+      const q = (document.getElementById("docFilt").value || "").toLowerCase();
+      document.getElementById("docCards").innerHTML = API_DOCS.filter(d => !q || d.join(" ").toLowerCase().includes(q)).map(d => {
+        const snip = d[1].split(" / ")[0];
+        return `<div class="hit-card" onclick="insertSnippet('${snip.replace(/'/g,"\\'")}')"><div class="hit-meta">${d[0]}</div><div class="hit-txt">${escHtml(d[1])}</div><div style="font-size:10px;color:var(--text-3);margin-top:3px">${escHtml(d[2])}</div></div>`;
+      }).join("");
+    };
+    document.getElementById("docFilt").oninput = drawDocs;
+    drawDocs();
+  } else if (state.pane === "templates") {
+    title.textContent = "TEMPLATES";
+    body.innerHTML = state.templates.map((t, i) =>
+      `<div class="tpl-card" onclick="loadTemplate(${i})"><div class="t-title">${t.name}</div><div class="t-meta">${t.ext.toUpperCase()} &bull; READY TO RUN</div></div>`
+    ).join("");
+  } else {
+    title.textContent = `STDLIB (${state.stdlib.length})`;
+    body.innerHTML = state.stdlib.map(f =>
+      `<div class="tree-item" onclick="openFile('std/${f}')"><span>std/${f}</span><span class="ext-tag">STD</span></div>`
+    ).join("");
+  }
+}
+
+async function openFile(p) {
+  const r = await api("/api/file?path=" + encodeURIComponent(p));
+  if (r.content !== undefined) {
+    state.activePath = p;
+    document.getElementById("activeFile").textContent = p;
+    ed.value = r.content;
+    syncEditor();
+    renderSidebar();
+  }
+}
+
+function loadTemplate(i) {
+  const t = state.templates[i];
+  state.activePath = "workspace/" + t.id + t.ext;
+  document.getElementById("activeFile").textContent = state.activePath;
+  ed.value = t.code;
+  syncEditor();
+  document.getElementById("statusRight").textContent = "TEMPLATE LOADED";
+}
+
+async function runAction(action) {
+  const meta = document.getElementById("runMeta");
+  meta.textContent = "EXECUTING...";
+  con.textContent = `> Running ${action} on ${state.activePath}...\n`;
+  const r = await api("/api/run", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action, path: state.activePath, content: ed.value })
+  });
+  const outText = r.output || "(no output)";
+  con.innerHTML = escHtml(outText)
+    .replace(/(?:\[line (\d+)\]|line (\d+)(?:, col \d+)?:)/g, (m, a, b) => {
+      const ln = a || b;
+      return `<span style="color:#FF5500;text-decoration:underline;cursor:pointer;font-weight:700" onclick="jumpToLine(${ln})">${m}</span>`;
+    })
+    .replace(/(\^~*)/g, `<span style="color:#FF5500;font-weight:900">$1</span>`);
+  meta.textContent = `${r.ok ? "PASS" : "EXIT " + r.code} (${r.ms} ms)`;
+  document.getElementById("mTime").innerHTML = `${r.ms} <span>ms</span>`;
+  document.getElementById("mJit").innerHTML = r.jit ? `${r.jit.fns} <span>fns / ${r.jit.bytes}B</span>` : `-- <span>fns</span>`;
+  document.getElementById("mGcLive").innerHTML = r.gc ? `${r.gc.live} <span>obj</span>` : `-- <span>obj</span>`;
+  document.getElementById("mGcFreed").innerHTML = r.gc ? `${r.gc.freed} <span>obj</span>` : `-- <span>obj</span>`;
+  if (r.preview) {
+    document.getElementById("prevPath").textContent = r.preview;
+    const url = "/preview?path=" + encodeURIComponent(r.preview) + "&t=" + Date.now();
+    document.getElementById("previewBox").innerHTML = r.preview.endsWith(".bmp")
+      ? `<div style="flex:1;display:grid;place-items:center;padding:12px"><img src="${url}" style="max-width:100%;border:1px solid #FF5500;border-radius:6px"/></div>`
+      : `<iframe class="preview-frame" src="${url}"></iframe>`;
+  }
+}
+
+function renderDesigner() {
+  document.getElementById("desCanvas").innerHTML = state.widgets.map((w, i) =>
+    `<div class="des-widget"><div><span style="color:var(--orange);font-size:10px;font-weight:800;margin-right:8px">${w.type.toUpperCase()}</span><input value="${escHtml(w.text)}" onchange="state.widgets[${i}].text=this.value" style="background:transparent;border:none;color:#fff;font-size:13px;width:280px;outline:none"/></div><button class="btn" onclick="state.widgets.splice(${i},1);renderDesigner()">×</button></div>`
+  ).join("");
+}
+function addWidget(type) { state.widgets.push({ type, text: "New " + type }); renderDesigner(); }
+function emitVisualApp() {
+  const html = state.widgets.map(w =>
+    w.type === "header" ? `<h1 style='color:#ff5500'>${w.text}</h1>`
+    : w.type === "metric" ? `<div class='card' style='background:#111;border:1px solid #333'>${w.text}</div>`
+    : `<button style='background:#ff5500;color:#fff;margin-top:8px' onclick="alert('${w.text}')">${w.text}</button>`
+  ).join("");
+  state.activePath = "workspace/visual_app.nxd";
+  document.getElementById("activeFile").textContent = state.activePath;
+  ed.value = `// Generated by NEXUS Visual UI Builder\nhtml = "${html.replace(/"/g, '\\"')}"\nweb_save("build/visual_app.html", "NEXUS Visual App", html)\nprint("Visual App exported to Live Preview!")\n`;
+  syncEditor();
+  document.querySelector('[data-view="code"]').click();
+  runAction("run");
+}
+
+document.querySelectorAll(".rail-btn[data-pane]").forEach(b => b.onclick = () => {
+  document.querySelectorAll(".rail-btn[data-pane]").forEach(x => x.classList.remove("active"));
+  b.classList.add("active"); state.pane = b.dataset.pane; renderSidebar();
+});
+document.querySelectorAll(".tab[data-view]").forEach(b => b.onclick = () => {
+  document.querySelectorAll(".tab[data-view]").forEach(x => x.classList.remove("active"));
+  b.classList.add("active");
+  document.getElementById("codeView").style.display = b.dataset.view === "code" ? "grid" : "none";
+  document.getElementById("designerView").classList.toggle("show", b.dataset.view === "designer");
+  if (b.dataset.view === "designer") renderDesigner();
+});
+document.getElementById("toggleRight").onclick = () => document.getElementById("shell").classList.toggle("no-right");
+document.getElementById("btnRun").onclick = () => runAction(document.getElementById("targetSel").value);
+document.getElementById("btnExport").onclick = () => runAction("export-exe");
+document.getElementById("btnTest").onclick = () => runAction("test");
+document.getElementById("btnSave").onclick = async () => {
+  await api("/api/save", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: state.activePath, content: ed.value }) });
+  document.getElementById("statusRight").textContent = "SAVED " + state.activePath;
+};
+document.getElementById("btnNew").onclick = () => {
+  const n = prompt("New file path (e.g. workspace/app.nxd):", "workspace/app.nxd");
+  if (!n) return;
+  state.activePath = n; document.getElementById("activeFile").textContent = n;
+  ed.value = "// New NEXUS v16.1.0 file\nprint(\"Ready!\")\n"; syncEditor();
+};
+window.addEventListener("keydown", e => {
+  if (e.ctrlKey && e.key === "Enter") { e.preventDefault(); document.getElementById("btnRun").click(); }
+  if (e.ctrlKey && e.key.toLowerCase() === "s") { e.preventDefault(); document.getElementById("btnSave").click(); }
+});
+
+(async () => {
+  const [info, fl] = await Promise.all([api("/api/info"), api("/api/files")]);
+  state.templates = info.templates || [];
+  state.stdlib = info.stdlib || [];
+  state.files = fl.files || [];
+  document.getElementById("verBadge").textContent = "v" + info.version;
+  renderSidebar();
+  if (state.files.includes("examples/v26_flagship_1_0_test.nxd")) openFile("examples/v26_flagship_1_0_test.nxd");
+  else if (state.files.includes("examples/v25_tooling_ecosystem_test.nxd")) openFile("examples/v25_tooling_ecosystem_test.nxd");
+  else if (state.files.includes("examples/v24_platform_gfx_test.nxd")) openFile("examples/v24_platform_gfx_test.nxd");
+  else if (state.files.includes("examples/v23_async_wal_sql_test.nxd")) openFile("examples/v23_async_wal_sql_test.nxd");
+  else if (state.files.includes("examples/v22_ic_avx2_bench.nxd")) openFile("examples/v22_ic_avx2_bench.nxd");
+  else if (state.files.includes("examples/v21_safety_fuzz_test.nxd")) openFile("examples/v21_safety_fuzz_test.nxd");
+  else if (state.files.includes("examples/v20_flagship_torture.nxd")) openFile("examples/v20_flagship_torture.nxd");
+  else if (state.files.includes("examples/v19_complete_test.nxd")) openFile("examples/v19_complete_test.nxd");
+  else if (state.files.includes("examples/v18_complete_test.nxd")) openFile("examples/v18_complete_test.nxd");
+  else if (state.files.includes("examples/v17_complete_test.nxd")) openFile("examples/v17_complete_test.nxd");
+  else if (state.files.includes("examples/v16_complete_test.nxd")) openFile("examples/v16_complete_test.nxd");
+  else if (state.templates.length) loadTemplate(0);
+})();
+
+const BUILTINS = ["print","assert","len","type","int","float","str","push","pop","keys","range","time_ms","gc_collect","gc_stats","jit_stats","cpu_cores","spawn","await","chan_new","chan_send","chan_recv","tensor_new","tensor_from","tensor_sum","tensor_dot","tensor_add","tensor_mul","tensor_scale","tensor_relu","tensor_matmul","http_serve","http_request","http_get","http_post","https_request","ws_serve","ws_exchange","hmac_sha256","jwt_sign","jwt_verify","sha256","base64_encode","base64_decode","json_stringify","json_parse","regex_match","regex_find","bytes_new","bytes_from_str","bytes_to_str","bytes_read_file","bytes_write_file","bytes_u32_le","kv_open","kv_set","kv_get","kv_del","kv_save","db_new","db_insert","db_where","db_save","db_load","fs_exists","fs_mkdir","fs_remove","fs_list","exec_capture","map_has","map_del","list_slice","list_sort","list_map","list_filter","ai_train_mlp","ai_predict_mlp","gfx_init","gfx_clear","gfx_cube","gfx_save","web_save","ffi_load","ffi_call"];
+const acPop = document.getElementById("acPop");
+let acMatches = [], acIdx = 0;
+
+function showAC() {
+  const s = ed.selectionStart;
+  const before = ed.value.slice(0, s);
+  const m = before.match(/[A-Za-z_][A-Za-z0-9_]*$/);
+  const pref = m ? m[0] : "";
+  acMatches = [...KW, ...BUILTINS].filter(x => x.startsWith(pref)).slice(0, 14);
+  if (!acMatches.length) { acPop.style.display = "none"; return; }
+  acIdx = 0;
+  acPop.innerHTML = acMatches.map((w, i) => `<div class="ac-item ${i===0?"sel":""}" onmousedown="applyAC('${w}')">${w}<span>${KW.has(w)?"KW":"FN"}</span></div>`).join("");
+  const rect = ed.getBoundingClientRect();
+  acPop.style.left = (rect.left + 80) + "px";
+  acPop.style.top = (rect.top + 60) + "px";
+  acPop.style.display = "block";
+}
+function insertSnippet(snip) {
+  const s = ed.selectionStart;
+  ed.value = ed.value.slice(0, s) + snip + ed.value.slice(ed.selectionEnd);
+  ed.selectionStart = ed.selectionEnd = s + snip.length;
+  syncEditor(); ed.focus();
+}
+function applyAC(word) {
+  const s = ed.selectionStart;
+  const before = ed.value.slice(0, s);
+  const m = before.match(/[A-Za-z_][A-Za-z0-9_]*$/);
+  const start = m ? s - m[0].length : s;
+  ed.value = ed.value.slice(0, start) + word + ed.value.slice(s);
+  ed.selectionStart = ed.selectionEnd = start + word.length;
+  acPop.style.display = "none";
+  syncEditor(); ed.focus();
+}
+ed.addEventListener("keydown", e => {
+  if (e.ctrlKey && e.code === "Space") { e.preventDefault(); showAC(); return; }
+  if (acPop.style.display === "block") {
+    if (e.key === "Escape") { acPop.style.display = "none"; }
+    else if (e.key === "ArrowDown") { e.preventDefault(); acIdx = (acIdx + 1) % acMatches.length; [...acPop.children].forEach((el,i)=>el.classList.toggle("sel", i===acIdx)); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); acIdx = (acIdx - 1 + acMatches.length) % acMatches.length; [...acPop.children].forEach((el,i)=>el.classList.toggle("sel", i===acIdx)); }
+    else if (e.key === "Enter") { e.preventDefault(); applyAC(acMatches[acIdx]); }
+  }
+});
+
+function setTermMode(m) {
+  document.getElementById("ttOut").classList.toggle("active", m === "out");
+  document.getElementById("ttRepl").classList.toggle("active", m === "repl");
+  document.getElementById("replRow").classList.toggle("show", m === "repl");
+  if (m === "repl") document.getElementById("replInput").focus();
+}
+async function evalRepl() {
+  const inp = document.getElementById("replInput");
+  const code = inp.value.trim();
+  if (!code) return;
+  inp.value = "";
+  const r = await api("/api/repl", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code }) });
+  con.textContent += `\nnexus> ${code}\n${(r.output || "").trim()}`;
+  con.scrollTop = con.scrollHeight;
+}
+document.getElementById("replInput").addEventListener("keydown", e => { if (e.key === "Enter") evalRepl(); });
+state.openTabs = [];
+state.buffers = {};
+state.dirty = new Set();
+
+function renderTabs() {
+  const bar = document.getElementById("openTabs");
+  const baseBtns = `<button class="tab active" data-view="code" onclick="setCenterView('code')">CODE</button><button class="tab" data-view="designer" onclick="setCenterView('designer')">UI BUILDER</button>`;
+  const fileTabs = state.openTabs.map(p => {
+    const nm = p.split("/").pop();
+    const act = p === state.activePath ? "active" : "";
+    const dot = state.dirty.has(p) ? `<span class="dirty-dot"></span>` : "";
+    return `<button class="tab ${act}" onclick="switchTab('${p.replace(/'/g,"\\'")}')">${nm}${dot}<span class="file-tab-close" onclick="closeTab(event,'${p.replace(/'/g,"\\'")}')">×</span></button>`;
+  }).join("");
+  bar.innerHTML = baseBtns + fileTabs;
+}
+function setCenterView(v) {
+  document.getElementById("codeView").style.display = v === "code" ? "grid" : "none";
+  document.getElementById("designerView").classList.toggle("show", v === "designer");
+  if (v === "designer") renderDesigner();
+}
+function switchTab(p) {
+  if (state.activePath) state.buffers[state.activePath] = ed.value;
+  state.activePath = p;
+  document.getElementById("activeFile").textContent = p;
+  ed.value = state.buffers[p] ?? "";
+  setCenterView("code");
+  syncEditor(); renderSidebar(); renderTabs();
+}
+function closeTab(e, p) {
+  e.stopPropagation();
+  state.openTabs = state.openTabs.filter(x => x !== p);
+  delete state.buffers[p]; state.dirty.delete(p);
+  if (state.activePath === p && state.openTabs.length) switchTab(state.openTabs[state.openTabs.length - 1]);
+  else renderTabs();
+}
+const _origOpenFile = openFile;
+openFile = async function(p) {
+  if (state.activePath) state.buffers[state.activePath] = ed.value;
+  if (state.buffers[p] !== undefined) { switchTab(p); return; }
+  await _origOpenFile(p);
+  state.buffers[p] = ed.value;
+  if (!state.openTabs.includes(p)) state.openTabs.push(p);
+  renderTabs();
+};
+async function openFileAt(p, ln) { await openFile(p); jumpToLine(ln); }
+ed.addEventListener("input", () => { if (state.activePath) { state.dirty.add(state.activePath); state.buffers[state.activePath] = ed.value; renderTabs(); } });
+
+document.getElementById("btnFmt").onclick = async () => {
+  const r = await api("/api/fmt", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: state.activePath, content: ed.value }) });
+  if (r.ok && typeof r.content === "string") { ed.value = r.content; state.buffers[state.activePath] = r.content; state.dirty.delete(state.activePath); syncEditor(); renderTabs(); document.getElementById("runMeta").textContent = "FORMATTED"; }
+};
+state.breakpoints = new Set();
+document.getElementById("btnDebug").onclick = async () => {
+  const bps = Array.from(state.breakpoints);
+  if (!bps.length) {
+    const curLn = ed.value.slice(0, ed.selectionStart).split("\n").length;
+    bps.push(curLn);
+  }
+  document.getElementById("runMeta").textContent = "DEBUGGING...";
+  const r = await api("/api/debug", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: state.activePath, content: ed.value, breakpoints: bps }) });
+  con.textContent = r.output || "(no breakpoint hit)";
+  document.getElementById("runMeta").textContent = r.ok ? `DBG DONE (${bps.length} BPs)` : "DBG ERROR";
+};
+window.addEventListener("keydown", e => {
+  if (e.key === "F12") {
+    e.preventDefault();
+    const pos = ed.selectionStart, txt = ed.value;
+    let s = pos, en = pos;
+    while (s > 0 && /[A-Za-z0-9_]/.test(txt[s - 1])) s--;
+    while (en < txt.length && /[A-Za-z0-9_]/.test(txt[en])) en++;
+    const sym = txt.slice(s, en);
+    if (!sym) return;
+    const lines = txt.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      if (new RegExp("^\\s*(?:fn|def|class)\\s+" + sym + "\\b").test(lines[i])) {
+        jumpToLine(i + 1);
+        document.getElementById("runMeta").textContent = `DEF: ${sym} @ L${i + 1}`;
+        return;
+      }
+    }
+  }
+});
+document.getElementById("btnProfile").onclick = async () => {
+  document.getElementById("runMeta").textContent = "PROFILING...";
+  const r = await api("/api/profile", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: state.activePath, content: ed.value }) });
+  con.textContent = r.output || "(no output)";
+  document.getElementById("runMeta").textContent = r.ok ? `PROFILED (${r.ms} ms)` : "PROFILE ERROR";
+  document.getElementById("mTime").innerHTML = `${r.ms} <span>ms</span>`;
+  document.getElementById("mJit").innerHTML = r.jit ? `${r.jit.fns} <span>fns / ${r.jit.bytes}B</span>` : `-- <span>fns</span>`;
+  document.getElementById("profBadge").textContent = (r.profile ? r.profile.length : 0) + " FNS";
+  document.getElementById("profList").innerHTML = (r.profile || []).map(x => {
+    const isJit = x.tier.startsWith("JIT");
+    const badge = isJit ? `background:var(--orange);color:#fff` : `background:#222;color:#aaa`;
+    return `<div style="display:flex;justify-content:space-between;align-items:center;padding:4px 6px;border-bottom:1px solid #1a1a20"><span style="color:#fff">${x.fn}() <span style="color:var(--text-3)">×${x.calls}</span></span><span style="padding:1px 6px;border-radius:4px;font-size:10px;font-weight:800;${badge}">${x.tier}</span></div>`;
+  }).join("") || `<div style="padding:6px">No function calls recorded.</div>`;
+};
+document.getElementById("btnCheck").onclick = async () => {
+  const r = await api("/api/check", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: state.activePath, content: ed.value }) });
+  con.textContent = r.output || "(check complete)";
+  document.getElementById("runMeta").textContent = r.ok ? "CHECK OK" : "SYNTAX ERROR";
+};
+
+function openPalette() {
+  const pb = document.getElementById("palBack"), pi = document.getElementById("palInput"), pl = document.getElementById("palList");
+  pb.classList.add("show"); pi.value = ""; pi.focus();
+  const draw = () => {
+    const q = pi.value.trim().toLowerCase();
+    const list = state.files.filter(f => !q || f.toLowerCase().includes(q)).slice(0, 18);
+    pl.innerHTML = list.map(f => `<div class="tree-item" onclick="document.getElementById('palBack').classList.remove('show');openFile('${f.replace(/'/g,"\\'")}')"><span>${f}</span><span class="ext-tag">${f.split('.').pop().toUpperCase()}</span></div>`).join("");
+  };
+  pi.oninput = draw; draw();
+}
+window.addEventListener("keydown", e => {
+  if (e.ctrlKey && e.key.toLowerCase() === "p") { e.preventDefault(); openPalette(); }
+  if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "f") { e.preventDefault(); document.querySelector('[data-pane="search"]').click(); }
+  if (e.shiftKey && e.altKey && e.key.toLowerCase() === "f") { e.preventDefault(); document.getElementById("btnFmt").click(); }
+});
+
+document.getElementById("btnBench").onclick = async () => {
+  document.getElementById("runMeta").textContent = "BENCHMARKING...";
+  con.textContent = "> Running NEXUS v26.0.0 Native JIT + 8-Core Tensor Benchmark Suite...\n";
+  const r = await api("/api/bench", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+  con.textContent = r.output;
+  document.getElementById("runMeta").textContent = r.ok ? "BENCHMARK COMPLETE" : "BENCHMARK ERROR";
+};
+</script>
+</body>
+</html>

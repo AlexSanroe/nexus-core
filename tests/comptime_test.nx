@@ -1,0 +1,75 @@
+import "std/test"
+
+struct Pair {
+    x: i64
+    y: i64
+}
+
+// Forward call from const to const fn declared below!
+const FIB10: i64 = fib(10)
+const SUMSQ5: i64 = sum_squares(5)
+const ARR_LEN: usize = comptime { sum_squares(3) as usize }
+
+struct StaticBuf {
+    items: [i64; ARR_LEN]
+}
+
+const fn fib(n: i64) -> i64 {
+    if n <= 1 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+
+const fn sum_squares(n: i64) -> i64 {
+    let mut s: i64 = 0
+    for i in 1..(n + 1) {
+        s += i * i
+    }
+    return s
+}
+
+const fn make_pair(a: i64, b: i64) -> Pair {
+    return Pair { x: a, y: b }
+}
+
+const fn pair_dot(p: Pair, k: i64) -> i64 {
+    return p.x * k + p.y
+}
+
+fn main() -> i32 {
+    // 1. Top-level const evaluated with forward recursive const fn + loop const fn
+    assert_eq_i64(FIB10, 55, "const FIB10 = fib(10) == 55")
+    assert_eq_i64(SUMSQ5, 55, "const SUMSQ5 = sum_squares(5) == 55")
+
+    // 2. Comptime array length
+    assert_eq_u64(sizeof(StaticBuf) as u64, 14 * 8, "StaticBuf uses comptime array length 14")
+
+    // 3. Inline comptime block with while loop + struct const fn + tail expr
+    let ct_val: i64 = comptime {
+        let mut acc: i64 = 0
+        let mut i: i64 = 1
+        while i <= 6 {
+            acc += fib(i)
+            i += 1
+        }
+        let p = make_pair(acc, 9)
+        pair_dot(p, 2)
+    }
+    // fib(1..6) = 1+1+2+3+5+8 = 20; 20*2 + 9 = 49
+    assert_eq_i64(ct_val, 49, "inline comptime while + struct const fn == 49")
+
+    // 4. Comptime single-expression form + comptime return
+    let ct_fib8 = comptime fib(8)
+    assert_eq_i64(ct_fib8, 21, "comptime fib(8) == 21")
+
+    let ct_ret: i64 = comptime {
+        if SUMSQ5 == 55 { return pair_dot(make_pair(10, 5), 4) }
+        return 0
+    }
+    assert_eq_i64(ct_ret, 45, "comptime block early return == 45")
+
+    // 5. Same const fn called at runtime with non-const variable
+    let mut k: i64 = 7
+    k += 0
+    assert_eq_i64(fib(k), 13, "runtime call to const fn fib(7) == 13")
+    return 0
+}

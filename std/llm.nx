@@ -1,0 +1,188 @@
+// NEXUS v7.4.0 -- Subsystem 20: Transformer LLM Primitives (RMSNorm, Softmax, Causal Self-Attention, Tokenizer)
+import "std/mem"
+import "std/str"
+import "std/vec"
+
+fn llm_sqrt(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let mut g: f64 = if x < 1.0 { 1.0 } else { x }
+    let mut i: usize = 0
+    while i < 32 { g = 0.5 * (g + x / g); i += 1 }
+    return g
+}
+
+fn llm_exp(x: f64) -> f64 {
+    let mut cx: f64 = x
+    if cx > 20.0 { cx = 20.0 }
+    if cx < -20.0 { cx = -20.0 }
+    let u: f64 = cx / 16.0
+    let mut term: f64 = 1.0
+    let mut sum: f64 = 1.0
+    let mut i: i64 = 1
+    while i < 10 {
+        term = term * u / (i as f64)
+        sum += term
+        i += 1
+    }
+    sum = sum * sum
+    sum = sum * sum
+    sum = sum * sum
+    sum = sum * sum
+    return sum
+}
+
+// Numerically Stable Softmax
+fn llm_softmax(x: ptr<f64>, out: ptr<f64>, n: usize) {
+    if n == 0 { return }
+    unsafe {
+        let mut mx: f64 = x[0]
+        let mut i: usize = 1
+        while i < n {
+            if x[i] > mx { mx = x[i] }
+            i += 1
+        }
+        let mut sum: f64 = 0.0
+        i = 0
+        while i < n {
+            let e: f64 = llm_exp(x[i] - mx)
+            out[i] = e
+            sum += e
+            i += 1
+        }
+        i = 0
+        while i < n { out[i] = out[i] / sum; i += 1 }
+    }
+}
+
+// LLaMA / BitNet RMSNorm: out[i] = (x[i] / sqrt(mean(x^2) + eps)) * weight[i]
+fn llm_rmsnorm(x: ptr<f64>, weight: ptr<f64>, out: ptr<f64>, dim: usize, eps: f64) {
+    if dim == 0 { return }
+    unsafe {
+        let mut ss: f64 = 0.0
+        let mut i: usize = 0
+        while i < dim { ss += x[i] * x[i]; i += 1 }
+        let inv_rms: f64 = 1.0 / llm_sqrt(ss / (dim as f64) + eps)
+        i = 0
+        while i < dim {
+            out[i] = x[i] * inv_rms * weight[i]
+            i += 1
+        }
+    }
+}
+
+// Causal Scaled Dot-Product Self-Attention: Attention(Q, K, V) = softmax(mask(Q K^T / sqrt(d))) V
+// Shapes: Q, K, V, out = [seq_len x d_head]; optional attn_out = [seq_len x seq_len]
+fn llm_causal_attention(q: ptr<f64>, k: ptr<f64>, v: ptr<f64>, out: ptr<f64>,
+                        seq_len: usize, d_head: usize, attn_out: ptr<f64>) {
+    if seq_len == 0 || d_head == 0 { return }
+    let inv_scale: f64 = 1.0 / llm_sqrt(d_head as f64)
+    unsafe {
+        let scores = malloc(seq_len * sizeof(f64)) as ptr<f64>
+        let probs  = malloc(seq_len * sizeof(f64)) as ptr<f64>
+        defer free(scores as ptr<void>)
+        defer free(probs as ptr<void>)
+
+        let mut t: usize = 0
+        while t < seq_len {
+            let mut s: usize = 0
+            while s <= t {
+                let mut dot: f64 = 0.0
+                let mut d: usize = 0
+                while d < d_head {
+                    dot += q[t * d_head + d] * k[s * d_head + d]
+                    d += 1
+                }
+                scores[s] = dot * inv_scale
+                s += 1
+            }
+            llm_softmax(scores, probs, t + 1)
+
+            if attn_out != null {
+                s = 0
+                while s < seq_len {
+                    attn_out[t * seq_len + s] = if s <= t { probs[s] } else { 0.0 }
+                    s += 1
+                }
+            }
+
+            let mut d: usize = 0
+            while d < d_head {
+                let mut acc: f64 = 0.0
+                s = 0
+                while s <= t {
+                    acc += probs[s] * v[s * d_head + d]
+                    s += 1
+                }
+                out[t * d_head + d] = acc
+                d += 1
+            }
+            t += 1
+        }
+    }
+}
+
+// Greedy Longest-Match Subword/Word Tokenizer (ID 0 = <UNK>)
+struct SimpleTokenizer {
+    vocab: Vec<Str>
+}
+
+impl SimpleTokenizer {
+    fn new() -> SimpleTokenizer {
+        let mut v = Vec<Str>::new(32)
+        v.push(Str::from_cstr("<UNK>"))
+        return SimpleTokenizer { vocab: v }
+    }
+
+    fn add_token(mut self, tok: Str) -> i64 {
+        let id: i64 = self.vocab.count() as i64
+        self.vocab.push(tok)
+        return id
+    }
+
+    fn encode(self, text: Str) -> Vec<i64> {
+        let mut ids = Vec<i64>::new(32)
+        let n: usize = text.len()
+        let vcnt: usize = self.vocab.count()
+        let mut pos: usize = 0
+        while pos < n {
+            let mut best_id: i64 = 0
+            let mut best_len: usize = 0
+            let mut vi: usize = 1
+            while vi < vcnt {
+                let tk = self.vocab.get(vi)
+                let tlen: usize = tk.len()
+                if tlen > best_len && pos + tlen <= n && text.sub(pos, pos + tlen).eq(tk) {
+                    best_len = tlen
+                    best_id = vi as i64
+                }
+                vi += 1
+            }
+            if best_len > 0 {
+                ids.push(best_id)
+                pos += best_len
+            } else {
+                ids.push(0)
+                pos += 1
+            }
+        }
+        return ids
+    }
+
+    fn decode(self, arena: ptr<Arena>, ids: ptr<Vec<i64>>) -> Str {
+        let mut sb = StrBuilder::in_arena(arena, 1024)
+        unsafe {
+            let n: usize = ids.count()
+            let mut i: usize = 0
+            while i < n {
+                let id: i64 = ids.get(i)
+                if id >= 0 && (id as usize) < self.vocab.count() {
+                    sb.push_str(self.vocab.get(id as usize))
+                }
+                i += 1
+            }
+        }
+        return sb.as_str()
+    }
+
+    fn free(mut self) { self.vocab.free() }
+}

@@ -1,0 +1,53 @@
+// Native C ABI + Structs + Arrays + Defer + Windows kernel32 Direct Call
+
+extern "C" {
+    fn printf(fmt: ptr<u8>, ...) -> i32
+}
+
+extern "kernel32" {
+    fn GetTickCount64() -> u64
+}
+
+fn is_prime(n: i64) -> bool {
+    if n < 2 { return false }
+    let mut d: i64 = 2
+    while d * d <= n {
+        if n % d == 0 { return false }
+        d += 1
+    }
+    return true
+}
+
+fn main() -> i32 {
+    defer {
+        unsafe { printf("[defer] deterministic LIFO cleanup ran before exit\n") }
+    }
+
+    let mut t0: u64 = 0
+    unsafe { t0 = GetTickCount64() }
+
+    let mut count: i64 = 0
+    let mut n: i64 = 2
+    while n <= 200000 {
+        if is_prime(n) {
+            count += 1
+        }
+        n += 1
+    }
+
+    let mut t1: u64 = 0
+    unsafe { t1 = GetTickCount64() }
+
+    let nums: [i64; 4] = [10, 20, 30, 40]
+    let mut sum: i64 = 0
+    let mut i: usize = 0
+    while i < nums.len {
+        sum += nums[i]
+        i += 1
+    }
+
+    unsafe {
+        printf("Primes <= 200,000: %lld | elapsed: %llu ms | array sum: %lld\n", count, t1 - t0, sum)
+    }
+    return 0
+}

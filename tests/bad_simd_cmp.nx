@@ -1,0 +1,6 @@
+fn main() -> i32 {
+    let a: f32x4 = f32x4__splat(1.0)
+    let b: f32x4 = f32x4__splat(2.0)
+    if a < b { return 1 }
+    return 0
+}

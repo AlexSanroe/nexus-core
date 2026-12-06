@@ -1,0 +1,60 @@
+// NEXUS v11.0.0 -- Closures, Classes/Methods, break/continue, Persistent DB, Dynamic DLL FFI, Cyclic GC
+// 1. Lexical Closures with Mutable Captured Upvalues
+fn make_counter(start) {
+    var n = start
+    return fn(step) {
+        n += step
+        return n
+    }
+}
+c1 = make_counter(10)
+c2 = make_counter(100)
+assert(c1(5) == 15 and c1(5) == 20 and c2(1) == 101, "Lexical closures preserve independent upvalues")
+
+// 2. Classes, Constructors (`init`), Methods & `this`
+class Vector2 {
+    fn init(x, y) { this.x = x; this.y = y }
+    fn add(other) { return Vector2(this.x + other.x, this.y + other.y) }
+    fn mag_sq()   { return this.x * this.x + this.y * this.y }
+}
+v = Vector2(3, 4).add(Vector2(3, 4))
+assert(v.x == 6 and v.y == 8 and v.mag_sq() == 100, "Classes, init, methods & this verified")
+
+// 3. break, continue & negative indexing
+acc = 0
+for x in range(10) {
+    if x % 2 == 0 { continue }
+    if x > 7 { break }
+    acc += x // 1 + 3 + 5 + 7 = 16
+}
+assert(acc == 16, "for-in continue + break == 16")
+arr = [10, 20, 30, 40]
+assert(arr[-1] == 40 and arr[-2] == 30, "Negative indexing arr[-1] == 40")
+
+// 4. Persistent Disk Database Round-Trip
+db = db_new()
+db_insert(db, { id: 1, lang: "NEXUS", tier: "v11" })
+assert(db_save(db, "build/v11_persist.nxdb"), "db_save wrote to disk")
+loaded = db_load("build/v11_persist.nxdb")
+assert(len(loaded) == 1 and loaded[0].lang == "NEXUS", "db_load restored persisted records")
+
+// 5. Dynamic Native C / Windows DLL FFI (Zero static bindings!)
+k32 = ffi_load("kernel32.dll")
+crt = ffi_load("msvcrt.dll")
+pid = ffi_call(k32, "GetCurrentProcessId")
+slen = ffi_call(crt, "strlen", "NEXUS-FFI-WORKS")
+assert(pid > 0 and slen == 15, "Dynamic DLL FFI called kernel32 & msvcrt natively!")
+
+// 6. Cyclic Reference Mark-and-Sweep GC Collection
+fn make_cycles() {
+    i = 0
+    while i < 300 {
+        a = []; b = []
+        push(a, b); push(b, a) // A <-> B reference cycle
+        i += 1
+    }
+}
+make_cycles()
+freed = gc_collect()
+print("[PASS] v11 Power Suite: Closures + Classes + break/continue + Disk DB + DLL FFI (PID=" + pid + ", strlen=" + slen + ") + Cyclic GC freed=" + freed)
+gc_stats()

@@ -1,0 +1,200 @@
+// NEXUS v6.0.0 -- Subsystem 23: Bare-Metal Freestanding x86_64 OS Kernel Core (Zero libc, Zero OS)
+// Implements: Multiboot2 Spec v2.0 Header, VGA 80x25 MMIO Driver, 4KB Physical Page Allocator (PMM), Task Scheduler
+
+const MB2_MAGIC: u32    = 0xE85250D6
+const MB2_ARCH: u32     = 0
+const MB2_HDR_LEN: u32  = 24
+const MB2_CHECKSUM: u32 = 0x17ADAF12 // 0xE85250D6 + 0 + 24 + 0x17ADAF12 == 0 (mod 2^32)
+
+const VGA_COLS: usize   = 80
+const VGA_ROWS: usize   = 25
+const PAGE_SIZE: u64    = 4096
+
+struct Multiboot2Header {
+    magic: u32
+    arch: u32
+    header_len: u32
+    checksum: u32
+    end_type: u16
+    end_flags: u16
+    end_size: u32
+}
+
+fn mb2_make_header() -> Multiboot2Header {
+    return Multiboot2Header {
+        magic: MB2_MAGIC,
+        arch: MB2_ARCH,
+        header_len: MB2_HDR_LEN,
+        checksum: MB2_CHECKSUM,
+        end_type: 0,
+        end_flags: 0,
+        end_size: 8
+    }
+}
+
+fn mb2_verify_checksum(h: Multiboot2Header) -> bool {
+    let sum: u32 = h.magic + h.arch + h.header_len + h.checksum
+    return sum == 0
+}
+
+// VGA 80x25 Text-Mode Framebuffer Driver (Hardware MMIO address 0xB8000 on x86)
+struct VgaConsole {
+    buf: ptr<u16>
+    col: usize
+    row: usize
+    attr: u8
+}
+
+impl VgaConsole {
+    fn attach(mmio_addr: ptr<u16>, attr: u8) -> VgaConsole {
+        return VgaConsole { buf: mmio_addr, col: 0, row: 0, attr: attr }
+    }
+
+    fn clear(mut self) {
+        let blank: u16 = ((self.attr as u16) << 8) | 32
+        unsafe {
+            let mut i: usize = 0
+            while i < VGA_COLS * VGA_ROWS {
+                self.buf[i] = blank
+                i += 1
+            }
+        }
+        self.col = 0
+        self.row = 0
+    }
+
+    fn putc(mut self, ch: u8) {
+        if ch == 10 {
+            self.col = 0
+            self.row += 1
+            if self.row >= VGA_ROWS { self.row = 0 }
+            return
+        }
+        let idx: usize = self.row * VGA_COLS + self.col
+        let cell: u16 = ((self.attr as u16) << 8) | (ch as u16)
+        unsafe { self.buf[idx] = cell }
+        self.col += 1
+        if self.col >= VGA_COLS {
+            self.col = 0
+            self.row += 1
+            if self.row >= VGA_ROWS { self.row = 0 }
+        }
+    }
+
+    fn puts(mut self, cstr: ptr<u8>) {
+        unsafe {
+            let mut i: usize = 0
+            while cstr[i] != 0 {
+                self.putc(cstr[i])
+                i += 1
+            }
+        }
+    }
+}
+
+// Physical 4KB Page Frame Bitmap Allocator (Manages 1024 pages = 4 MiB RAM)
+struct PmmAllocator {
+    base_phys: u64
+    bitmap: [u64; 16] // 16 * 64 = 1024 pages
+    used_pages: usize
+}
+
+impl PmmAllocator {
+    fn init(base_phys: u64) -> PmmAllocator {
+        let mut p = PmmAllocator { base_phys: base_phys, bitmap: [], used_pages: 0 }
+        return p
+    }
+
+    fn alloc_page(mut self) -> u64 {
+        let mut w: usize = 0
+        while w < 16 {
+            if self.bitmap[w] != 0xFFFFFFFFFFFFFFFF {
+                let mut b: u64 = 0
+                while b < 64 {
+                    let mask: u64 = (1 as u64) << b
+                    if (self.bitmap[w] & mask) == 0 {
+                        self.bitmap[w] = self.bitmap[w] | mask
+                        self.used_pages += 1
+                        let page_idx: u64 = ((w as u64) * 64) + b
+                        return self.base_phys + page_idx * PAGE_SIZE
+                    }
+                    b += 1
+                }
+            }
+            w += 1
+        }
+        return 0
+    }
+
+    fn free_page(mut self, phys_addr: u64) -> bool {
+        if phys_addr < self.base_phys { return false }
+        let page_idx: u64 = (phys_addr - self.base_phys) / PAGE_SIZE
+        if page_idx >= 1024 { return false }
+        let w: usize = (page_idx / 64) as usize
+        let b: u64 = page_idx % 64
+        let mask: u64 = (1 as u64) << b
+        if (self.bitmap[w] & mask) == 0 { return false }
+        self.bitmap[w] = self.bitmap[w] & (mask ^ 0xFFFFFFFFFFFFFFFF)
+        self.used_pages -= 1
+        return true
+    }
+}
+
+// Kernel Round-Robin Task Scheduler
+const TASK_UNUSED: i32 = 0
+const TASK_READY: i32  = 1
+const TASK_RUNNING: i32 = 2
+
+struct KernelTask {
+    pid: u32
+    state: i32
+    ticks: u64
+    stack_top: u64
+}
+
+struct KernelSched {
+    tasks: [KernelTask; 16]
+    count: usize
+    current: usize
+}
+
+impl KernelSched {
+    fn init() -> KernelSched {
+        let mut z: [KernelSched; 1] = []
+        return z[0]
+    }
+
+    fn spawn(mut self, stack_top: u64) -> u32 {
+        if self.count >= 16 { return 0 }
+        let idx: usize = self.count
+        let pid: u32 = (idx as u32) + 1
+        self.tasks[idx] = KernelTask { pid: pid, state: TASK_READY, ticks: 0, stack_top: stack_top }
+        self.count += 1
+        return pid
+    }
+
+    fn tick(mut self) -> u32 {
+        if self.count == 0 { return 0 }
+        let prev: usize = self.current
+        if self.tasks[prev].state == TASK_RUNNING { self.tasks[prev].state = TASK_READY }
+        let next: usize = (prev + 1) % self.count
+        self.current = next
+        self.tasks[next].state = TASK_RUNNING
+        self.tasks[next].ticks += 1
+        return self.tasks[next].pid
+    }
+}
+
+// Bare-Metal Kernel Entry Point (invoked by bootloader)
+fn nexus_kmain() -> u64 {
+    let hdr = mb2_make_header()
+    if !mb2_verify_checksum(hdr) { return 0 }
+    let mut vga = VgaConsole::attach(null, 0x0F)
+    unsafe { vga.buf = (0xB8000 as usize) as ptr<u16> }
+    vga.clear()
+    vga.puts("NEXUS OS v6.0.0 x86_64 Kernel Booted!\n")
+    let mut pmm = PmmAllocator::init(0x200000)
+    let p0: u64 = pmm.alloc_page()
+    let p1: u64 = pmm.alloc_page()
+    return p0 + p1
+}

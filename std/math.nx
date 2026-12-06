@@ -1,0 +1,133 @@
+// NEXUS v8.0.0 -- Subsystem 9: Scientific & Engineering Mathematics Library (Pure NEXUS, Zero libm)
+const MATH_PI: f64   = 3.14159265358979323846
+const MATH_TAU: f64  = 6.28318530717958647692
+const MATH_HALF_PI: f64 = 1.57079632679489661923
+const MATH_E: f64    = 2.71828182845904523536
+const MATH_LN2: f64  = 0.69314718055994530942
+
+fn math_abs(x: f64) -> f64 { return if x < 0.0 { -x } else { x } }
+fn math_min(a: f64, b: f64) -> f64 { return if a < b { a } else { b } }
+fn math_max(a: f64, b: f64) -> f64 { return if a > b { a } else { b } }
+fn math_clamp(x: f64, lo: f64, hi: f64) -> f64 { return if x < lo { lo } else if x > hi { hi } else { x } }
+fn math_lerp(a: f64, b: f64, t: f64) -> f64 { return a + (b - a) * t }
+
+fn math_floor(x: f64) -> f64 {
+    let i: i64 = x as i64
+    let fi: f64 = i as f64
+    return if x < fi { fi - 1.0 } else { fi }
+}
+
+fn math_ceil(x: f64) -> f64 {
+    let i: i64 = x as i64
+    let fi: f64 = i as f64
+    return if x > fi { fi + 1.0 } else { fi }
+}
+
+fn math_sqrt(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let mut g: f64 = if x < 1.0 { 1.0 } else { x }
+    let mut i: usize = 0
+    while i < 40 { g = 0.5 * (g + x / g); i += 1 }
+    return g
+}
+
+fn math_exp(x: f64) -> f64 {
+    if x > 700.0 { return 100000000000000000000.0 }
+    if x < -700.0 { return 0.0 }
+    let k: i64 = (x / MATH_LN2) as i64
+    let r: f64 = x - (k as f64) * MATH_LN2
+    let mut term: f64 = 1.0
+    let mut sum: f64 = 1.0
+    let mut i: i64 = 1
+    while i < 20 {
+        term = term * r / (i as f64)
+        sum += term
+        i += 1
+    }
+    let mut scale: f64 = 1.0
+    if k > 0 {
+        let mut j: i64 = 0
+        while j < k { scale = scale * 2.0; j += 1 }
+    } else if k < 0 {
+        let mut j: i64 = 0
+        while j < -k { scale = scale * 0.5; j += 1 }
+    }
+    return sum * scale
+}
+
+fn math_ln(x: f64) -> f64 {
+    if x <= 0.0 { return -1000000000.0 }
+    let mut v: f64 = x
+    let mut k: i64 = 0
+    while v >= 2.0 { v = v * 0.5; k += 1 }
+    while v < 0.5  { v = v * 2.0; k -= 1 }
+    // atanh series: ln(v) = 2 * (u + u^3/3 + u^5/5 + ...), u = (v-1)/(v+1)
+    let u: f64 = (v - 1.0) / (v + 1.0)
+    let u2: f64 = u * u
+    let mut pow_u: f64 = u
+    let mut sum: f64 = 0.0
+    let mut i: i64 = 1
+    while i < 35 {
+        sum += pow_u / (i as f64)
+        pow_u = pow_u * u2
+        i += 2
+    }
+    return 2.0 * sum + (k as f64) * MATH_LN2
+}
+
+fn math_pow(base: f64, exp: f64) -> f64 {
+    if exp == 0.0 { return 1.0 }
+    if base == 0.0 { return 0.0 }
+    return math_exp(exp * math_ln(base))
+}
+
+fn math_sin(x: f64) -> f64 {
+    let k: f64 = math_floor((x + MATH_PI) / MATH_TAU)
+    let mut r: f64 = x - k * MATH_TAU
+    if r > MATH_HALF_PI { r = MATH_PI - r }
+    else if r < -MATH_HALF_PI { r = -MATH_PI - r }
+    let r2: f64 = r * r
+    let mut term: f64 = r
+    let mut sum: f64 = r
+    let mut i: i64 = 1
+    while i <= 9 {
+        term = -term * r2 / (((2 * i) * (2 * i + 1)) as f64)
+        sum += term
+        i += 1
+    }
+    return sum
+}
+
+fn math_cos(x: f64) -> f64 { return math_sin(x + MATH_HALF_PI) }
+
+fn math_tan(x: f64) -> f64 {
+    let c: f64 = math_cos(x)
+    return if math_abs(c) < 0.000000000001 { 0.0 } else { math_sin(x) / c }
+}
+
+fn math_atan_unit(z: f64) -> f64 {
+    // Accurate on |z| <= 1 using identity reduction: atan(z) = 2 * atan(z / (1 + sqrt(1 + z^2)))
+    let t: f64 = z / (1.0 + math_sqrt(1.0 + z * z))
+    let t2: f64 = t * t
+    let mut term: f64 = t
+    let mut sum: f64 = t
+    let mut i: i64 = 1
+    while i <= 11 {
+        term = -term * t2
+        sum += term / ((2 * i + 1) as f64)
+        i += 1
+    }
+    return 2.0 * sum
+}
+
+fn math_atan(x: f64) -> f64 {
+    if x > 1.0  { return MATH_HALF_PI - math_atan_unit(1.0 / x) }
+    if x < -1.0 { return -MATH_HALF_PI - math_atan_unit(1.0 / x) }
+    return math_atan_unit(x)
+}
+
+fn math_atan2(y: f64, x: f64) -> f64 {
+    if x > 0.0 { return math_atan(y / x) }
+    if x < 0.0 { return if y >= 0.0 { math_atan(y / x) + MATH_PI } else { math_atan(y / x) - MATH_PI } }
+    return if y > 0.0 { MATH_HALF_PI } else if y < 0.0 { -MATH_HALF_PI } else { 0.0 }
+}

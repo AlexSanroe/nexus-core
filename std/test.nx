@@ -1,0 +1,44 @@
+// NEXUS Standard Library: Built-In Test Assertions
+import "std/str"
+
+extern "C" {
+    fn exit(code: i32) -> void
+}
+
+fn assert_true(cond: bool, msg: ptr<u8>) {
+    if !cond {
+        unsafe {
+            printf("  [ASSERT FAIL] %s\n", msg)
+            exit(1)
+        }
+    }
+}
+
+fn assert_eq_i64(actual: i64, expected: i64, msg: ptr<u8>) {
+    if actual != expected {
+        unsafe {
+            printf("  [ASSERT FAIL] %s (got %lld, expected %lld)\n", msg, actual, expected)
+            exit(1)
+        }
+    }
+}
+
+fn assert_eq_u64(actual: u64, expected: u64, msg: ptr<u8>) {
+    if actual != expected {
+        unsafe {
+            printf("  [ASSERT FAIL] %s (got %llu, expected %llu)\n", msg, actual, expected)
+            exit(1)
+        }
+    }
+}
+
+fn assert_near_f64(actual: f64, expected: f64, eps: f64, msg: ptr<u8>) {
+    let mut diff: f64 = actual - expected
+    if diff < 0.0 { diff = -diff }
+    if diff > eps {
+        unsafe {
+            printf("  [ASSERT FAIL] %s (got %.6f, expected %.6f)\n", msg, actual, expected)
+            exit(1)
+        }
+    }
+}

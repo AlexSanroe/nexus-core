@@ -1,0 +1,65 @@
+import "std/mem"
+import "std/str"
+import "std/net"
+import "std/http"
+import "std/json"
+import "std/thread"
+import "std/test"
+
+extern "kernel32" {
+    fn Sleep(ms: u32) -> void
+}
+
+fn api_server(arg: ptr<void>) -> u32 {
+    let mut srv: u64 = 0
+    unsafe { srv = arg as u64 }
+    let cli = net_accept(srv)
+    if cli == INVALID_SOCK { return 1 }
+    defer net_close(cli)
+
+    let mut arena = arena_new(8192)
+    defer arena_free(&arena)
+
+    let mut buf: [u8; 1024] = []
+    let n = net_recv_buf(cli, &buf[0], 1023)
+    if n <= 0 { return 1 }
+    unsafe { buf[n as usize] = 0 }
+    let req = http_parse_request(Str::from_cstr(&buf[0]))
+    if http_route(req, Str::from_cstr("GET"), Str::from_cstr("/api/v1/status")) {
+        http_send_json(cli, &arena, 200, Str::from_cstr("OK"),
+                       Str::from_cstr("{\"engine\":\"NEXUS\",\"status\":\"ready\",\"code\":200}"))
+    } else {
+        http_send_text(cli, &arena, 404, Str::from_cstr("Not Found"), Str::from_cstr("nope"))
+    }
+    return 0
+}
+
+fn main() -> i32 {
+    assert_true(net_init(), "net_init")
+    defer net_cleanup()
+
+    let port: u16 = 18852
+    let srv = net_tcp_listen(port)
+    assert_true(srv != INVALID_SOCK, "listen")
+    defer net_close(srv)
+
+    let mut th: ptr<void> = null
+    unsafe {
+        th = thread_spawn(api_server, srv as ptr<void>)
+        Sleep(35)
+    }
+
+    let mut arena = arena_new(8192)
+    defer arena_free(&arena)
+    let raw = http_get_localhost(&arena, port, Str::from_cstr("/api/v1/status"))
+    thread_join(th)
+
+    let body = http_response_body(raw)
+    let mut jpool = JsonPool::new(16384)
+    defer jpool.free()
+    let doc = json_parse(&jpool, body)
+    assert_true(doc.get(Str::from_cstr("engine")).as_str().eq(Str::from_cstr("NEXUS")), "HTTP+JSON engine")
+    assert_true(doc.get(Str::from_cstr("status")).as_str().eq(Str::from_cstr("ready")), "HTTP+JSON status")
+    assert_eq_i64(doc.get(Str::from_cstr("code")).as_i64(), 200, "HTTP+JSON code")
+    return 0
+}

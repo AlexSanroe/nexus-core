@@ -1,0 +1,118 @@
+// NEXUS 0.8.2 -- Enum/Match + Native File I/O (std/fs) + Multi-Threaded Native HTTP Server (std/net)
+import "std/mem"
+import "std/str"
+import "std/fs"
+import "std/net"
+import "std/thread"
+
+extern "kernel32" {
+    fn Sleep(ms: u32) -> void
+}
+
+enum HttpStatus {
+    Ok = 200
+    NotFound = 404
+    ServerError = 500
+}
+
+fn status_label(code: HttpStatus) -> ptr<u8> {
+    match code {
+        HttpStatus::Ok => return "200 OK"
+        HttpStatus::NotFound => return "404 Not Found"
+        HttpStatus::ServerError => return "500 Internal Server Error"
+        _ => return "Unknown"
+    }
+}
+
+fn http_server_worker(arg: ptr<void>) -> u32 {
+    let mut srv: u64 = 0
+    unsafe { srv = arg as u64 }
+    let cli = net_accept(srv)
+    if cli == INVALID_SOCK { return 1 }
+    defer net_close(cli)
+
+    let mut req_buf: [u8; 1024] = []
+    let n = net_recv_buf(cli, &req_buf[0], 1024)
+    if n > 0 {
+        let req = Str::from_cstr(&req_buf[0])
+        let mut status: HttpStatus = HttpStatus::NotFound
+        if req.starts_with(Str::from_cstr("GET /status")) {
+            status = HttpStatus::Ok
+        }
+
+        let mut arena = arena_new(2048)
+        defer arena_free(&arena)
+        let mut sb = StrBuilder::in_arena(&arena, 1024)
+        sb.push_cstr("HTTP/1.1 ")
+        sb.push_cstr(status_label(status))
+        sb.push_cstr("\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nNEXUS 0.8.2 Native TCP/HTTP Server Live!")
+        net_send_str(cli, sb.as_str())
+    }
+    return 0
+}
+
+fn main() -> i32 {
+    // 1. Enum + Match
+    let s1: HttpStatus = HttpStatus::Ok
+    let s2: HttpStatus = HttpStatus::NotFound
+    unsafe {
+        printf("=== [1/3] Enum + Match ===\n")
+        printf("  HttpStatus::Ok (%d) -> %s\n", s1, status_label(s1))
+        printf("  HttpStatus::NotFound (%d) -> %s\n\n", s2, status_label(s2))
+    }
+
+    // 2. Native File I/O (std/fs) backed by Deterministic Arena
+    let mut arena = arena_new(8192)
+    defer arena_free(&arena)
+
+    let payload = Str::from_cstr("NEXUS 0.8.2 Native File I/O Verified -- Zero GC, Pure C ABI!")
+    let ok_write = fs_write_file("build\\nx_fs_test.txt", payload)
+    let read_back = fs_read_file(&arena, "build\\nx_fs_test.txt")
+    let matched = payload.eq(read_back)
+    unsafe {
+        printf("=== [2/3] Native File I/O (std/fs) ===\n")
+        printf("  write=%d | exists=%d | bytes=%llu | exact_match=%d\n  content: ",
+               ok_write as i32, fs_exists("build\\nx_fs_test.txt") as i32,
+               read_back.len() as u64, matched as i32)
+    }
+    read_back.println()
+
+    // 3. Native Winsock2 HTTP Server + Client across OS Threads
+    if !net_init() {
+        unsafe { printf("WSAStartup failed\n") }
+        return 1
+    }
+    defer net_cleanup()
+
+    let port: u16 = 18842
+    let srv = net_tcp_listen(port)
+    if srv == INVALID_SOCK {
+        unsafe { printf("Failed to listen on port %u\n", port as u32) }
+        return 1
+    }
+    defer net_close(srv)
+
+    let mut th: ptr<void> = null
+    unsafe {
+        th = thread_spawn(http_server_worker, srv as ptr<void>)
+        Sleep(40)
+    }
+
+    let cli = net_tcp_connect_localhost(port)
+    if cli == INVALID_SOCK {
+        unsafe { printf("Client connect failed\n") }
+        return 1
+    }
+    defer net_close(cli)
+
+    net_send_str(cli, Str::from_cstr("GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+    let mut resp_buf: [u8; 1024] = []
+    let rn = net_recv_buf(cli, &resp_buf[0], 1024)
+    thread_join(th)
+
+    unsafe {
+        printf("\n=== [3/3] Native Multi-Threaded TCP/HTTP (std/net + std/thread) ===\n")
+        printf("  Received %d bytes from 127.0.0.1:%u:\n%s\n", rn, port as u32, &resp_buf[0])
+    }
+    return 0
+}

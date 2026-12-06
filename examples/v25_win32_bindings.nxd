@@ -1,0 +1,11 @@
+// Auto-generated NEXUS v25.0.0 C-Header FFI Bindings from build\v25_win32_c.h
+// Target Native Library: kernel32.dll (1 functions bound)
+
+_LIB = ffi_open_lib("kernel32.dll")
+assert(_LIB > 0, "Failed to open native library: kernel32.dll")
+
+// C signature: unsigned int GetCurrentProcessId(void)
+fn GetCurrentProcessId() {
+    return ffi_invoke(_LIB, "GetCurrentProcessId", "i")
+}
+

@@ -1,0 +1,8 @@
+show "Hello World from NEXUS Simple!"
+set total = 0
+set tag = "Loop sum verified:"
+repeat 5:
+    total += 10
+if total == 50:
+    show tag
+    show total

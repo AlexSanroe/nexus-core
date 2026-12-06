@@ -1,0 +1,40 @@
+import "std/intmap"
+import "std/test"
+
+fn main() -> i32 {
+    let mut m = IntMap<i64>::new(8)
+    defer m.free()
+
+    for i in 0..500 {
+        m.set(i * 17, i * i)
+    }
+    assert_eq_u64(m.count() as u64, 500, "IntMap 500 inserts")
+    assert_true(m.has(170), "IntMap has(170)")
+    assert_eq_i64(m.get(170, -1), 100, "IntMap get(170) == 100")
+    assert_eq_i64(m.get(999999, -42), -42, "IntMap missing fallback")
+
+    // Update existing key
+    m.set(170, 7777)
+    assert_eq_i64(m.get(170, -1), 7777, "IntMap overwrite")
+    assert_eq_u64(m.count() as u64, 500, "IntMap count unchanged after overwrite")
+
+    // Delete 200 keys + verify tombstones & re-insert
+    for i in 0..200 {
+        assert_true(m.remove(i * 17), "IntMap remove")
+    }
+    assert_eq_u64(m.count() as u64, 300, "IntMap count after 200 removes")
+    assert_true(!m.has(170), "IntMap removed key absent")
+    assert_eq_i64(m.get(400 * 17, -1), 160000, "IntMap surviving key intact")
+
+    m.set(170, 8888)
+    assert_eq_i64(m.get(170, -1), 8888, "IntMap tombstone reuse")
+    assert_eq_u64(m.count() as u64, 301, "IntMap count after reinsert")
+
+    // Second monomorphization: IntMap<f64>
+    let mut mf = IntMap<f64>::new(4)
+    defer mf.free()
+    mf.set(1, 3.14159)
+    mf.set(2, 2.71828)
+    assert_near_f64(mf.get(1, 0.0) + mf.get(2, 0.0), 5.85987, 0.0001, "IntMap<f64> values")
+    return 0
+}

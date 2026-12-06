@@ -1,0 +1,36 @@
+import "std/mem"
+import "std/str"
+import "std/gc"
+import "std/test"
+
+fn main() -> i32 {
+    let mut gc = GcHeap::new_with_threshold(12)
+    let a = gc.new_str(Str::from_cstr("NEXUS "))
+    let r0 = gc.push_root(a)
+    let b = gc.dyn_add(a, GcVal::int_v(10))
+    gc.set_root(r0, b)
+    assert_true(gc.as_str(b).eq(Str::from_cstr("NEXUS 10")), "Dynamic string + int concatenation")
+
+    let user = gc.new_map(); let r_user = gc.push_root(user)
+    gc.map_set(user, Str::from_cstr("name"), gc.new_str(Str::from_cstr("Builder")))
+    let tags = gc.new_list(); gc.map_set(user, Str::from_cstr("tags"), tags)
+    gc.list_push(tags, gc.new_str(Str::from_cstr("AI")))
+    gc.list_push(tags, gc.new_str(Str::from_cstr("OS")))
+
+    let mut i: i64 = 0
+    while i < 60 { let tmp = gc.new_str(Str::from_cstr("transient_garbage")); i += 1 }
+    assert_true(gc.collections >= 1 && gc.freed_total >= 30, "Automatic threshold Mark-and-Sweep GC freed unreachable garbage")
+    assert_true(gc.as_str(gc.map_get(gc.get_root(r_user), Str::from_cstr("name"))).eq(Str::from_cstr("Builder")), "Rooted map survived GC")
+
+    // Cyclic reference collection (A <-> B)
+    let sr = gc.root_count()
+    let cyc_a = gc.new_list(); gc.push_root(cyc_a)
+    let cyc_b = gc.new_list(); gc.push_root(cyc_b)
+    gc.list_push(cyc_a, cyc_b); gc.list_push(cyc_b, cyc_a)
+    gc.pop_roots(sr)
+    assert_true(gc.collect() >= 2, "Mark-and-Sweep GC collected cyclic reference A <-> B")
+
+    gc.pop_roots(0); gc.collect()
+    assert_eq_u64(gc.live_count as u64, 0, "Full Mark-and-Sweep reclaimed 100% of unrooted objects")
+    return 0
+}

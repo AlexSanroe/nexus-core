@@ -1,0 +1,23 @@
+fn fib(n: i64) -> i64 {
+    if n <= 1 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn sum_to(limit: i64) -> i64 {
+    let mut s: i64 = 0
+    let mut i: i64 = 1
+    while i <= limit {
+        s = s + i
+        i = i + 1
+    }
+    return s
+}
+
+fn main() -> i32 {
+    // fib(10) = 55, sum_to(10) = 55 -> (55 + 55) / 2 = 55
+    let a: i64 = fib(10)
+    let b: i64 = sum_to(10)
+    return (a + b) / 2
+}

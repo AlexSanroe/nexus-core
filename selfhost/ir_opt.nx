@@ -1,0 +1,2718 @@
+// NEXUS Self-Hosted Compiler -- Advanced Batch 4 Optimizer & Linear-Scan Register Allocator
+// Implements: Dominator Tree, SSA Mem2Reg + Out-of-SSA Cycle-Breaking Copies,
+// Copy Propagation, Mem-Forwarding/DSE, Algebraic/CSE, Strength Reduction,
+// Constant/Branch Folding, LICM, Devirtualization, Small-Function Inlining, and Linear Scan Regalloc.
+import "ir.nx"
+
+// ---------------- Helper Predicates & Flat-Arena Relocator ----------------
+
+fn sho_is_agg(a: ptr<AstArena>, tid: i32) -> bool {
+    if tid < 0 { return false }
+    unsafe {
+        let k = a.stypes.get(tid as usize).kind
+        return k == TY_STRUCT || k == TY_SLICE || k == TY_ARRAY
+    }
+}
+
+fn sho_is_pure(op: i32) -> bool {
+    return op == IR_CONST_INT || op == IR_CONST_FLOAT || op == IR_CONST_BOOL || op == IR_CONST_NULL ||
+           op == IR_CONST_STR || op == IR_FN_ADDR || op == IR_GLOBAL_ADDR ||
+           op == IR_FIELD_PTR || op == IR_INDEX_PTR ||
+           op == IR_ADD || op == IR_SUB || op == IR_MUL ||
+           op == IR_BIT_AND || op == IR_BIT_OR || op == IR_BIT_XOR || op == IR_BIT_NOT ||
+           op == IR_SHL || op == IR_SHR || op == IR_NEG || op == IR_NOT || op == IR_COPY ||
+           op == IR_EQ || op == IR_NEQ || op == IR_LT || op == IR_LTE || op == IR_GT || op == IR_GTE ||
+           op == IR_CAST
+}
+
+fn sho_is_licm_safe(op: i32) -> bool {
+    return sho_is_pure(op)
+}
+
+fn sho_is_cse_eligible(op: i32) -> bool {
+    return op == IR_FIELD_PTR || op == IR_INDEX_PTR ||
+           op == IR_ADD || op == IR_SUB || op == IR_MUL ||
+           op == IR_BIT_AND || op == IR_BIT_OR || op == IR_BIT_XOR || op == IR_BIT_NOT ||
+           op == IR_SHL || op == IR_SHR || op == IR_NEG || op == IR_NOT ||
+           op == IR_EQ || op == IR_NEQ || op == IR_LT || op == IR_LTE || op == IR_GT || op == IR_GTE ||
+           op == IR_CAST
+}
+
+fn sho_is_commutative(op: i32) -> bool {
+    return op == IR_ADD || op == IR_MUL || op == IR_BIT_AND || op == IR_BIT_OR || op == IR_BIT_XOR ||
+           op == IR_EQ || op == IR_NEQ
+}
+
+fn sho_is_term(op: i32) -> bool {
+    return op == IR_BR || op == IR_CONDBR || op == IR_RET
+}
+
+fn sho_resolve_alias(alias: ptr<Vec<i32>>, r_in: i32) -> i32 {
+    let mut r = r_in
+    let mut guard: i32 = 0
+    unsafe {
+        let lim: i32 = alias.count() as i32
+        while r >= 0 && r < lim && guard < 64 {
+            let nxt = alias.get(r as usize)
+            if nxt == r { break }
+            r = nxt
+            guard += 1
+        }
+    }
+    return r
+}
+
+fn sho_type_bits(a: ptr<AstArena>, tid: i32) -> i32 {
+    if tid < 0 { return 64 }
+    unsafe {
+        let k = a.stypes.get(tid as usize).kind
+        if k == TY_I8 || k == TY_U8   { return 8 }
+        if k == TY_I16 || k == TY_U16 { return 16 }
+        if k == TY_I32 || k == TY_U32 { return 32 }
+    }
+    return 64
+}
+
+fn sho_pow2_shift(v: i64, max_bits: i32) -> i32 {
+    if v <= 0 { return -1 }
+    let u: u64 = v as u64
+    if (u & (u - 1)) != 0 { return -1 }
+    let mut sh: i32 = 0
+    while (u >> (sh as u64)) > 1 { sh += 1 }
+    if sh >= 1 && sh < max_bits { return sh }
+    return -1
+}
+
+fn sho_trunc_int(v: i64, a: ptr<AstArena>, tid: i32) -> i64 {
+    if tid < 0 { return v }
+    unsafe {
+        let k = a.stypes.get(tid as usize).kind
+        if k == TY_I8  { return (v as i8) as i64 }
+        if k == TY_U8  { return (v as u8) as i64 }
+        if k == TY_I16 { return (v as i16) as i64 }
+        if k == TY_U16 { return (v as u16) as i64 }
+        if k == TY_I32 { return (v as i32) as i64 }
+        if k == TY_U32 { return (v as u32) as i64 }
+    }
+    return v
+}
+
+fn sho_ensure_bb_tail(im: ptr<IrModule>, fi: usize) {
+    unsafe {
+        let st = im.funcs.data[fi].bb_start
+        let cnt = im.funcs.data[fi].bb_count
+        if (st + cnt) as usize == im.blocks.count() { return }
+        let nst: i32 = im.blocks.count() as i32
+        let mut i: i32 = 0
+        while i < cnt {
+            im.blocks.push(im.blocks.get((st + i) as usize))
+            i += 1
+        }
+        im.funcs.data[fi].bb_start = nst
+    }
+}
+
+fn sho_ensure_reg_tail(im: ptr<IrModule>, fi: usize) {
+    unsafe {
+        let st = im.funcs.data[fi].reg_start
+        let cnt = im.funcs.data[fi].reg_count
+        if (st + cnt) as usize == im.reg_types.count() { return }
+        let nst: i32 = im.reg_types.count() as i32
+        let mut i: i32 = 0
+        while i < cnt {
+            im.reg_types.push(im.reg_types.get((st + i) as usize))
+            i += 1
+        }
+        im.funcs.data[fi].reg_start = nst
+    }
+}
+
+fn sho_alloc_reg(im: ptr<IrModule>, fi: usize, ty: i32) -> i32 {
+    sho_ensure_reg_tail(im, fi)
+    unsafe {
+        let r = im.funcs.data[fi].reg_count
+        im.funcs.data[fi].reg_count += 1
+        im.reg_types.push(ty)
+        return r
+    }
+}
+
+fn sho_append_bb(im: ptr<IrModule>, fi: usize) -> i32 {
+    sho_ensure_bb_tail(im, fi)
+    unsafe {
+        let id = im.funcs.data[fi].bb_count
+        im.funcs.data[fi].bb_count += 1
+        im.blocks.push(IrBlock { id: id, head: -1, tail: -1, count: 0, dead: false })
+        return id
+    }
+}
+
+fn sho_blk_push(im: ptr<IrModule>, fi: usize, bb_id: i32, inst_in: IrInst) {
+    unsafe {
+        let mut ins = inst_in
+        ins.next_in_blk = -1
+        let idx: i32 = im.insts.count() as i32
+        im.insts.push(ins)
+        let gi = (im.funcs.data[fi].bb_start + bb_id) as usize
+        let tail = im.blocks.data[gi].tail
+        if im.blocks.data[gi].head < 0 {
+            im.blocks.data[gi].head = idx
+            im.blocks.data[gi].tail = idx
+        } else {
+            im.insts.data[tail as usize].next_in_blk = idx
+            im.blocks.data[gi].tail = idx
+        }
+        im.blocks.data[gi].count += 1
+    }
+}
+
+fn sho_blk_insert_before_term(im: ptr<IrModule>, fi: usize, bb_id: i32, inst_in: IrInst) {
+    unsafe {
+        let gi = (im.funcs.data[fi].bb_start + bb_id) as usize
+        let mut prev: i32 = -1
+        let mut last_live_prev: i32 = -1
+        let mut last_live: i32 = -1
+        let mut cur = im.blocks.data[gi].head
+        while cur >= 0 {
+            if !im.insts.data[cur as usize].dead {
+                last_live_prev = prev
+                last_live = cur
+            }
+            prev = cur
+            cur = im.insts.data[cur as usize].next_in_blk
+        }
+        if last_live >= 0 && sho_is_term(im.insts.data[last_live as usize].op) {
+            let mut ins = inst_in
+            ins.next_in_blk = last_live
+            let idx: i32 = im.insts.count() as i32
+            im.insts.push(ins)
+            if last_live_prev < 0 {
+                im.blocks.data[gi].head = idx
+            } else {
+                im.insts.data[last_live_prev as usize].next_in_blk = idx
+            }
+            im.blocks.data[gi].count += 1
+        } else {
+            sho_blk_push(im, fi, bb_id, inst_in)
+        }
+    }
+}
+
+fn sho_blk_redirect(im: ptr<IrModule>, fi: usize, bb_id: i32, old_bb: i32, new_bb: i32) {
+    unsafe {
+        let gi = (im.funcs.data[fi].bb_start + bb_id) as usize
+        let mut last_live: i32 = -1
+        let mut cur = im.blocks.data[gi].head
+        while cur >= 0 {
+            if !im.insts.data[cur as usize].dead { last_live = cur }
+            cur = im.insts.data[cur as usize].next_in_blk
+        }
+        if last_live < 0 { return }
+        let op = im.insts.data[last_live as usize].op
+        if op == IR_BR {
+            if im.insts.data[last_live as usize].true_bb == old_bb {
+                im.insts.data[last_live as usize].true_bb = new_bb
+            }
+        } else if op == IR_CONDBR {
+            if im.insts.data[last_live as usize].true_bb == old_bb {
+                im.insts.data[last_live as usize].true_bb = new_bb
+            }
+            if im.insts.data[last_live as usize].false_bb == old_bb {
+                im.insts.data[last_live as usize].false_bb = new_bb
+            }
+        }
+    }
+}
+
+fn sho_blk_succs(im: ptr<IrModule>, fi: usize, bb_id: i32, s0: ptr<i32>, s1: ptr<i32>) -> i32 {
+    unsafe {
+        let gi = (im.funcs.data[fi].bb_start + bb_id) as usize
+        let mut last_live: i32 = -1
+        let mut cur = im.blocks.data[gi].head
+        while cur >= 0 {
+            if !im.insts.data[cur as usize].dead { last_live = cur }
+            cur = im.insts.data[cur as usize].next_in_blk
+        }
+        if last_live < 0 { return 0 }
+        let ins = im.insts.data[last_live as usize]
+        if ins.op == IR_BR && ins.true_bb >= 0 {
+            *s0 = ins.true_bb
+            return 1
+        }
+        if ins.op == IR_CONDBR {
+            let mut n: i32 = 0
+            if ins.true_bb >= 0 { *s0 = ins.true_bb; n += 1 }
+            if ins.false_bb >= 0 && ins.false_bb != ins.true_bb {
+                if n == 0 { *s0 = ins.false_bb } else { *s1 = ins.false_bb }
+                n += 1
+            }
+            return n
+        }
+    }
+    return 0
+}
+
+fn sho_rewrite_aliases(im: ptr<IrModule>, fi: usize, alias: ptr<Vec<i32>>) -> bool {
+    let mut changed: bool = false
+    unsafe {
+        let fn_d = im.funcs.get(fi)
+        let mut bi: i32 = 0
+        while bi < fn_d.bb_count {
+            let gi = (fn_d.bb_start + bi) as usize
+            if im.blocks.data[gi].dead { bi += 1; continue }
+            let mut cur = im.blocks.data[gi].head
+            while cur >= 0 {
+                if !im.insts.data[cur as usize].dead {
+                    let s1 = im.insts.data[cur as usize].src1
+                    if s1 >= 0 {
+                        let nr = sho_resolve_alias(alias, s1)
+                        if nr != s1 { im.insts.data[cur as usize].src1 = nr; changed = true }
+                    }
+                    let s2 = im.insts.data[cur as usize].src2
+                    if s2 >= 0 {
+                        let nr = sho_resolve_alias(alias, s2)
+                        if nr != s2 { im.insts.data[cur as usize].src2 = nr; changed = true }
+                    }
+                    let op = im.insts.data[cur as usize].op
+                    if op == IR_CALL || op == IR_CALL_INDIRECT {
+                        let ast = im.insts.data[cur as usize].arg_start
+                        let ac = im.insts.data[cur as usize].arg_count
+                        let mut a: i32 = 0
+                        while a < ac {
+                            let ar = im.call_args.get((ast + a) as usize)
+                            if ar >= 0 {
+                                let nr = sho_resolve_alias(alias, ar)
+                                if nr != ar { im.call_args.set((ast + a) as usize, nr); changed = true }
+                            }
+                            a += 1
+                        }
+                    }
+                }
+                cur = im.insts.data[cur as usize].next_in_blk
+            }
+            bi += 1
+        }
+    }
+    return changed
+}
+
+// ---------------- Dominator Tree & CFG Construction ----------------
+
+struct ShOptCfg {
+    nblk: i32
+    idom: Vec<i32>
+    rpo_num: Vec<i32>
+    rpo_list: Vec<i32>
+    pred_head: Vec<i32>
+    pred_val: Vec<i32>
+    pred_next: Vec<i32>
+    pred_cnt: Vec<i32>
+}
+
+fn sho_cfg_free(cfg: ptr<ShOptCfg>) {
+    unsafe {
+        cfg.idom.free(); cfg.rpo_num.free(); cfg.rpo_list.free()
+        cfg.pred_head.free(); cfg.pred_val.free(); cfg.pred_next.free(); cfg.pred_cnt.free()
+    }
+}
+
+fn sho_cfg_dfs(im: ptr<IrModule>, fi: usize, b: i32, vis: ptr<Vec<bool>>, post: ptr<Vec<i32>>) {
+    unsafe {
+        let fn_d = im.funcs.get(fi)
+        if b < 0 || b >= fn_d.bb_count || vis.get(b as usize) { return }
+        if im.blocks.get((fn_d.bb_start + b) as usize).dead { return }
+        vis.set(b as usize, true)
+        let mut s0: i32 = -1
+        let mut s1: i32 = -1
+        let sc = sho_blk_succs(im, fi, b, &s0, &s1)
+        if sc >= 1 { sho_cfg_dfs(im, fi, s0, vis, post) }
+        if sc >= 2 { sho_cfg_dfs(im, fi, s1, vis, post) }
+        post.push(b)
+    }
+}
+
+fn sho_dominates(idom: ptr<Vec<i32>>, a: i32, b_in: i32) -> bool {
+    let mut b = b_in
+    let mut guard: i32 = 0
+    unsafe {
+        while b >= 0 && guard < 4096 {
+            if b == a { return true }
+            let ib = idom.get(b as usize)
+            if ib == b { break }
+            b = ib
+            guard += 1
+        }
+    }
+    return false
+}
+
+fn sho_intersect(idom: ptr<Vec<i32>>, rpo_num: ptr<Vec<i32>>, b1: i32, b2: i32) -> i32 {
+    let mut f1 = b1
+    let mut f2 = b2
+    let mut guard: i32 = 0
+    unsafe {
+        while f1 != f2 && guard < 4096 {
+            while rpo_num.get(f1 as usize) > rpo_num.get(f2 as usize) {
+                let n1 = idom.get(f1 as usize)
+                if n1 < 0 || n1 == f1 { return 0 }
+                f1 = n1
+            }
+            while rpo_num.get(f2 as usize) > rpo_num.get(f1 as usize) {
+                let n2 = idom.get(f2 as usize)
+                if n2 < 0 || n2 == f2 { return 0 }
+                f2 = n2
+            }
+            guard += 1
+        }
+    }
+    return f1
+}
+
+fn sho_cfg_add_pred(cfg: ptr<ShOptCfg>, s: i32, p: i32) {
+    unsafe {
+        let mut cur = cfg.pred_head.get(s as usize)
+        while cur >= 0 {
+            if cfg.pred_val.get(cur as usize) == p { return }
+            cur = cfg.pred_next.get(cur as usize)
+        }
+        let eid: i32 = cfg.pred_val.count() as i32
+        cfg.pred_val.push(p)
+        cfg.pred_next.push(cfg.pred_head.get(s as usize))
+        cfg.pred_head.set(s as usize, eid)
+        cfg.pred_cnt.set(s as usize, cfg.pred_cnt.get(s as usize) + 1)
+    }
+}
+
+fn sho_cfg_build(im: ptr<IrModule>, fi: usize) -> ShOptCfg {
+    unsafe {
+        let n = im.funcs.get(fi).bb_count
+        let mut cfg = ShOptCfg {
+            nblk: n,
+            idom: Vec<i32>::new((n as usize) + 4),
+            rpo_num: Vec<i32>::new((n as usize) + 4),
+            rpo_list: Vec<i32>::new((n as usize) + 4),
+            pred_head: Vec<i32>::new((n as usize) + 4),
+            pred_val: Vec<i32>::new((n as usize) * 2 + 8),
+            pred_next: Vec<i32>::new((n as usize) * 2 + 8),
+            pred_cnt: Vec<i32>::new((n as usize) + 4)
+        }
+        let mut vis = Vec<bool>::new((n as usize) + 4)
+        let mut post = Vec<i32>::new((n as usize) + 4)
+        let mut i: i32 = 0
+        while i < n {
+            cfg.idom.push(-1); cfg.rpo_num.push(-1); cfg.pred_head.push(-1); cfg.pred_cnt.push(0); vis.push(false)
+            i += 1
+        }
+        sho_cfg_dfs(im, fi, 0, &vis, &post)
+        let pcnt: i32 = post.count() as i32
+        i = 0
+        while i < pcnt {
+            let b = post.get((pcnt - 1 - i) as usize)
+            cfg.rpo_list.push(b)
+            cfg.rpo_num.set(b as usize, i)
+            i += 1
+        }
+        vis.free(); post.free()
+
+        i = 0
+        while i < pcnt {
+            let b = cfg.rpo_list.get(i as usize)
+            let mut s0: i32 = -1
+            let mut s1: i32 = -1
+            let sc = sho_blk_succs(im, fi, b, &s0, &s1)
+            if sc >= 1 && cfg.rpo_num.get(s0 as usize) >= 0 { sho_cfg_add_pred(&cfg, s0, b) }
+            if sc >= 2 && cfg.rpo_num.get(s1 as usize) >= 0 { sho_cfg_add_pred(&cfg, s1, b) }
+            i += 1
+        }
+
+        if n > 0 {
+            cfg.idom.set(0, 0)
+            let mut ch: bool = true
+            while ch {
+                ch = false
+                i = 1
+                while i < pcnt {
+                    let b = cfg.rpo_list.get(i as usize)
+                    let mut new_idom: i32 = -1
+                    let mut pe = cfg.pred_head.get(b as usize)
+                    while pe >= 0 {
+                        let pr = cfg.pred_val.get(pe as usize)
+                        if cfg.idom.get(pr as usize) >= 0 {
+                            if new_idom < 0 { new_idom = pr }
+                            else { new_idom = sho_intersect(&cfg.idom, &cfg.rpo_num, pr, new_idom) }
+                        }
+                        pe = cfg.pred_next.get(pe as usize)
+                    }
+                    if new_idom >= 0 && cfg.idom.get(b as usize) != new_idom {
+                        cfg.idom.set(b as usize, new_idom)
+                        ch = true
+                    }
+                    i += 1
+                }
+            }
+        }
+        return cfg
+    }
+}
+
+// ---------------- Pass 1: DCE & Unreachable Block Pruning ----------------
+
+fn sho_pass_dce_and_prune(im: ptr<IrModule>, fi: usize) -> bool {
+    unsafe {
+        let fn_d = im.funcs.get(fi)
+        if fn_d.bb_count <= 0 { return false }
+        let n = fn_d.bb_count
+        let mut changed: bool = false
+
+        let mut reach = Vec<bool>::new((n as usize) + 4)
+        let mut stk = Vec<i32>::new((n as usize) + 4)
+        let mut i: i32 = 0
+        while i < n { reach.push(false); i += 1 }
+        reach.set(0, true); stk.push(0)
+
+        while stk.count() > 0 {
+            let id = stk.pop()
+            let mut s0: i32 = -1
+            let mut s1: i32 = -1
+            let sc = sho_blk_succs(im, fi, id, &s0, &s1)
+            if sc >= 1 && s0 >= 0 && s0 < n && !reach.get(s0 as usize) {
+                reach.set(s0 as usize, true); stk.push(s0)
+            }
+            if sc >= 2 && s1 >= 0 && s1 < n && !reach.get(s1 as usize) {
+                reach.set(s1 as usize, true); stk.push(s1)
+            }
+        }
+        i = 0
+        while i < n {
+            let gi = (fn_d.bb_start + i) as usize
+            if !reach.get(i as usize) && !im.blocks.data[gi].dead {
+                im.blocks.data[gi].dead = true
+                changed = true
+            }
+            i += 1
+        }
+        reach.free(); stk.free()
+
+        let rc = im.funcs.data[fi].reg_count
+        if rc > 0 {
+            let mut uses = Vec<i32>::new((rc as usize) + 4)
+            i = 0; while i < rc { uses.push(0); i += 1 }
+            let mut bi: i32 = 0
+            while bi < n {
+                let gi = (fn_d.bb_start + bi) as usize
+                if !im.blocks.data[gi].dead {
+                    let mut cur = im.blocks.data[gi].head
+                    while cur >= 0 {
+                        let ins = im.insts.data[cur as usize]
+                        if !ins.dead {
+                            if ins.src1 >= 0 && ins.src1 < rc { uses.set(ins.src1 as usize, uses.get(ins.src1 as usize) + 1) }
+                            if ins.src2 >= 0 && ins.src2 < rc { uses.set(ins.src2 as usize, uses.get(ins.src2 as usize) + 1) }
+                            if ins.op == IR_CALL || ins.op == IR_CALL_INDIRECT {
+                                let mut a: i32 = 0
+                                while a < ins.arg_count {
+                                    let ar = im.call_args.get((ins.arg_start + a) as usize)
+                                    if ar >= 0 && ar < rc { uses.set(ar as usize, uses.get(ar as usize) + 1) }
+                                    a += 1
+                                }
+                            }
+                        }
+                        cur = ins.next_in_blk
+                    }
+                }
+                bi += 1
+            }
+            bi = 0
+            while bi < n {
+                let gi = (fn_d.bb_start + bi) as usize
+                if !im.blocks.data[gi].dead {
+                    let mut cur = im.blocks.data[gi].head
+                    while cur >= 0 {
+                        let ins = im.insts.data[cur as usize]
+                        if !ins.dead && ins.dst >= 0 && ins.dst < rc && uses.get(ins.dst as usize) == 0 && sho_is_pure(ins.op) {
+                            im.insts.data[cur as usize].dead = true
+                            changed = true
+                        }
+                        cur = ins.next_in_blk
+                    }
+                }
+                bi += 1
+            }
+            uses.free()
+        }
+        return changed
+    }
+}
+
+// ---------------- Pass 2: SSA Mem2Reg + Cycle-Breaking Out-of-SSA ----------------
+
+struct ShSsaPhi {
+    var_idx: i32
+    bb: i32
+    dst_reg: i32
+    arg_start: i32
+    arg_cnt: i32
+    dead: bool
+}
+
+struct ShSsaCtx {
+    im: ptr<IrModule>
+    fi: usize
+    nvars: i32
+    alloca_lim: i32
+    var_alloca: Vec<i32>
+    var_elem_ty: Vec<i32>
+    alloca_to_var: Vec<i32>
+    // Stacks per var encoded in linked nodes
+    stk_head: Vec<i32>
+    stk_val: Vec<i32>
+    stk_next: Vec<i32>
+    phis: Vec<ShSsaPhi>
+    phi_preds: Vec<i32>
+    phi_vals: Vec<i32>
+    bb_phi_head: Vec<i32>
+    bb_phi_next: Vec<i32>
+    alias: Vec<i32>
+    cfg: ptr<ShOptCfg>
+    dom_ch_head: Vec<i32>
+    dom_ch_val: Vec<i32>
+    dom_ch_next: Vec<i32>
+}
+
+fn sh_ssa_make_zero(im: ptr<IrModule>, fi: usize, ty: i32) -> i32 {
+    let r = sho_alloc_reg(im, fi, ty)
+    let mut zop: i32 = IR_CONST_INT
+    unsafe {
+        if sty_is_float(im.ast, ty) { zop = IR_CONST_FLOAT }
+        else if ty >= 0 {
+            let k = im.ast.stypes.get(ty as usize).kind
+            if k == TY_BOOL { zop = IR_CONST_BOOL }
+            else if k == TY_PTR || k == TY_FN || k == TY_NULL { zop = IR_CONST_NULL }
+        }
+    }
+    let mut ci = irb_blank(zop, r, ty)
+    ci.next_in_blk = -1
+    sho_blk_insert_before_term(im, fi, 0, ci)
+    return r
+}
+
+fn sh_ssa_push(ctx: ptr<ShSsaCtx>, v: i32, reg: i32) {
+    unsafe {
+        let nid: i32 = ctx.stk_val.count() as i32
+        ctx.stk_val.push(reg)
+        ctx.stk_next.push(ctx.stk_head.get(v as usize))
+        ctx.stk_head.set(v as usize, nid)
+    }
+}
+
+fn sh_ssa_top(ctx: ptr<ShSsaCtx>, v: i32) -> i32 {
+    unsafe {
+        let h = ctx.stk_head.get(v as usize)
+        if h < 0 { return -1 }
+        return ctx.stk_val.get(h as usize)
+    }
+}
+
+fn sh_ssa_pop(ctx: ptr<ShSsaCtx>, v: i32) {
+    unsafe {
+        let h = ctx.stk_head.get(v as usize)
+        if h >= 0 { ctx.stk_head.set(v as usize, ctx.stk_next.get(h as usize)) }
+    }
+}
+
+fn sh_ssa_set_alias(ctx: ptr<ShSsaCtx>, dst: i32, val: i32) {
+    if dst < 0 { return }
+    unsafe {
+        while (ctx.alias.count() as i32) <= dst {
+            ctx.alias.push(ctx.alias.count() as i32)
+        }
+        ctx.alias.set(dst as usize, val)
+    }
+}
+
+fn sh_ssa_rename_dfs(ctx: ptr<ShSsaCtx>, b: i32) {
+    unsafe {
+        let nv = ctx.nvars
+        let mut pushed = Vec<i32>::new((nv as usize) + 2)
+        let mut vi: i32 = 0
+        while vi < nv { pushed.push(0); vi += 1 }
+
+        let mut pid = ctx.bb_phi_head.get(b as usize)
+        while pid >= 0 {
+            let v = ctx.phis.data[pid as usize].var_idx
+            sh_ssa_push(ctx, v, ctx.phis.data[pid as usize].dst_reg)
+            pushed.set(v as usize, pushed.get(v as usize) + 1)
+            pid = ctx.bb_phi_next.get(pid as usize)
+        }
+
+        let gi = (ctx.im.funcs.data[ctx.fi].bb_start + b) as usize
+        let mut cur = ctx.im.blocks.data[gi].head
+        while cur >= 0 {
+            let ins = ctx.im.insts.data[cur as usize]
+            if !ins.dead {
+                if ins.op == IR_LOAD && ins.src1 >= 0 && ins.src1 < ctx.alloca_lim {
+                    let v = ctx.alloca_to_var.get(ins.src1 as usize)
+                    if v >= 0 && ins.dst >= 0 {
+                        let mut val = sh_ssa_top(ctx, v)
+                        if val < 0 {
+                            val = sh_ssa_make_zero(ctx.im, ctx.fi, ctx.var_elem_ty.get(v as usize))
+                            sh_ssa_push(ctx, v, val)
+                            pushed.set(v as usize, pushed.get(v as usize) + 1)
+                        }
+                        sh_ssa_set_alias(ctx, ins.dst, val)
+                        ctx.im.insts.data[cur as usize].dead = true
+                    }
+                } else if ins.op == IR_STORE && ins.src1 >= 0 && ins.src1 < ctx.alloca_lim {
+                    let v = ctx.alloca_to_var.get(ins.src1 as usize)
+                    if v >= 0 && ins.src2 >= 0 {
+                        let r = sho_resolve_alias(&ctx.alias, ins.src2)
+                        sh_ssa_push(ctx, v, r)
+                        pushed.set(v as usize, pushed.get(v as usize) + 1)
+                        ctx.im.insts.data[cur as usize].dead = true
+                    }
+                } else if ins.op == IR_ZERO && ins.src1 >= 0 && ins.src1 < ctx.alloca_lim {
+                    let v = ctx.alloca_to_var.get(ins.src1 as usize)
+                    if v >= 0 {
+                        let z = sh_ssa_make_zero(ctx.im, ctx.fi, ctx.var_elem_ty.get(v as usize))
+                        sh_ssa_push(ctx, v, z)
+                        pushed.set(v as usize, pushed.get(v as usize) + 1)
+                        ctx.im.insts.data[cur as usize].dead = true
+                    }
+                }
+            }
+            cur = ctx.im.insts.data[cur as usize].next_in_blk
+        }
+
+        let mut s0: i32 = -1
+        let mut s1: i32 = -1
+        let sc = sho_blk_succs(ctx.im, ctx.fi, b, &s0, &s1)
+        let mut sk: i32 = 0
+        while sk < sc {
+            let mut succ = s0
+            if sk == 1 { succ = s1 }
+            if succ >= 0 && ctx.cfg.rpo_num.get(succ as usize) >= 0 {
+                pid = ctx.bb_phi_head.get(succ as usize)
+                while pid >= 0 {
+                    let v = ctx.phis.data[pid as usize].var_idx
+                    let mut val = sh_ssa_top(ctx, v)
+                    if val < 0 {
+                        val = sh_ssa_make_zero(ctx.im, ctx.fi, ctx.var_elem_ty.get(v as usize))
+                    }
+                    let ast = ctx.phis.data[pid as usize].arg_start
+                    let ac = ctx.phis.data[pid as usize].arg_cnt
+                    let mut a: i32 = 0
+                    while a < ac {
+                        if ctx.phi_preds.get((ast + a) as usize) == b {
+                            ctx.phi_vals.set((ast + a) as usize, val)
+                            break
+                        }
+                        a += 1
+                    }
+                    pid = ctx.bb_phi_next.get(pid as usize)
+                }
+            }
+            sk += 1
+        }
+
+        let mut ce = ctx.dom_ch_head.get(b as usize)
+        while ce >= 0 {
+            sh_ssa_rename_dfs(ctx, ctx.dom_ch_val.get(ce as usize))
+            ce = ctx.dom_ch_next.get(ce as usize)
+        }
+
+        vi = 0
+        while vi < nv {
+            let mut cnt = pushed.get(vi as usize)
+            while cnt > 0 { sh_ssa_pop(ctx, vi); cnt -= 1 }
+            vi += 1
+        }
+        pushed.free()
+    }
+}
+
+fn sho_pass_ssa_mem2reg(im: ptr<IrModule>, fi: usize) -> bool {
+    unsafe {
+        if im.funcs.data[fi].bb_count <= 0 || im.funcs.data[fi].reg_count <= 0 { return false }
+        sho_pass_dce_and_prune(im, fi)
+        sho_ensure_bb_tail(im, fi)
+        sho_ensure_reg_tail(im, fi)
+
+        let rc = im.funcs.data[fi].reg_count
+        let nblk = im.funcs.data[fi].bb_count
+        let mut is_alloca = Vec<bool>::new((rc as usize) + 4)
+        let mut escaped = Vec<bool>::new((rc as usize) + 4)
+        let mut elem_ty = Vec<i32>::new((rc as usize) + 4)
+        let mut acnt = Vec<i32>::new((rc as usize) + 4)
+        let mut r: i32 = 0
+        while r < rc {
+            is_alloca.push(false); escaped.push(false); elem_ty.push(-1); acnt.push(0); r += 1
+        }
+
+        let bb_st = im.funcs.data[fi].bb_start
+        let r_st = im.funcs.data[fi].reg_start
+        let mut bi: i32 = 0
+        while bi < nblk {
+            let gi = (bb_st + bi) as usize
+            if !im.blocks.data[gi].dead {
+                let mut cur = im.blocks.data[gi].head
+                while cur >= 0 {
+                    let ins = im.insts.data[cur as usize]
+                    if !ins.dead && ins.op == IR_ALLOCA && ins.dst >= 0 && ins.dst < rc {
+                        is_alloca.set(ins.dst as usize, true)
+                        elem_ty.set(ins.dst as usize, ins.ty)
+                        acnt.set(ins.dst as usize, acnt.get(ins.dst as usize) + 1)
+                        if sho_is_agg(im.ast, ins.ty) { escaped.set(ins.dst as usize, true) }
+                    }
+                    cur = ins.next_in_blk
+                }
+            }
+            bi += 1
+        }
+
+        bi = 0
+        while bi < nblk {
+            let gi = (bb_st + bi) as usize
+            if !im.blocks.data[gi].dead {
+                let mut cur = im.blocks.data[gi].head
+                while cur >= 0 {
+                    let ins = im.insts.data[cur as usize]
+                    if !ins.dead {
+                        if ins.op == IR_LOAD || ins.op == IR_STORE || ins.op == IR_ZERO {
+                            if ins.op == IR_LOAD && ins.src1 >= 0 && ins.src1 < rc && is_alloca.get(ins.src1 as usize) {
+                                let et = elem_ty.get(ins.src1 as usize)
+                                if ins.dst >= 0 && et >= 0 && !sty_equal(im.ast, im.reg_types.get((r_st + ins.dst) as usize), et) {
+                                    escaped.set(ins.src1 as usize, true)
+                                }
+                            }
+                            if ins.op == IR_STORE && ins.src1 >= 0 && ins.src1 < rc && is_alloca.get(ins.src1 as usize) {
+                                let et = elem_ty.get(ins.src1 as usize)
+                                if ins.src2 >= 0 && et >= 0 && !sty_equal(im.ast, im.reg_types.get((r_st + ins.src2) as usize), et) {
+                                    escaped.set(ins.src1 as usize, true)
+                                }
+                            }
+                            if ins.src2 >= 0 && ins.src2 < rc && is_alloca.get(ins.src2 as usize) {
+                                escaped.set(ins.src2 as usize, true)
+                            }
+                        } else {
+                            if ins.src1 >= 0 && ins.src1 < rc && is_alloca.get(ins.src1 as usize) { escaped.set(ins.src1 as usize, true) }
+                            if ins.src2 >= 0 && ins.src2 < rc && is_alloca.get(ins.src2 as usize) { escaped.set(ins.src2 as usize, true) }
+                        }
+                        if ins.op == IR_CALL || ins.op == IR_CALL_INDIRECT {
+                            let mut a: i32 = 0
+                            while a < ins.arg_count {
+                                let ar = im.call_args.get((ins.arg_start + a) as usize)
+                                if ar >= 0 && ar < rc && is_alloca.get(ar as usize) { escaped.set(ar as usize, true) }
+                                a += 1
+                            }
+                        }
+                    }
+                    cur = ins.next_in_blk
+                }
+            }
+            bi += 1
+        }
+
+        let mut alloca_to_var = Vec<i32>::new((rc as usize) + 4)
+        let mut var_alloca = Vec<i32>::new(32)
+        let mut var_elem_ty = Vec<i32>::new(32)
+        let mut nvars: i32 = 0
+        r = 0
+        while r < rc {
+            if is_alloca.get(r as usize) && !escaped.get(r as usize) && acnt.get(r as usize) == 1 && elem_ty.get(r as usize) >= 0 {
+                alloca_to_var.push(nvars)
+                var_alloca.push(r)
+                var_elem_ty.push(elem_ty.get(r as usize))
+                nvars += 1
+            } else {
+                alloca_to_var.push(-1)
+            }
+            r += 1
+        }
+        is_alloca.free(); escaped.free(); elem_ty.free(); acnt.free()
+        if nvars == 0 {
+            alloca_to_var.free(); var_alloca.free(); var_elem_ty.free()
+            return false
+        }
+
+        let mut cfg = sho_cfg_build(im, fi)
+        let mut df_head = Vec<i32>::new((nblk as usize) + 4)
+        let mut df_val = Vec<i32>::new((nblk as usize) * 2 + 8)
+        let mut df_next = Vec<i32>::new((nblk as usize) * 2 + 8)
+        bi = 0; while bi < nblk { df_head.push(-1); bi += 1 }
+
+        let mut ci_idx: usize = 0
+        while ci_idx < cfg.rpo_list.count() {
+            let b = cfg.rpo_list.get(ci_idx)
+            if cfg.pred_cnt.get(b as usize) >= 2 {
+                let mut pe = cfg.pred_head.get(b as usize)
+                while pe >= 0 {
+                    let mut runner = cfg.pred_val.get(pe as usize)
+                    let mut guard: i32 = 0
+                    while runner >= 0 && runner != cfg.idom.get(b as usize) && guard < 4096 {
+                        let mut dup: bool = false
+                        let mut dfe = df_head.get(runner as usize)
+                        while dfe >= 0 {
+                            if df_val.get(dfe as usize) == b { dup = true; break }
+                            dfe = df_next.get(dfe as usize)
+                        }
+                        if !dup {
+                            let ni: i32 = df_val.count() as i32
+                            df_val.push(b)
+                            df_next.push(df_head.get(runner as usize))
+                            df_head.set(runner as usize, ni)
+                        }
+                        if cfg.idom.get(runner as usize) == runner { break }
+                        runner = cfg.idom.get(runner as usize)
+                        guard += 1
+                    }
+                    pe = cfg.pred_next.get(pe as usize)
+                }
+            }
+            ci_idx += 1
+        }
+
+        let mut ctx = ShSsaCtx {
+            im: im, fi: fi, nvars: nvars, alloca_lim: rc,
+            var_alloca: var_alloca, var_elem_ty: var_elem_ty, alloca_to_var: alloca_to_var,
+            stk_head: Vec<i32>::new((nvars as usize) + 4),
+            stk_val: Vec<i32>::new(64),
+            stk_next: Vec<i32>::new(64),
+            phis: Vec<ShSsaPhi>::new(64),
+            phi_preds: Vec<i32>::new(128),
+            phi_vals: Vec<i32>::new(128),
+            bb_phi_head: Vec<i32>::new((nblk as usize) + 4),
+            bb_phi_next: Vec<i32>::new(64),
+            alias: Vec<i32>::new((rc as usize) + 64),
+            cfg: &cfg,
+            dom_ch_head: Vec<i32>::new((nblk as usize) + 4),
+            dom_ch_val: Vec<i32>::new((nblk as usize) + 4),
+            dom_ch_next: Vec<i32>::new((nblk as usize) + 4)
+        }
+        let mut vi: i32 = 0
+        while vi < nvars { ctx.stk_head.push(-1); vi += 1 }
+        bi = 0; while bi < nblk { ctx.bb_phi_head.push(-1); ctx.dom_ch_head.push(-1); bi += 1 }
+        r = 0; while r < rc + 64 { ctx.alias.push(r); r += 1 }
+
+        let mut has_phi = Vec<bool>::new((nblk as usize) + 4)
+        let mut in_wl = Vec<bool>::new((nblk as usize) + 4)
+        let mut wl = Vec<i32>::new((nblk as usize) + 4)
+        bi = 0; while bi < nblk { has_phi.push(false); in_wl.push(false); bi += 1 }
+
+        vi = 0
+        while vi < nvars {
+            bi = 0; while bi < nblk { has_phi.set(bi as usize, false); in_wl.set(bi as usize, false); bi += 1 }
+            wl.len = 0
+            let al_reg = ctx.var_alloca.get(vi as usize)
+            let mut ri: usize = 0
+            while ri < cfg.rpo_list.count() {
+                let b = cfg.rpo_list.get(ri)
+                let mut cur = im.blocks.data[(bb_st + b) as usize].head
+                while cur >= 0 {
+                    let ins = im.insts.data[cur as usize]
+                    if !ins.dead && (ins.op == IR_STORE || ins.op == IR_ZERO) && ins.src1 == al_reg {
+                        if !in_wl.get(b as usize) { in_wl.set(b as usize, true); wl.push(b) }
+                        break
+                    }
+                    cur = ins.next_in_blk
+                }
+                ri += 1
+            }
+            let mut wi: usize = 0
+            while wi < wl.count() {
+                let b = wl.get(wi); wi += 1
+                let mut dfe = df_head.get(b as usize)
+                while dfe >= 0 {
+                    let y = df_val.get(dfe as usize)
+                    if !has_phi.get(y as usize) && cfg.pred_cnt.get(y as usize) > 0 {
+                        has_phi.set(y as usize, true)
+                        let pid: i32 = ctx.phis.count() as i32
+                        let pc = cfg.pred_cnt.get(y as usize)
+                        let dst_reg = sho_alloc_reg(im, fi, ctx.var_elem_ty.get(vi as usize))
+                        let ast: i32 = ctx.phi_preds.count() as i32
+                        let mut pe = cfg.pred_head.get(y as usize)
+                        while pe >= 0 {
+                            ctx.phi_preds.push(cfg.pred_val.get(pe as usize))
+                            ctx.phi_vals.push(-1)
+                            pe = cfg.pred_next.get(pe as usize)
+                        }
+                        ctx.phis.push(ShSsaPhi {
+                            var_idx: vi, bb: y, dst_reg: dst_reg,
+                            arg_start: ast, arg_cnt: pc, dead: false
+                        })
+                        ctx.bb_phi_next.push(ctx.bb_phi_head.get(y as usize))
+                        ctx.bb_phi_head.set(y as usize, pid)
+                        if !in_wl.get(y as usize) { in_wl.set(y as usize, true); wl.push(y) }
+                    }
+                    dfe = df_next.get(dfe as usize)
+                }
+            }
+            vi += 1
+        }
+        has_phi.free(); in_wl.free(); wl.free()
+        df_head.free(); df_val.free(); df_next.free()
+
+        let mut ri: usize = 1
+        while ri < cfg.rpo_list.count() {
+            let b = cfg.rpo_list.get(ri)
+            let idm = cfg.idom.get(b as usize)
+            if idm >= 0 && idm != b {
+                let ce: i32 = ctx.dom_ch_val.count() as i32
+                ctx.dom_ch_val.push(b)
+                ctx.dom_ch_next.push(ctx.dom_ch_head.get(idm as usize))
+                ctx.dom_ch_head.set(idm as usize, ce)
+            }
+            ri += 1
+        }
+
+        sh_ssa_rename_dfs(&ctx, 0)
+
+        let mut phi_ch: bool = true
+        while phi_ch {
+            phi_ch = false
+            let mut p: usize = 0
+            while p < ctx.phis.count() {
+                if !ctx.phis.data[p].dead {
+                    let ph = ctx.phis.data[p]
+                    let mut uniq: i32 = -1
+                    let mut triv: bool = true
+                    let mut a: i32 = 0
+                    while a < ph.arg_cnt {
+                        let v = sho_resolve_alias(&ctx.alias, ctx.phi_vals.get((ph.arg_start + a) as usize))
+                        if v != ph.dst_reg && v >= 0 {
+                            if uniq < 0 { uniq = v }
+                            else if uniq != v { triv = false; break }
+                        }
+                        a += 1
+                    }
+                    if triv && uniq >= 0 {
+                        sh_ssa_set_alias(&ctx, ph.dst_reg, uniq)
+                        ctx.phis.data[p].dead = true
+                        phi_ch = true
+                    }
+                }
+                p += 1
+            }
+        }
+
+        sho_rewrite_aliases(im, fi, &ctx.alias)
+
+        bi = 0
+        while bi < nblk {
+            let gi = (im.funcs.data[fi].bb_start + bi) as usize
+            if !im.blocks.data[gi].dead {
+                let mut cur = im.blocks.data[gi].head
+                while cur >= 0 {
+                    let ins = im.insts.data[cur as usize]
+                    if !ins.dead && ins.op == IR_ALLOCA && ins.dst >= 0 && ins.dst < rc &&
+                       ctx.alloca_to_var.get(ins.dst as usize) >= 0 {
+                        im.insts.data[cur as usize].dead = true
+                    }
+                    cur = ins.next_in_blk
+                }
+            }
+            bi += 1
+        }
+
+        // Out-of-SSA destruction: insert edge parallel copies
+        bi = 0
+        while bi < nblk {
+            let s = bi
+            if !im.blocks.data[(im.funcs.data[fi].bb_start + s) as usize].dead && ctx.bb_phi_head.get(s as usize) >= 0 {
+                let mut pe = cfg.pred_head.get(s as usize)
+                while pe >= 0 {
+                    let pred = cfg.pred_val.get(pe as usize)
+                    let mut dsts = Vec<i32>::new(16)
+                    let mut srcs = Vec<i32>::new(16)
+                    let mut tys = Vec<i32>::new(16)
+
+                    let mut pid = ctx.bb_phi_head.get(s as usize)
+                    while pid >= 0 {
+                        let ph = ctx.phis.data[pid as usize]
+                        if !ph.dead {
+                            let mut sv: i32 = -1
+                            let mut a: i32 = 0
+                            while a < ph.arg_cnt {
+                                if ctx.phi_preds.get((ph.arg_start + a) as usize) == pred {
+                                    sv = sho_resolve_alias(&ctx.alias, ctx.phi_vals.get((ph.arg_start + a) as usize))
+                                    break
+                                }
+                                a += 1
+                            }
+                            if sv >= 0 && sv != ph.dst_reg {
+                                dsts.push(ph.dst_reg)
+                                srcs.push(sv)
+                                tys.push(ctx.var_elem_ty.get(ph.var_idx as usize))
+                            }
+                        }
+                        pid = ctx.bb_phi_next.get(pid as usize)
+                    }
+
+                    let ccnt: i32 = dsts.count() as i32
+                    if ccnt > 0 {
+                        let mut s0: i32 = -1; let mut s1: i32 = -1
+                        let sc = sho_blk_succs(im, fi, pred, &s0, &s1)
+                        let mut target_bb = pred
+                        if sc > 1 {
+                            target_bb = sho_append_bb(im, fi)
+                            let mut br = irb_blank(IR_BR, -1, -1)
+                            br.true_bb = s
+                            sho_blk_push(im, fi, target_bb, br)
+                            sho_blk_redirect(im, fi, pred, s, target_bb)
+                        }
+
+                        let mut done = Vec<bool>::new((ccnt as usize) + 4)
+                        let mut dk: i32 = 0; while dk < ccnt { done.push(false); dk += 1 }
+                        let mut rem = ccnt
+                        while rem > 0 {
+                            let mut ready: i32 = -1
+                            let mut k: i32 = 0
+                            while k < ccnt {
+                                if !done.get(k as usize) {
+                                    let mut used: bool = false
+                                    let dk_val = dsts.get(k as usize)
+                                    let mut m: i32 = 0
+                                    while m < ccnt {
+                                        if !done.get(m as usize) && srcs.get(m as usize) == dk_val { used = true; break }
+                                        m += 1
+                                    }
+                                    if !used { ready = k; break }
+                                }
+                                k += 1
+                            }
+                            if ready >= 0 {
+                                let mut cp = irb_blank(IR_COPY, dsts.get(ready as usize), tys.get(ready as usize))
+                                cp.src1 = srcs.get(ready as usize)
+                                sho_blk_insert_before_term(im, fi, target_bb, cp)
+                                done.set(ready as usize, true)
+                                rem -= 1
+                            } else {
+                                let mut cyc: i32 = 0
+                                k = 0
+                                while k < ccnt { if !done.get(k as usize) { cyc = k; break } k += 1 }
+                                let ty = tys.get(cyc as usize)
+                                let tmp = sho_alloc_reg(im, fi, ty)
+                                let mut sv_cp = irb_blank(IR_COPY, tmp, ty)
+                                sv_cp.src1 = srcs.get(cyc as usize)
+                                sho_blk_insert_before_term(im, fi, target_bb, sv_cp)
+                                srcs.set(cyc as usize, tmp)
+                            }
+                        }
+                        done.free()
+                    }
+                    dsts.free(); srcs.free(); tys.free()
+                    pe = ctx.cfg.pred_next.get(pe as usize)
+                }
+            }
+            bi += 1
+        }
+
+        ctx.var_alloca.free(); ctx.var_elem_ty.free(); ctx.alloca_to_var.free()
+        ctx.stk_head.free(); ctx.stk_val.free(); ctx.stk_next.free()
+        ctx.phis.free(); ctx.phi_preds.free(); ctx.phi_vals.free()
+        ctx.bb_phi_head.free(); ctx.bb_phi_next.free(); ctx.alias.free()
+        ctx.dom_ch_head.free(); ctx.dom_ch_val.free(); ctx.dom_ch_next.free()
+        sho_cfg_free(&cfg)
+        return true
+    }
+}
+
+// ---------------- Pass 3: Copy Propagation ----------------
+
+fn sho_pass_copy_prop(im: ptr<IrModule>, fi: usize) -> bool {
+    unsafe {
+        let rc = im.funcs.data[fi].reg_count
+        if rc <= 0 { return false }
+        let mut defs = Vec<i32>::new((rc as usize) + 4)
+        let mut is_param = Vec<bool>::new((rc as usize) + 4)
+        let mut alias = Vec<i32>::new((rc as usize) + 4)
+        let mut r: i32 = 0
+        while r < rc { defs.push(0); is_param.push(false); alias.push(r); r += 1 }
+        let p_st = im.funcs.data[fi].p_start
+        let p_cnt = im.funcs.data[fi].param_count
+        let mut p: i32 = 0
+        while p < p_cnt {
+            let pr = im.param_regs.get((p_st + p) as usize)
+            if pr >= 0 && pr < rc { is_param.set(pr as usize, true) }
+            p += 1
+        }
+        let bb_st = im.funcs.data[fi].bb_start
+        let nblk = im.funcs.data[fi].bb_count
+        let mut bi: i32 = 0
+        while bi < nblk {
+            let gi = (bb_st + bi) as usize
+            if !im.blocks.data[gi].dead {
+                let mut cur = im.blocks.data[gi].head
+                while cur >= 0 {
+                    let ins = im.insts.data[cur as usize]
+                    if !ins.dead && ins.dst >= 0 && ins.dst < rc { defs.set(ins.dst as usize, defs.get(ins.dst as usize) + 1) }
+                    cur = ins.next_in_blk
+                }
+            }
+            bi += 1
+        }
+
+        let r_st = im.funcs.data[fi].reg_start
+        let mut changed: bool = false
+        bi = 0
+        while bi < nblk {
+            let gi = (bb_st + bi) as usize
+            if !im.blocks.data[gi].dead {
+                let mut cur = im.blocks.data[gi].head
+                while cur >= 0 {
+                    let ins = im.insts.data[cur as usize]
+                    if !ins.dead && ins.op == IR_COPY && ins.dst >= 0 && ins.src1 >= 0 && ins.dst < rc && ins.src1 < rc {
+                        let mut src_ok: bool = defs.get(ins.src1 as usize) == 1
+                        if is_param.get(ins.src1 as usize) { src_ok = defs.get(ins.src1 as usize) == 0 }
+                        if defs.get(ins.dst as usize) == 1 && src_ok &&
+                           sty_equal(im.ast, im.reg_types.get((r_st + ins.dst) as usize), im.reg_types.get((r_st + ins.src1) as usize)) {
+                            let root = sho_resolve_alias(&alias, ins.src1)
+                            if root != ins.dst {
+                                alias.set(ins.dst as usize, root)
+                                im.insts.data[cur as usize].dead = true
+                                changed = true
+                            }
+                        }
+                    }
+                    cur = ins.next_in_blk
+                }
+            }
+            bi += 1
+        }
+        if changed { sho_rewrite_aliases(im, fi, &alias) }
+        defs.free(); is_param.free(); alias.free()
+        return changed
+    }
+}
+
+// ---------------- Pass 4: LICM (Loop-Invariant Code Motion) ----------------
+
+fn sho_pass_licm(im: ptr<IrModule>, fi: usize) -> bool {
+    unsafe {
+        if im.funcs.data[fi].bb_count < 2 || im.funcs.data[fi].reg_count <= 0 { return false }
+        sho_ensure_bb_tail(im, fi)
+        let rc = im.funcs.data[fi].reg_count
+        let mut defs = Vec<i32>::new((rc as usize) + 4)
+        let mut def_blk = Vec<i32>::new((rc as usize) + 4)
+        let mut is_param = Vec<bool>::new((rc as usize) + 4)
+        let mut r: i32 = 0
+        while r < rc { defs.push(0); def_blk.push(-1); is_param.push(false); r += 1 }
+        let p_st = im.funcs.data[fi].p_start
+        let p_cnt = im.funcs.data[fi].param_count
+        let mut p: i32 = 0
+        while p < p_cnt {
+            let pr = im.param_regs.get((p_st + p) as usize)
+            if pr >= 0 && pr < rc { is_param.set(pr as usize, true) }
+            p += 1
+        }
+        let bb_st = im.funcs.data[fi].bb_start
+        let nblk = im.funcs.data[fi].bb_count
+        let mut bi: i32 = 0
+        while bi < nblk {
+            let gi = (bb_st + bi) as usize
+            if !im.blocks.data[gi].dead {
+                let mut cur = im.blocks.data[gi].head
+                while cur >= 0 {
+                    let ins = im.insts.data[cur as usize]
+                    if !ins.dead && ins.dst >= 0 && ins.dst < rc {
+                        defs.set(ins.dst as usize, defs.get(ins.dst as usize) + 1)
+                        def_blk.set(ins.dst as usize, bi)
+                    }
+                    cur = ins.next_in_blk
+                }
+            }
+            bi += 1
+        }
+
+        let mut cfg = sho_cfg_build(im, fi)
+        let mut changed: bool = false
+        let mut i: usize = 0
+        while i < cfg.rpo_list.count() {
+            let hdr = cfg.rpo_list.get(i)
+            if hdr == 0 { i += 1; continue }
+
+            let mut tails = Vec<i32>::new(8)
+            let mut pe = cfg.pred_head.get(hdr as usize)
+            while pe >= 0 {
+                let pr = cfg.pred_val.get(pe as usize)
+                if sho_dominates(&cfg.idom, hdr, pr) { tails.push(pr) }
+                pe = cfg.pred_next.get(pe as usize)
+            }
+            if tails.count() == 0 { tails.free(); i += 1; continue }
+
+            let mut in_loop = Vec<bool>::new((nblk as usize) + 4)
+            let mut wk = Vec<i32>::new((nblk as usize) + 4)
+            bi = 0; while bi < nblk { in_loop.push(false); bi += 1 }
+            in_loop.set(hdr as usize, true)
+            let mut ti: usize = 0
+            while ti < tails.count() {
+                let tv = tails.get(ti)
+                if !in_loop.get(tv as usize) { in_loop.set(tv as usize, true); wk.push(tv) }
+                ti += 1
+            }
+            tails.free()
+            let mut wi: usize = 0
+            while wi < wk.count() {
+                let cur_b = wk.get(wi); wi += 1
+                pe = cfg.pred_head.get(cur_b as usize)
+                while pe >= 0 {
+                    let pr = cfg.pred_val.get(pe as usize)
+                    if !in_loop.get(pr as usize) && cfg.rpo_num.get(pr as usize) >= 0 {
+                        in_loop.set(pr as usize, true); wk.push(pr)
+                    }
+                    pe = cfg.pred_next.get(pe as usize)
+                }
+            }
+            wk.free()
+
+            let mut out_preds: i32 = 0
+            let mut single_out: i32 = -1
+            pe = cfg.pred_head.get(hdr as usize)
+            while pe >= 0 {
+                let pr = cfg.pred_val.get(pe as usize)
+                if !in_loop.get(pr as usize) { out_preds += 1; single_out = pr }
+                pe = cfg.pred_next.get(pe as usize)
+            }
+            if out_preds == 0 { in_loop.free(); i += 1; continue }
+
+            let mut preheader: i32 = -1
+            let mut preheader_created: bool = false
+            if out_preds == 1 {
+                let mut s0: i32 = -1; let mut s1: i32 = -1
+                if sho_blk_succs(im, fi, single_out, &s0, &s1) == 1 { preheader = single_out }
+            }
+
+            let mut loop_ch: bool = true
+            while loop_ch {
+                loop_ch = false
+                bi = 0
+                while bi < nblk {
+                    if in_loop.get(bi as usize) {
+                        let gi = (im.funcs.data[fi].bb_start + bi) as usize
+                        if !im.blocks.data[gi].dead {
+                            let mut cur = im.blocks.data[gi].head
+                            while cur >= 0 {
+                                let ins = im.insts.data[cur as usize]
+                                if !ins.dead && ins.dst >= 0 && ins.dst < rc && defs.get(ins.dst as usize) == 1 && sho_is_licm_safe(ins.op) {
+                                    let mut ok: bool = true
+                                    if ins.src1 >= 0 && ins.src1 < rc {
+                                        if is_param.get(ins.src1 as usize) {
+                                            if defs.get(ins.src1 as usize) != 0 { ok = false }
+                                        } else {
+                                            let d1 = def_blk.get(ins.src1 as usize)
+                                            if defs.get(ins.src1 as usize) != 1 || d1 < 0 || (d1 < nblk && in_loop.get(d1 as usize)) { ok = false }
+                                        }
+                                    }
+                                    if ok && ins.src2 >= 0 && ins.src2 < rc {
+                                        if is_param.get(ins.src2 as usize) {
+                                            if defs.get(ins.src2 as usize) != 0 { ok = false }
+                                        } else {
+                                            let d2 = def_blk.get(ins.src2 as usize)
+                                            if defs.get(ins.src2 as usize) != 1 || d2 < 0 || (d2 < nblk && in_loop.get(d2 as usize)) { ok = false }
+                                        }
+                                    }
+                                    if ok {
+                                        if preheader < 0 {
+                                            preheader = sho_append_bb(im, fi)
+                                            preheader_created = true
+                                            let mut br = irb_blank(IR_BR, -1, -1)
+                                            br.true_bb = hdr
+                                            sho_blk_push(im, fi, preheader, br)
+                                            pe = cfg.pred_head.get(hdr as usize)
+                                            while pe >= 0 {
+                                                let pr = cfg.pred_val.get(pe as usize)
+                                                if !in_loop.get(pr as usize) { sho_blk_redirect(im, fi, pr, hdr, preheader) }
+                                                pe = cfg.pred_next.get(pe as usize)
+                                            }
+                                        }
+                                        let hoisted = ins
+                                        im.insts.data[cur as usize].dead = true
+                                        sho_blk_insert_before_term(im, fi, preheader, hoisted)
+                                        def_blk.set(hoisted.dst as usize, preheader)
+                                        loop_ch = true
+                                        changed = true
+                                    }
+                                }
+                                cur = ins.next_in_blk
+                            }
+                        }
+                    }
+                    bi += 1
+                }
+            }
+            in_loop.free()
+            if preheader_created { break }
+            i += 1
+        }
+        sho_cfg_free(&cfg)
+        defs.free(); def_blk.free(); is_param.free()
+        return changed
+    }
+}
+
+// ---------------- Pass 5: Devirtualization & Small-Function Inlining ----------------
+
+fn sho_pass_devirt(im: ptr<IrModule>, fi: usize) -> bool {
+    unsafe {
+        let rc = im.funcs.data[fi].reg_count
+        if rc <= 0 { return false }
+        let nblk = im.funcs.data[fi].bb_count
+        let bb_st = im.funcs.data[fi].bb_start
+
+        let mut defs = Vec<i32>::new((rc as usize) + 4)
+        let mut fn_addr = Vec<Str>::new((rc as usize) + 4)
+        let mut is_dyn_al = Vec<bool>::new((rc as usize) + 4)
+        let mut vtbl_al = Vec<Str>::new((rc as usize) + 4)
+        let mut vtbl_fp = Vec<bool>::new((rc as usize) + 4)
+        let empty = Str::from_cstr("")
+        let ambig = Str::from_cstr("__ambig")
+
+        let mut r: i32 = 0
+        while r < rc {
+            defs.push(0); fn_addr.push(empty); is_dyn_al.push(false); vtbl_al.push(empty); vtbl_fp.push(false)
+            r += 1
+        }
+
+        let mut bi: i32 = 0
+        while bi < nblk {
+            let gi = (bb_st + bi) as usize
+            if !im.blocks.data[gi].dead {
+                let mut cur = im.blocks.data[gi].head
+                while cur >= 0 {
+                    let ins = im.insts.data[cur as usize]
+                    if !ins.dead && ins.dst >= 0 && ins.dst < rc {
+                        defs.set(ins.dst as usize, defs.get(ins.dst as usize) + 1)
+                        if ins.op == IR_FN_ADDR && ins.callee.len() > 0 { fn_addr.set(ins.dst as usize, ins.callee) }
+                        else if ins.op == IR_ALLOCA && ins.ty >= 0 && im.ast.stypes.get(ins.ty as usize).is_dyn {
+                            is_dyn_al.set(ins.dst as usize, true)
+                        }
+                    }
+                    cur = ins.next_in_blk
+                }
+            }
+            bi += 1
+        }
+
+        bi = 0
+        while bi < nblk {
+            let gi = (bb_st + bi) as usize
+            if !im.blocks.data[gi].dead {
+                let mut cur = im.blocks.data[gi].head
+                while cur >= 0 {
+                    let ins = im.insts.data[cur as usize]
+                    if !ins.dead {
+                        if ins.op == IR_CAST && ins.dst >= 0 && ins.src1 >= 0 && ins.dst < rc && ins.src1 < rc &&
+                           defs.get(ins.dst as usize) == 1 && defs.get(ins.src1 as usize) == 1 &&
+                           fn_addr.get(ins.src1 as usize).len() > 0 {
+                            fn_addr.set(ins.dst as usize, fn_addr.get(ins.src1 as usize))
+                        } else if ins.op == IR_FIELD_PTR && ins.dst >= 0 && ins.src1 >= 0 && ins.dst < rc && ins.src1 < rc &&
+                                  ins.ival == 1 && defs.get(ins.dst as usize) == 1 && is_dyn_al.get(ins.src1 as usize) {
+                            vtbl_fp.set(ins.dst as usize, true)
+                        } else if ins.op == IR_STORE && ins.src1 >= 0 && ins.src2 >= 0 && ins.src1 < rc && ins.src2 < rc {
+                            if vtbl_fp.get(ins.src1 as usize) && defs.get(ins.src2 as usize) == 1 && fn_addr.get(ins.src2 as usize).len() > 0 {
+                                let mut pcur = im.blocks.data[gi].head
+                                let mut owner: i32 = -1
+                                while pcur >= 0 && pcur != cur {
+                                    let pins = im.insts.data[pcur as usize]
+                                    if !pins.dead && pins.op == IR_FIELD_PTR && pins.dst == ins.src1 && pins.src1 >= 0 { owner = pins.src1 }
+                                    pcur = pins.next_in_blk
+                                }
+                                if owner >= 0 && owner < rc {
+                                    if vtbl_al.get(owner as usize).len() == 0 { vtbl_al.set(owner as usize, fn_addr.get(ins.src2 as usize)) }
+                                    else if !vtbl_al.get(owner as usize).eq(fn_addr.get(ins.src2 as usize)) { vtbl_al.set(owner as usize, ambig) }
+                                }
+                            }
+                        } else if ins.op == IR_LOAD && ins.dst >= 0 && ins.src1 >= 0 && ins.dst < rc && ins.src1 < rc &&
+                                  defs.get(ins.dst as usize) == 1 && vtbl_fp.get(ins.src1 as usize) {
+                            let mut pcur = im.blocks.data[gi].head
+                            let mut owner: i32 = -1
+                            while pcur >= 0 && pcur != cur {
+                                let pins = im.insts.data[pcur as usize]
+                                if !pins.dead && pins.op == IR_FIELD_PTR && pins.dst == ins.src1 && pins.src1 >= 0 { owner = pins.src1 }
+                                pcur = pins.next_in_blk
+                            }
+                            if owner >= 0 && owner < rc && vtbl_al.get(owner as usize).len() > 0 && !vtbl_al.get(owner as usize).eq(ambig) {
+                                fn_addr.set(ins.dst as usize, vtbl_al.get(owner as usize))
+                            }
+                        }
+                    }
+                    cur = ins.next_in_blk
+                }
+            }
+            bi += 1
+        }
+
+        let mut changed: bool = false
+        bi = 0
+        while bi < nblk {
+            let gi = (bb_st + bi) as usize
+            if !im.blocks.data[gi].dead {
+                let mut cur = im.blocks.data[gi].head
+                while cur >= 0 {
+                    let ins = im.insts.data[cur as usize]
+                    if !ins.dead && ins.op == IR_CALL_INDIRECT && ins.src1 >= 0 && ins.src1 < rc &&
+                       defs.get(ins.src1 as usize) == 1 && fn_addr.get(ins.src1 as usize).len() > 0 {
+                        let target = fn_addr.get(ins.src1 as usize)
+                        if ir_find_fn_idx(im, target) >= 0 {
+                            im.insts.data[cur as usize].op = IR_CALL
+                            im.insts.data[cur as usize].callee = target
+                            im.insts.data[cur as usize].src1 = -1
+                            changed = true
+                        }
+                    }
+                    cur = ins.next_in_blk
+                }
+            }
+            bi += 1
+        }
+
+        defs.free(); fn_addr.free(); is_dyn_al.free(); vtbl_al.free(); vtbl_fp.free()
+        return changed
+    }
+}
+
+fn sho_func_live_count(im: ptr<IrModule>, fi: usize, out_bbs: ptr<i32>) -> i32 {
+    unsafe {
+        let fn_d = im.funcs.data[fi]
+        let mut ni: i32 = 0
+        let mut nb: i32 = 0
+        let mut bi: i32 = 0
+        while bi < fn_d.bb_count {
+            let blk = im.blocks.data[(fn_d.bb_start + bi) as usize]
+            if !blk.dead {
+                nb += 1
+                let mut cur = blk.head
+                while cur >= 0 {
+                    if !im.insts.data[cur as usize].dead { ni += 1 }
+                    cur = im.insts.data[cur as usize].next_in_blk
+                }
+            }
+            bi += 1
+        }
+        *out_bbs = nb
+        return ni
+    }
+}
+
+fn sho_func_self_rec(im: ptr<IrModule>, fi: usize) -> bool {
+    unsafe {
+        let fn_d = im.funcs.data[fi]
+        let mut bi: i32 = 0
+        while bi < fn_d.bb_count {
+            let blk = im.blocks.data[(fn_d.bb_start + bi) as usize]
+            if !blk.dead {
+                let mut cur = blk.head
+                while cur >= 0 {
+                    let ins = im.insts.data[cur as usize]
+                    if !ins.dead && (ins.op == IR_CALL || ins.op == IR_FN_ADDR) && ins.callee.eq(fn_d.name) {
+                        return true
+                    }
+                    cur = ins.next_in_blk
+                }
+            }
+            bi += 1
+        }
+    }
+    return false
+}
+
+fn sho_pass_inline_module(im: ptr<IrModule>) -> bool {
+    unsafe {
+        let mut changed: bool = false
+        let mut total_inlines: i32 = 0
+        let fc = im.funcs.count()
+        let main_nm = Str::from_cstr("main")
+        let mut fi: usize = 0
+        while fi < fc && total_inlines < 80 {
+            if im.funcs.data[fi].dead || im.funcs.data[fi].is_extern || im.funcs.data[fi].bb_count == 0 {
+                fi += 1; continue
+            }
+            let mut caller_ch: bool = true
+            while caller_ch && total_inlines < 80 {
+                caller_ch = false
+                let mut caller_bbs: i32 = 0
+                let caller_insts = sho_func_live_count(im, fi, &caller_bbs)
+                if caller_insts > 1600 || im.funcs.data[fi].reg_count > 4096 { break }
+
+                let nblk = im.funcs.data[fi].bb_count
+                let mut bi: i32 = 0
+                while bi < nblk && !caller_ch {
+                    let gi_init = (im.funcs.data[fi].bb_start + bi) as usize
+                    if im.blocks.data[gi_init].dead { bi += 1; continue }
+
+                    let mut prev_cur: i32 = -1
+                    let mut cur = im.blocks.data[gi_init].head
+                    let mut kept_cnt: i32 = 0
+                    while cur >= 0 {
+                        let cin = im.insts.data[cur as usize]
+                        if !cin.dead && cin.op == IR_CALL && cin.callee.len() > 0 {
+                            let ci_i = ir_find_fn_idx(im, cin.callee)
+                            if ci_i >= 0 && (ci_i as usize) != fi {
+                                let ci = ci_i as usize
+                                let callee = im.funcs.data[ci]
+                                if !callee.dead && !callee.is_extern && !callee.is_variadic && callee.bb_count > 0 &&
+                                   !callee.name.eq(main_nm) && cin.arg_count == callee.param_count {
+                                    let mut cb_cnt: i32 = 0
+                                    let ci_cnt = sho_func_live_count(im, ci, &cb_cnt)
+                                    if ci_cnt <= 48 && cb_cnt <= 6 && !sho_func_self_rec(im, ci) {
+                                        // Snapshot call args & callee info before modifying arenas
+                                        let call_dst = cin.dst
+                                        let call_ret_ty = cin.ty
+                                        let call_argc = cin.arg_count
+                                        let mut c_args = Vec<i32>::new((call_argc as usize) + 2)
+                                        let mut a: i32 = 0
+                                        while a < call_argc {
+                                            c_args.push(im.call_args.get((cin.arg_start + a) as usize))
+                                            a += 1
+                                        }
+
+                                        let callee_rc = callee.reg_count
+                                        let callee_r_st = callee.reg_start
+                                        let callee_bb_cnt = callee.bb_count
+                                        let callee_bb_st = callee.bb_start
+                                        let callee_p_st = callee.p_start
+                                        let callee_p_cnt = callee.param_count
+
+                                        let mut rmap = Vec<i32>::new((callee_rc as usize) + 4)
+                                        let mut r: i32 = 0
+                                        while r < callee_rc {
+                                            let rty = im.reg_types.get((callee_r_st + r) as usize)
+                                            rmap.push(sho_alloc_reg(im, fi, rty))
+                                            r += 1
+                                        }
+
+                                        let ret_bb = sho_append_bb(im, fi)
+                                        let bb_base = im.funcs.data[fi].bb_count
+                                        let mut kb: i32 = 0
+                                        while kb < callee_bb_cnt {
+                                            sho_append_bb(im, fi)
+                                            kb += 1
+                                        }
+
+                                        // Split caller block bi around cur (call node)
+                                        let gi_blk = (im.funcs.data[fi].bb_start + bi) as usize
+                                        let gi_ret = (im.funcs.data[fi].bb_start + ret_bb) as usize
+                                        let after_head = im.insts.data[cur as usize].next_in_blk
+                                        let old_tail = im.blocks.data[gi_blk].tail
+                                        if after_head >= 0 {
+                                            im.blocks.data[gi_ret].head = after_head
+                                            im.blocks.data[gi_ret].tail = old_tail
+                                            let mut tc: i32 = 0
+                                            let mut tk = after_head
+                                            while tk >= 0 { tc += 1; tk = im.insts.data[tk as usize].next_in_blk }
+                                            im.blocks.data[gi_ret].count = tc
+                                        }
+                                        if prev_cur < 0 {
+                                            im.blocks.data[gi_blk].head = -1
+                                            im.blocks.data[gi_blk].tail = -1
+                                            im.blocks.data[gi_blk].count = 0
+                                        } else {
+                                            im.insts.data[prev_cur as usize].next_in_blk = -1
+                                            im.blocks.data[gi_blk].tail = prev_cur
+                                            im.blocks.data[gi_blk].count = kept_cnt
+                                        }
+                                        im.insts.data[cur as usize].dead = true
+
+                                        // Parameter copies + jump to inlined entry bb_base
+                                        let mut p: i32 = 0
+                                        while p < callee_p_cnt && p < call_argc {
+                                            let pr = im.param_regs.get((callee_p_st + p) as usize)
+                                            if pr >= 0 && pr < callee_rc {
+                                                let dreg = rmap.get(pr as usize)
+                                                let sreg = c_args.get(p as usize)
+                                                if dreg != sreg {
+                                                    let pty = im.reg_types.get((callee_r_st + pr) as usize)
+                                                    let mut pcp = irb_blank(IR_COPY, dreg, pty)
+                                                    pcp.src1 = sreg
+                                                    sho_blk_push(im, fi, bi, pcp)
+                                                }
+                                            }
+                                            p += 1
+                                        }
+                                        let mut j_en = irb_blank(IR_BR, -1, -1)
+                                        j_en.true_bb = bb_base
+                                        sho_blk_push(im, fi, bi, j_en)
+
+                                        // Clone callee blocks
+                                        kb = 0
+                                        while kb < callee_bb_cnt {
+                                            let src_blk = im.blocks.data[(callee_bb_st + kb) as usize]
+                                            let dst_gi = (im.funcs.data[fi].bb_start + bb_base + kb) as usize
+                                            im.blocks.data[dst_gi].dead = src_blk.dead
+                                            if !src_blk.dead {
+                                                let mut kcur = src_blk.head
+                                                while kcur >= 0 {
+                                                    let mut ni = im.insts.data[kcur as usize]
+                                                    if !ni.dead {
+                                                        if ni.dst >= 0 { ni.dst = rmap.get(ni.dst as usize) }
+                                                        if ni.src1 >= 0 { ni.src1 = rmap.get(ni.src1 as usize) }
+                                                        if ni.src2 >= 0 { ni.src2 = rmap.get(ni.src2 as usize) }
+                                                        if ni.arg_count > 0 {
+                                                            let nast: i32 = im.call_args.count() as i32
+                                                            let mut ka: i32 = 0
+                                                            while ka < ni.arg_count {
+                                                                let oa = im.call_args.get((ni.arg_start + ka) as usize)
+                                                                if oa >= 0 { im.call_args.push(rmap.get(oa as usize)) }
+                                                                else { im.call_args.push(-1) }
+                                                                ka += 1
+                                                            }
+                                                            ni.arg_start = nast
+                                                        }
+                                                        if ni.op == IR_ALLOCA {
+                                                            sho_blk_insert_before_term(im, fi, 0, ni)
+                                                        } else if ni.op == IR_RET {
+                                                            if call_dst >= 0 {
+                                                                if ni.src1 >= 0 {
+                                                                    let mut rcp = irb_blank(IR_COPY, call_dst, call_ret_ty)
+                                                                    rcp.src1 = ni.src1
+                                                                    sho_blk_push(im, fi, bb_base + kb, rcp)
+                                                                } else {
+                                                                    let zreg = sh_ssa_make_zero(im, fi, call_ret_ty)
+                                                                    let mut rcp = irb_blank(IR_COPY, call_dst, call_ret_ty)
+                                                                    rcp.src1 = zreg
+                                                                    sho_blk_push(im, fi, bb_base + kb, rcp)
+                                                                }
+                                                            }
+                                                            let mut rb = irb_blank(IR_BR, -1, -1)
+                                                            rb.true_bb = ret_bb
+                                                            sho_blk_push(im, fi, bb_base + kb, rb)
+                                                        } else {
+                                                            if ni.op == IR_BR {
+                                                                if ni.true_bb >= 0 { ni.true_bb += bb_base }
+                                                            } else if ni.op == IR_CONDBR {
+                                                                if ni.true_bb >= 0 { ni.true_bb += bb_base }
+                                                                if ni.false_bb >= 0 { ni.false_bb += bb_base }
+                                                            }
+                                                            sho_blk_push(im, fi, bb_base + kb, ni)
+                                                        }
+                                                    }
+                                                    kcur = im.insts.data[kcur as usize].next_in_blk
+                                                }
+                                            }
+                                            kb += 1
+                                        }
+
+                                        rmap.free(); c_args.free()
+                                        caller_ch = true
+                                        changed = true
+                                        total_inlines += 1
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        prev_cur = cur
+                        kept_cnt += 1
+                        cur = cin.next_in_blk
+                    }
+                    bi += 1
+                }
+            }
+            fi += 1
+        }
+        return changed
+    }
+}
+
+// ---------------- Pass 6: Mem-Forwarding, Algebraic/CSE, Strength Reduce, Jump Thread, Constant Fold ----------------
+
+fn sho_count_defs(im: ptr<IrModule>, fi: usize, defs: ptr<Vec<i32>>) {
+    unsafe {
+        let rc = im.funcs.data[fi].reg_count
+        let mut r: i32 = 0
+        while r < rc { defs.set(r as usize, 0); r += 1 }
+        let p_st = im.funcs.data[fi].p_start
+        let p_cnt = im.funcs.data[fi].param_count
+        let mut p: i32 = 0
+        while p < p_cnt {
+            let pr = im.param_regs.get((p_st + p) as usize)
+            if pr >= 0 && pr < rc { defs.set(pr as usize, defs.get(pr as usize) + 1) }
+            p += 1
+        }
+        let bb_st = im.funcs.data[fi].bb_start
+        let nblk = im.funcs.data[fi].bb_count
+        let mut bi: i32 = 0
+        while bi < nblk {
+            let gi = (bb_st + bi) as usize
+            if !im.blocks.data[gi].dead {
+                let mut cur = im.blocks.data[gi].head
+                while cur >= 0 {
+                    let ins = im.insts.data[cur as usize]
+                    if !ins.dead && ins.dst >= 0 && ins.dst < rc {
+                        defs.set(ins.dst as usize, defs.get(ins.dst as usize) + 1)
+                    }
+                    cur = ins.next_in_blk
+                }
+            }
+            bi += 1
+        }
+    }
+}
+
+fn sho_pass_mem_forward_dse(im: ptr<IrModule>, fi: usize) -> bool {
+    unsafe {
+        let rc = im.funcs.data[fi].reg_count
+        if rc <= 0 { return false }
+        let nblk = im.funcs.data[fi].bb_count
+        let bb_st = im.funcs.data[fi].bb_start
+        let r_st = im.funcs.data[fi].reg_start
+
+        let mut is_al = Vec<bool>::new((rc as usize) + 4)
+        let mut esc = Vec<bool>::new((rc as usize) + 4)
+        let mut alias = Vec<i32>::new((rc as usize) + 4)
+        let mut defs = Vec<i32>::new((rc as usize) + 4)
+        let mut known_val = Vec<i32>::new((rc as usize) + 4)
+        let mut last_st = Vec<i32>::new((rc as usize) + 4)
+        let mut load_cnt = Vec<i32>::new((rc as usize) + 4)
+
+        let mut r: i32 = 0
+        while r < rc {
+            is_al.push(false); esc.push(false); alias.push(r); defs.push(0)
+            known_val.push(-1); last_st.push(-1); load_cnt.push(0)
+            r += 1
+        }
+        sho_count_defs(im, fi, &defs)
+
+        let mut bi: i32 = 0
+        while bi < nblk {
+            let gi = (bb_st + bi) as usize
+            if !im.blocks.data[gi].dead {
+                let mut cur = im.blocks.data[gi].head
+                while cur >= 0 {
+                    let ins = im.insts.data[cur as usize]
+                    if !ins.dead && ins.op == IR_ALLOCA && ins.dst >= 0 && ins.dst < rc { is_al.set(ins.dst as usize, true) }
+                    cur = ins.next_in_blk
+                }
+            }
+            bi += 1
+        }
+
+        bi = 0
+        while bi < nblk {
+            let gi = (bb_st + bi) as usize
+            if !im.blocks.data[gi].dead {
+                let mut cur = im.blocks.data[gi].head
+                while cur >= 0 {
+                    let ins = im.insts.data[cur as usize]
+                    if !ins.dead {
+                        if ins.op == IR_LOAD || ins.op == IR_STORE || ins.op == IR_ZERO {
+                            if ins.src2 >= 0 && ins.src2 < rc && is_al.get(ins.src2 as usize) { esc.set(ins.src2 as usize, true) }
+                        } else {
+                            if ins.src1 >= 0 && ins.src1 < rc && is_al.get(ins.src1 as usize) { esc.set(ins.src1 as usize, true) }
+                            if ins.src2 >= 0 && ins.src2 < rc && is_al.get(ins.src2 as usize) { esc.set(ins.src2 as usize, true) }
+                        }
+                        if ins.op == IR_CALL || ins.op == IR_CALL_INDIRECT {
+                            let mut a: i32 = 0
+                            while a < ins.arg_count {
+                                let ar = im.call_args.get((ins.arg_start + a) as usize)
+                                if ar >= 0 && ar < rc && is_al.get(ar as usize) { esc.set(ar as usize, true) }
+                                a += 1
+                            }
+                        }
+                    }
+                    cur = ins.next_in_blk
+                }
+            }
+            bi += 1
+        }
+
+        let mut changed: bool = false
+        bi = 0
+        while bi < nblk {
+            let gi = (bb_st + bi) as usize
+            if !im.blocks.data[gi].dead {
+                r = 0; while r < rc { known_val.set(r as usize, -1); last_st.set(r as usize, -1); r += 1 }
+                let mut cur = im.blocks.data[gi].head
+                while cur >= 0 {
+                    let ins = im.insts.data[cur as usize]
+                    if !ins.dead {
+                        if ins.src1 >= 0 {
+                            let nr = sho_resolve_alias(&alias, ins.src1)
+                            if nr != ins.src1 { im.insts.data[cur as usize].src1 = nr; changed = true }
+                        }
+                        if ins.src2 >= 0 {
+                            let nr = sho_resolve_alias(&alias, ins.src2)
+                            if nr != ins.src2 { im.insts.data[cur as usize].src2 = nr; changed = true }
+                        }
+                        if ins.op == IR_CALL || ins.op == IR_CALL_INDIRECT {
+                            let mut a: i32 = 0
+                            while a < ins.arg_count {
+                                let ar = im.call_args.get((ins.arg_start + a) as usize)
+                                if ar >= 0 {
+                                    let nr = sho_resolve_alias(&alias, ar)
+                                    if nr != ar { im.call_args.set((ins.arg_start + a) as usize, nr); changed = true }
+                                }
+                                a += 1
+                            }
+                        }
+
+                        let ins2 = im.insts.data[cur as usize]
+                        if ins2.op == IR_STORE && ins2.src1 >= 0 && ins2.src1 < rc &&
+                           is_al.get(ins2.src1 as usize) && !esc.get(ins2.src1 as usize) {
+                            let sl = ins2.src1
+                            let ls = last_st.get(sl as usize)
+                            if ls >= 0 { im.insts.data[ls as usize].dead = true; changed = true }
+                            known_val.set(sl as usize, ins2.src2)
+                            last_st.set(sl as usize, cur)
+                        } else if ins2.op == IR_ZERO && ins2.src1 >= 0 && ins2.src1 < rc &&
+                                  is_al.get(ins2.src1 as usize) && !esc.get(ins2.src1 as usize) {
+                            let sl = ins2.src1
+                            let ls = last_st.get(sl as usize)
+                            if ls >= 0 { im.insts.data[ls as usize].dead = true; changed = true }
+                            known_val.set(sl as usize, -1); last_st.set(sl as usize, -1)
+                        } else if ins2.op == IR_LOAD && ins2.dst >= 0 && ins2.src1 >= 0 && ins2.src1 < rc &&
+                                  is_al.get(ins2.src1 as usize) && !esc.get(ins2.src1 as usize) {
+                            let sl = ins2.src1
+                            let kv = known_val.get(sl as usize)
+                            if kv >= 0 && kv < rc && defs.get(ins2.dst as usize) == 1 && defs.get(kv as usize) <= 1 &&
+                               sty_equal(im.ast, im.reg_types.get((r_st + ins2.dst) as usize), im.reg_types.get((r_st + kv) as usize)) {
+                                alias.set(ins2.dst as usize, kv)
+                                im.insts.data[cur as usize].dead = true
+                                changed = true
+                            } else {
+                                last_st.set(sl as usize, -1)
+                                known_val.set(sl as usize, ins2.dst)
+                            }
+                        }
+                    }
+                    cur = im.insts.data[cur as usize].next_in_blk
+                }
+            }
+            bi += 1
+        }
+        if changed { sho_rewrite_aliases(im, fi, &alias) }
+
+        bi = 0
+        while bi < nblk {
+            let gi = (bb_st + bi) as usize
+            if !im.blocks.data[gi].dead {
+                let mut cur = im.blocks.data[gi].head
+                while cur >= 0 {
+                    let ins = im.insts.data[cur as usize]
+                    if !ins.dead && ins.op == IR_LOAD && ins.src1 >= 0 && ins.src1 < rc && is_al.get(ins.src1 as usize) {
+                        load_cnt.set(ins.src1 as usize, load_cnt.get(ins.src1 as usize) + 1)
+                    }
+                    cur = ins.next_in_blk
+                }
+            }
+            bi += 1
+        }
+        bi = 0
+        while bi < nblk {
+            let gi = (bb_st + bi) as usize
+            if !im.blocks.data[gi].dead {
+                let mut cur = im.blocks.data[gi].head
+                while cur >= 0 {
+                    let ins = im.insts.data[cur as usize]
+                    if !ins.dead {
+                        if ins.op == IR_ALLOCA && ins.dst >= 0 && ins.dst < rc &&
+                           !esc.get(ins.dst as usize) && load_cnt.get(ins.dst as usize) == 0 {
+                            im.insts.data[cur as usize].dead = true; changed = true
+                        } else if (ins.op == IR_STORE || ins.op == IR_ZERO) && ins.src1 >= 0 && ins.src1 < rc &&
+                                  is_al.get(ins.src1 as usize) && !esc.get(ins.src1 as usize) && load_cnt.get(ins.src1 as usize) == 0 {
+                            im.insts.data[cur as usize].dead = true; changed = true
+                        }
+                    }
+                    cur = ins.next_in_blk
+                }
+            }
+            bi += 1
+        }
+
+        is_al.free(); esc.free(); alias.free(); defs.free()
+        known_val.free(); last_st.free(); load_cnt.free()
+        return changed
+    }
+}
+
+struct ShCseEnt {
+    op: i32
+    ty: i32
+    s1: i32
+    s2: i32
+    imm: i64
+    dst: i32
+}
+
+fn sho_pass_algebraic_cse(im: ptr<IrModule>, fi: usize) -> bool {
+    unsafe {
+        let rc = im.funcs.data[fi].reg_count
+        if rc <= 0 { return false }
+        let nblk = im.funcs.data[fi].bb_count
+        let bb_st = im.funcs.data[fi].bb_start
+        let r_st = im.funcs.data[fi].reg_start
+
+        let mut cv_kind = Vec<i32>::new((rc as usize) + 4) // 0=none, 1=int, 2=bool
+        let mut cv_iv = Vec<i64>::new((rc as usize) + 4)
+        let mut defs = Vec<i32>::new((rc as usize) + 4)
+        let mut alias = Vec<i32>::new((rc as usize) + 4)
+        let mut r: i32 = 0
+        while r < rc { cv_kind.push(0); cv_iv.push(0); defs.push(0); alias.push(r); r += 1 }
+        sho_count_defs(im, fi, &defs)
+
+        let mut bi: i32 = 0
+        while bi < nblk {
+            let gi = (bb_st + bi) as usize
+            if !im.blocks.data[gi].dead {
+                let mut cur = im.blocks.data[gi].head
+                while cur >= 0 {
+                    let ins = im.insts.data[cur as usize]
+                    if !ins.dead && ins.dst >= 0 && ins.dst < rc {
+                        if ins.op == IR_CONST_INT { cv_kind.set(ins.dst as usize, 1); cv_iv.set(ins.dst as usize, ins.ival) }
+                        else if ins.op == IR_CONST_BOOL {
+                            cv_kind.set(ins.dst as usize, 2)
+                            if ins.bval { cv_iv.set(ins.dst as usize, 1) } else { cv_iv.set(ins.dst as usize, 0) }
+                        }
+                    }
+                    cur = ins.next_in_blk
+                }
+            }
+            bi += 1
+        }
+
+        let mut changed: bool = false
+        bi = 0
+        while bi < nblk {
+            let gi = (bb_st + bi) as usize
+            if im.blocks.data[gi].dead { bi += 1; continue }
+            let mut cse = Vec<ShCseEnt>::new(16)
+            let mut cur = im.blocks.data[gi].head
+            while cur >= 0 {
+                let mut skip_cse: bool = false
+                if !im.insts.data[cur as usize].dead {
+                    if im.insts.data[cur as usize].src1 >= 0 {
+                        let nr = sho_resolve_alias(&alias, im.insts.data[cur as usize].src1)
+                        if nr != im.insts.data[cur as usize].src1 { im.insts.data[cur as usize].src1 = nr; changed = true }
+                    }
+                    if im.insts.data[cur as usize].src2 >= 0 {
+                        let nr = sho_resolve_alias(&alias, im.insts.data[cur as usize].src2)
+                        if nr != im.insts.data[cur as usize].src2 { im.insts.data[cur as usize].src2 = nr; changed = true }
+                    }
+                    let op = im.insts.data[cur as usize].op
+                    if op == IR_CALL || op == IR_CALL_INDIRECT {
+                        let mut a: i32 = 0
+                        while a < im.insts.data[cur as usize].arg_count {
+                            let ar = im.call_args.get((im.insts.data[cur as usize].arg_start + a) as usize)
+                            if ar >= 0 {
+                                let nr = sho_resolve_alias(&alias, ar)
+                                if nr != ar { im.call_args.set((im.insts.data[cur as usize].arg_start + a) as usize, nr); changed = true }
+                            }
+                            a += 1
+                        }
+                    }
+
+                    let ins = im.insts.data[cur as usize]
+                    if ins.op == IR_BOUNDS_CHECK && ins.src1 >= 0 && ins.src2 >= 0 &&
+                       defs.get(ins.src1 as usize) == 1 && defs.get(ins.src2 as usize) == 1 &&
+                       cv_kind.get(ins.src1 as usize) == 1 && cv_kind.get(ins.src2 as usize) == 1 {
+                        if (cv_iv.get(ins.src1 as usize) as u64) < (cv_iv.get(ins.src2 as usize) as u64) {
+                            im.insts.data[cur as usize].dead = true; changed = true
+                        }
+                        skip_cse = true
+                    } else if ins.op == IR_CONDBR && ins.true_bb == ins.false_bb {
+                        im.insts.data[cur as usize].op = IR_BR
+                        im.insts.data[cur as usize].src1 = -1
+                        im.insts.data[cur as usize].false_bb = -1
+                        changed = true; skip_cse = true
+                    } else if ins.op == IR_CAST && ins.dst >= 0 && ins.src1 >= 0 &&
+                              defs.get(ins.dst as usize) == 1 && defs.get(ins.src1 as usize) <= 1 &&
+                              sty_equal(im.ast, im.reg_types.get((r_st + ins.dst) as usize), im.reg_types.get((r_st + ins.src1) as usize)) {
+                        alias.set(ins.dst as usize, ins.src1)
+                        im.insts.data[cur as usize].dead = true; changed = true; skip_cse = true
+                    } else if ins.dst >= 0 && defs.get(ins.dst as usize) == 1 && ins.src1 >= 0 && ins.src2 >= 0 &&
+                              ins.ty >= 0 && sty_is_int(im.ast, ins.ty) {
+                        let lc = defs.get(ins.src1 as usize) == 1 && cv_kind.get(ins.src1 as usize) == 1
+                        let rc2 = defs.get(ins.src2 as usize) == 1 && cv_kind.get(ins.src2 as usize) == 1
+                        let lv = cv_iv.get(ins.src1 as usize)
+                        let rv = cv_iv.get(ins.src2 as usize)
+                        let s1_sd = defs.get(ins.src1 as usize) <= 1
+                        let s2_sd = defs.get(ins.src2 as usize) <= 1
+
+                        if ins.op == IR_ADD && rc2 && rv == 0 && s1_sd { alias.set(ins.dst as usize, ins.src1); im.insts.data[cur as usize].dead = true; changed = true; skip_cse = true }
+                        else if ins.op == IR_ADD && lc && lv == 0 && s2_sd { alias.set(ins.dst as usize, ins.src2); im.insts.data[cur as usize].dead = true; changed = true; skip_cse = true }
+                        else if ins.op == IR_SUB && rc2 && rv == 0 && s1_sd { alias.set(ins.dst as usize, ins.src1); im.insts.data[cur as usize].dead = true; changed = true; skip_cse = true }
+                        else if ins.op == IR_SUB && ins.src1 == ins.src2 {
+                            im.insts.data[cur as usize].op = IR_CONST_INT; im.insts.data[cur as usize].src1 = -1; im.insts.data[cur as usize].src2 = -1; im.insts.data[cur as usize].ival = 0
+                            cv_kind.set(ins.dst as usize, 1); cv_iv.set(ins.dst as usize, 0); changed = true; skip_cse = true
+                        } else if ins.op == IR_MUL && rc2 && rv == 1 && s1_sd { alias.set(ins.dst as usize, ins.src1); im.insts.data[cur as usize].dead = true; changed = true; skip_cse = true }
+                        else if ins.op == IR_MUL && lc && lv == 1 && s2_sd { alias.set(ins.dst as usize, ins.src2); im.insts.data[cur as usize].dead = true; changed = true; skip_cse = true }
+                        else if ins.op == IR_MUL && ((rc2 && rv == 0) || (lc && lv == 0)) {
+                            im.insts.data[cur as usize].op = IR_CONST_INT; im.insts.data[cur as usize].src1 = -1; im.insts.data[cur as usize].src2 = -1; im.insts.data[cur as usize].ival = 0
+                            cv_kind.set(ins.dst as usize, 1); cv_iv.set(ins.dst as usize, 0); changed = true; skip_cse = true
+                        } else if ins.op == IR_DIV && rc2 && rv == 1 && s1_sd { alias.set(ins.dst as usize, ins.src1); im.insts.data[cur as usize].dead = true; changed = true; skip_cse = true }
+                        else if ins.op == IR_BIT_AND && ins.src1 == ins.src2 && s1_sd { alias.set(ins.dst as usize, ins.src1); im.insts.data[cur as usize].dead = true; changed = true; skip_cse = true }
+                        else if ins.op == IR_BIT_AND && ((rc2 && rv == 0) || (lc && lv == 0)) {
+                            im.insts.data[cur as usize].op = IR_CONST_INT; im.insts.data[cur as usize].src1 = -1; im.insts.data[cur as usize].src2 = -1; im.insts.data[cur as usize].ival = 0
+                            cv_kind.set(ins.dst as usize, 1); cv_iv.set(ins.dst as usize, 0); changed = true; skip_cse = true
+                        } else if ins.op == IR_BIT_OR && ins.src1 == ins.src2 && s1_sd { alias.set(ins.dst as usize, ins.src1); im.insts.data[cur as usize].dead = true; changed = true; skip_cse = true }
+                        else if ins.op == IR_BIT_OR && rc2 && rv == 0 && s1_sd { alias.set(ins.dst as usize, ins.src1); im.insts.data[cur as usize].dead = true; changed = true; skip_cse = true }
+                        else if ins.op == IR_BIT_OR && lc && lv == 0 && s2_sd { alias.set(ins.dst as usize, ins.src2); im.insts.data[cur as usize].dead = true; changed = true; skip_cse = true }
+                        else if ins.op == IR_BIT_XOR && rc2 && rv == 0 && s1_sd { alias.set(ins.dst as usize, ins.src1); im.insts.data[cur as usize].dead = true; changed = true; skip_cse = true }
+                        else if ins.op == IR_BIT_XOR && lc && lv == 0 && s2_sd { alias.set(ins.dst as usize, ins.src2); im.insts.data[cur as usize].dead = true; changed = true; skip_cse = true }
+                        else if ins.op == IR_BIT_XOR && ins.src1 == ins.src2 {
+                            im.insts.data[cur as usize].op = IR_CONST_INT; im.insts.data[cur as usize].src1 = -1; im.insts.data[cur as usize].src2 = -1; im.insts.data[cur as usize].ival = 0
+                            cv_kind.set(ins.dst as usize, 1); cv_iv.set(ins.dst as usize, 0); changed = true; skip_cse = true
+                        } else if (ins.op == IR_SHL || ins.op == IR_SHR) && rc2 && rv == 0 && s1_sd {
+                            alias.set(ins.dst as usize, ins.src1); im.insts.data[cur as usize].dead = true; changed = true; skip_cse = true
+                        }
+                    }
+
+                    if !skip_cse {
+                        let ins_c = im.insts.data[cur as usize]
+                        let s1_ok = ins_c.src1 < 0 || defs.get(ins_c.src1 as usize) <= 1
+                        let s2_ok = ins_c.src2 < 0 || defs.get(ins_c.src2 as usize) <= 1
+                        if ins_c.dst >= 0 && defs.get(ins_c.dst as usize) == 1 && sho_is_cse_eligible(ins_c.op) && s1_ok && s2_ok {
+                            let mut s1 = ins_c.src1
+                            let mut s2 = ins_c.src2
+                            if sho_is_commutative(ins_c.op) && s2 < s1 { let t = s1; s1 = s2; s2 = t }
+                            let mut imm: i64 = 0
+                            if ins_c.op == IR_FIELD_PTR { imm = ins_c.ival }
+                            let mut hit: i32 = -1
+                            let mut k: usize = 0
+                            while k < cse.count() {
+                                let ce = cse.get(k)
+                                if ce.op == ins_c.op && ce.s1 == s1 && ce.s2 == s2 && ce.imm == imm && sty_equal(im.ast, ce.ty, ins_c.ty) {
+                                    hit = ce.dst; break
+                                }
+                                k += 1
+                            }
+                            if hit >= 0 {
+                                alias.set(ins_c.dst as usize, hit)
+                                im.insts.data[cur as usize].dead = true
+                                changed = true
+                            } else {
+                                cse.push(ShCseEnt { op: ins_c.op, ty: ins_c.ty, s1: s1, s2: s2, imm: imm, dst: ins_c.dst })
+                            }
+                        }
+                    }
+                }
+                cur = im.insts.data[cur as usize].next_in_blk
+            }
+            cse.free()
+            bi += 1
+        }
+        if changed { sho_rewrite_aliases(im, fi, &alias) }
+        cv_kind.free(); cv_iv.free(); defs.free(); alias.free()
+        return changed
+    }
+}
+
+fn sho_pass_strength_reduce(im: ptr<IrModule>, fi: usize) -> bool {
+    unsafe {
+        let rc = im.funcs.data[fi].reg_count
+        if rc <= 0 { return false }
+        let nblk = im.funcs.data[fi].bb_count
+        let bb_st = im.funcs.data[fi].bb_start
+
+        let mut defs = Vec<i32>::new((rc as usize) + 4)
+        let mut cv_kind = Vec<i32>::new((rc as usize) + 4)
+        let mut cv_iv = Vec<i64>::new((rc as usize) + 4)
+        let mut r: i32 = 0
+        while r < rc { defs.push(0); cv_kind.push(0); cv_iv.push(0); r += 1 }
+        sho_count_defs(im, fi, &defs)
+
+        let mut bi: i32 = 0
+        while bi < nblk {
+            let gi = (bb_st + bi) as usize
+            if !im.blocks.data[gi].dead {
+                let mut cur = im.blocks.data[gi].head
+                while cur >= 0 {
+                    let ins = im.insts.data[cur as usize]
+                    if !ins.dead && ins.op == IR_CONST_INT && ins.dst >= 0 && ins.dst < rc {
+                        cv_kind.set(ins.dst as usize, 1); cv_iv.set(ins.dst as usize, ins.ival)
+                    }
+                    cur = ins.next_in_blk
+                }
+            }
+            bi += 1
+        }
+
+        let mut changed: bool = false
+        bi = 0
+        while bi < nblk {
+            let gi = (im.funcs.data[fi].bb_start + bi) as usize
+            if !im.blocks.data[gi].dead {
+                let mut prev: i32 = -1
+                let mut cur = im.blocks.data[gi].head
+                while cur >= 0 {
+                    let ins = im.insts.data[cur as usize]
+                    if !ins.dead && ins.ty >= 0 && sty_is_int(im.ast, ins.ty) &&
+                       ins.src1 >= 0 && ins.src2 >= 0 && ins.src1 < rc && ins.src2 < rc {
+                        let mb = sho_type_bits(im.ast, ins.ty)
+                        if ins.op == IR_MUL {
+                            let mut sh: i32 = -1
+                            let mut base_r: i32 = -1
+                            if defs.get(ins.src2 as usize) == 1 && cv_kind.get(ins.src2 as usize) == 1 {
+                                sh = sho_pow2_shift(cv_iv.get(ins.src2 as usize), mb); base_r = ins.src1
+                            } else if defs.get(ins.src1 as usize) == 1 && cv_kind.get(ins.src1 as usize) == 1 {
+                                sh = sho_pow2_shift(cv_iv.get(ins.src1 as usize), mb); base_r = ins.src2
+                            }
+                            if sh >= 2 {
+                                let sh_r = sho_alloc_reg(im, fi, ins.ty)
+                                let mut ci = irb_blank(IR_CONST_INT, sh_r, ins.ty)
+                                ci.ival = sh as i64; ci.next_in_blk = cur
+                                let c_idx: i32 = im.insts.count() as i32
+                                im.insts.push(ci)
+                                if prev < 0 { im.blocks.data[gi].head = c_idx }
+                                else { im.insts.data[prev as usize].next_in_blk = c_idx }
+                                im.blocks.data[gi].count += 1
+                                im.insts.data[cur as usize].op = IR_SHL
+                                im.insts.data[cur as usize].src1 = base_r
+                                im.insts.data[cur as usize].src2 = sh_r
+                                prev = c_idx
+                                changed = true
+                            }
+                        } else if ins.op == IR_DIV && sty_is_unsigned(im.ast, ins.ty) &&
+                                  defs.get(ins.src2 as usize) == 1 && cv_kind.get(ins.src2 as usize) == 1 {
+                            let sh = sho_pow2_shift(cv_iv.get(ins.src2 as usize), mb)
+                            if sh >= 1 {
+                                let sh_r = sho_alloc_reg(im, fi, ins.ty)
+                                let mut ci = irb_blank(IR_CONST_INT, sh_r, ins.ty)
+                                ci.ival = sh as i64; ci.next_in_blk = cur
+                                let c_idx: i32 = im.insts.count() as i32
+                                im.insts.push(ci)
+                                if prev < 0 { im.blocks.data[gi].head = c_idx }
+                                else { im.insts.data[prev as usize].next_in_blk = c_idx }
+                                im.blocks.data[gi].count += 1
+                                im.insts.data[cur as usize].op = IR_SHR
+                                im.insts.data[cur as usize].src2 = sh_r
+                                prev = c_idx
+                                changed = true
+                            }
+                        } else if ins.op == IR_MOD && sty_is_unsigned(im.ast, ins.ty) &&
+                                  defs.get(ins.src2 as usize) == 1 && cv_kind.get(ins.src2 as usize) == 1 {
+                            let sh = sho_pow2_shift(cv_iv.get(ins.src2 as usize), mb)
+                            if sh >= 1 {
+                                let mk_r = sho_alloc_reg(im, fi, ins.ty)
+                                let mut ci = irb_blank(IR_CONST_INT, mk_r, ins.ty)
+                                ci.ival = cv_iv.get(ins.src2 as usize) - 1; ci.next_in_blk = cur
+                                let c_idx: i32 = im.insts.count() as i32
+                                im.insts.push(ci)
+                                if prev < 0 { im.blocks.data[gi].head = c_idx }
+                                else { im.insts.data[prev as usize].next_in_blk = c_idx }
+                                im.blocks.data[gi].count += 1
+                                im.insts.data[cur as usize].op = IR_BIT_AND
+                                im.insts.data[cur as usize].src2 = mk_r
+                                prev = c_idx
+                                changed = true
+                            }
+                        }
+                    }
+                    prev = cur
+                    cur = im.insts.data[cur as usize].next_in_blk
+                }
+            }
+            bi += 1
+        }
+        defs.free(); cv_kind.free(); cv_iv.free()
+        return changed
+    }
+}
+
+fn sho_find_trampoline(im: ptr<IrModule>, fi: usize, bb_id: i32) -> i32 {
+    unsafe {
+        let fn_d = im.funcs.data[fi]
+        if bb_id <= 0 || bb_id >= fn_d.bb_count { return -1 }
+        let blk = im.blocks.data[(fn_d.bb_start + bb_id) as usize]
+        if blk.dead { return -1 }
+        let mut live_cnt: i32 = 0
+        let mut target: i32 = -1
+        let mut cur = blk.head
+        while cur >= 0 {
+            let ins = im.insts.data[cur as usize]
+            if !ins.dead {
+                live_cnt += 1
+                if live_cnt > 1 { return -1 }
+                if ins.op == IR_BR { target = ins.true_bb }
+                else { return -1 }
+            }
+            cur = ins.next_in_blk
+        }
+        if live_cnt == 1 && target != bb_id { return target }
+    }
+    return -1
+}
+
+fn sho_pass_jump_thread(im: ptr<IrModule>, fi: usize) -> bool {
+    let mut changed: bool = false
+    unsafe {
+        let fn_d = im.funcs.data[fi]
+        let mut bi: i32 = 0
+        while bi < fn_d.bb_count {
+            let gi = (fn_d.bb_start + bi) as usize
+            if !im.blocks.data[gi].dead {
+                let mut cur = im.blocks.data[gi].head
+                while cur >= 0 {
+                    let ins = im.insts.data[cur as usize]
+                    if !ins.dead {
+                        if ins.op == IR_BR {
+                            let nt = sho_find_trampoline(im, fi, ins.true_bb)
+                            if nt >= 0 && nt != ins.true_bb { im.insts.data[cur as usize].true_bb = nt; changed = true }
+                        } else if ins.op == IR_CONDBR {
+                            let nt = sho_find_trampoline(im, fi, ins.true_bb)
+                            if nt >= 0 && nt != ins.true_bb { im.insts.data[cur as usize].true_bb = nt; changed = true }
+                            let nf = sho_find_trampoline(im, fi, ins.false_bb)
+                            if nf >= 0 && nf != ins.false_bb { im.insts.data[cur as usize].false_bb = nf; changed = true }
+                        }
+                    }
+                    cur = ins.next_in_blk
+                }
+            }
+            bi += 1
+        }
+    }
+    return changed
+}
+
+fn sho_pass_fold(im: ptr<IrModule>, fi: usize) -> bool {
+    unsafe {
+        let rc = im.funcs.data[fi].reg_count
+        if rc <= 0 { return false }
+        let nblk = im.funcs.data[fi].bb_count
+        let bb_st = im.funcs.data[fi].bb_start
+        let r_st = im.funcs.data[fi].reg_start
+
+        let mut defs = Vec<i32>::new((rc as usize) + 4)
+        let mut ck = Vec<i32>::new((rc as usize) + 4) // 0=none, 1=int, 2=float, 3=bool
+        let mut iv = Vec<i64>::new((rc as usize) + 4)
+        let mut fv = Vec<f64>::new((rc as usize) + 4)
+        let mut bv = Vec<bool>::new((rc as usize) + 4)
+        let mut r: i32 = 0
+        while r < rc { defs.push(0); ck.push(0); iv.push(0); fv.push(0.0); bv.push(false); r += 1 }
+        sho_count_defs(im, fi, &defs)
+
+        let mut changed: bool = false
+        let mut bi: i32 = 0
+        while bi < nblk {
+            let gi = (bb_st + bi) as usize
+            if im.blocks.data[gi].dead { bi += 1; continue }
+            let mut cur = im.blocks.data[gi].head
+            while cur >= 0 {
+                let ins = im.insts.data[cur as usize]
+                if !ins.dead {
+                    if ins.op == IR_CONST_INT && ins.dst >= 0 {
+                        if defs.get(ins.dst as usize) == 1 {
+                            ck.set(ins.dst as usize, 1); iv.set(ins.dst as usize, sho_trunc_int(ins.ival, im.ast, ins.ty))
+                        }
+                    } else if ins.op == IR_CONST_FLOAT && ins.dst >= 0 {
+                        if defs.get(ins.dst as usize) == 1 { ck.set(ins.dst as usize, 2); fv.set(ins.dst as usize, ins.fval) }
+                    } else if ins.op == IR_CONST_BOOL && ins.dst >= 0 {
+                        if defs.get(ins.dst as usize) == 1 { ck.set(ins.dst as usize, 3); bv.set(ins.dst as usize, ins.bval) }
+                    } else if ins.op == IR_CONDBR && ins.src1 >= 0 && defs.get(ins.src1 as usize) == 1 && ck.get(ins.src1 as usize) == 3 {
+                        let mut tgt = ins.false_bb
+                        if bv.get(ins.src1 as usize) { tgt = ins.true_bb }
+                        im.insts.data[cur as usize].op = IR_BR
+                        im.insts.data[cur as usize].src1 = -1
+                        im.insts.data[cur as usize].true_bb = tgt
+                        im.insts.data[cur as usize].false_bb = -1
+                        changed = true
+                    } else if ins.op == IR_NEG && ins.src1 >= 0 && defs.get(ins.src1 as usize) == 1 {
+                        if ck.get(ins.src1 as usize) == 1 {
+                            let val = sho_trunc_int(-iv.get(ins.src1 as usize), im.ast, ins.ty)
+                            im.insts.data[cur as usize].op = IR_CONST_INT; im.insts.data[cur as usize].src1 = -1; im.insts.data[cur as usize].ival = val
+                            if ins.dst >= 0 && defs.get(ins.dst as usize) == 1 { ck.set(ins.dst as usize, 1); iv.set(ins.dst as usize, val) }
+                            changed = true
+                        } else if ck.get(ins.src1 as usize) == 2 {
+                            let val = -fv.get(ins.src1 as usize)
+                            im.insts.data[cur as usize].op = IR_CONST_FLOAT; im.insts.data[cur as usize].src1 = -1; im.insts.data[cur as usize].fval = val
+                            if ins.dst >= 0 && defs.get(ins.dst as usize) == 1 { ck.set(ins.dst as usize, 2); fv.set(ins.dst as usize, val) }
+                            changed = true
+                        }
+                    } else if ins.op == IR_NOT && ins.src1 >= 0 && defs.get(ins.src1 as usize) == 1 && ck.get(ins.src1 as usize) == 3 {
+                        let bval = !bv.get(ins.src1 as usize)
+                        im.insts.data[cur as usize].op = IR_CONST_BOOL; im.insts.data[cur as usize].src1 = -1; im.insts.data[cur as usize].bval = bval
+                        if ins.dst >= 0 && defs.get(ins.dst as usize) == 1 { ck.set(ins.dst as usize, 3); bv.set(ins.dst as usize, bval) }
+                        changed = true
+                    } else if ins.op == IR_COPY && ins.dst >= 0 && ins.src1 >= 0 && defs.get(ins.src1 as usize) == 1 && ck.get(ins.src1 as usize) != 0 {
+                        let k = ck.get(ins.src1 as usize)
+                        if k == 1 {
+                            let val = iv.get(ins.src1 as usize)
+                            im.insts.data[cur as usize].op = IR_CONST_INT; im.insts.data[cur as usize].src1 = -1; im.insts.data[cur as usize].ival = val
+                            if defs.get(ins.dst as usize) == 1 { ck.set(ins.dst as usize, 1); iv.set(ins.dst as usize, val) }
+                            changed = true
+                        } else if k == 2 {
+                            let val = fv.get(ins.src1 as usize)
+                            im.insts.data[cur as usize].op = IR_CONST_FLOAT; im.insts.data[cur as usize].src1 = -1; im.insts.data[cur as usize].fval = val
+                            if defs.get(ins.dst as usize) == 1 { ck.set(ins.dst as usize, 2); fv.set(ins.dst as usize, val) }
+                            changed = true
+                        } else if k == 3 {
+                            let val = bv.get(ins.src1 as usize)
+                            im.insts.data[cur as usize].op = IR_CONST_BOOL; im.insts.data[cur as usize].src1 = -1; im.insts.data[cur as usize].bval = val
+                            if defs.get(ins.dst as usize) == 1 { ck.set(ins.dst as usize, 3); bv.set(ins.dst as usize, val) }
+                            changed = true
+                        }
+                    } else if ins.op == IR_CAST && ins.src1 >= 0 && defs.get(ins.src1 as usize) == 1 && ck.get(ins.src1 as usize) != 0 {
+                        let k = ck.get(ins.src1 as usize)
+                        if k == 1 && sty_is_float(im.ast, ins.ty) {
+                            let val = iv.get(ins.src1 as usize) as f64
+                            im.insts.data[cur as usize].op = IR_CONST_FLOAT; im.insts.data[cur as usize].src1 = -1; im.insts.data[cur as usize].fval = val
+                            if ins.dst >= 0 && defs.get(ins.dst as usize) == 1 { ck.set(ins.dst as usize, 2); fv.set(ins.dst as usize, val) }
+                            changed = true
+                        } else if k == 2 && sty_is_int(im.ast, ins.ty) {
+                            let val = sho_trunc_int(fv.get(ins.src1 as usize) as i64, im.ast, ins.ty)
+                            im.insts.data[cur as usize].op = IR_CONST_INT; im.insts.data[cur as usize].src1 = -1; im.insts.data[cur as usize].ival = val
+                            if ins.dst >= 0 && defs.get(ins.dst as usize) == 1 { ck.set(ins.dst as usize, 1); iv.set(ins.dst as usize, val) }
+                            changed = true
+                        } else if k == 1 && sty_is_int(im.ast, ins.ty) {
+                            let val = sho_trunc_int(iv.get(ins.src1 as usize), im.ast, ins.ty)
+                            im.insts.data[cur as usize].op = IR_CONST_INT; im.insts.data[cur as usize].src1 = -1; im.insts.data[cur as usize].ival = val
+                            if ins.dst >= 0 && defs.get(ins.dst as usize) == 1 { ck.set(ins.dst as usize, 1); iv.set(ins.dst as usize, val) }
+                            changed = true
+                        }
+                    } else if ins.src1 >= 0 && ins.src2 >= 0 && defs.get(ins.src1 as usize) == 1 && defs.get(ins.src2 as usize) == 1 {
+                        let k1 = ck.get(ins.src1 as usize); let k2 = ck.get(ins.src2 as usize)
+                        if k1 == 1 && k2 == 1 {
+                            let a = iv.get(ins.src1 as usize); let b = iv.get(ins.src2 as usize)
+                            let mut ok: bool = true; let mut ir: i64 = 0; let mut br: bool = false; let mut is_cmp: bool = false
+                            let unsig = sty_is_unsigned(im.ast, ins.ty) || sty_is_unsigned(im.ast, im.reg_types.get((r_st + ins.src1) as usize))
+                            if ins.op == IR_ADD { ir = a + b }
+                            else if ins.op == IR_SUB { ir = a - b }
+                            else if ins.op == IR_MUL { ir = a * b }
+                            else if ins.op == IR_DIV {
+                                if b == 0 || (!unsig && a == (-9223372036854775807 - 1) && b == -1) { ok = false }
+                                else if unsig { ir = ((a as u64) / (b as u64)) as i64 } else { ir = a / b }
+                            } else if ins.op == IR_MOD {
+                                if b == 0 || (!unsig && a == (-9223372036854775807 - 1) && b == -1) { ok = false }
+                                else if unsig { ir = ((a as u64) % (b as u64)) as i64 } else { ir = a % b }
+                            } else if ins.op == IR_BIT_AND { ir = a & b }
+                            else if ins.op == IR_BIT_OR  { ir = a | b }
+                            else if ins.op == IR_BIT_XOR { ir = a ^ b }
+                            else if ins.op == IR_SHL { if b >= 0 && b < 64 { ir = a << b } else { ir = 0 } }
+                            else if ins.op == IR_SHR {
+                                if b >= 0 && b < 64 { if unsig { ir = ((a as u64) >> (b as u64)) as i64 } else { ir = a >> b } }
+                                else { ir = 0 }
+                            }
+                            else if ins.op == IR_EQ  { br = (a == b); is_cmp = true }
+                            else if ins.op == IR_NEQ { br = (a != b); is_cmp = true }
+                            else if ins.op == IR_LT  { is_cmp = true; if unsig { br = (a as u64) < (b as u64) } else { br = a < b } }
+                            else if ins.op == IR_LTE { is_cmp = true; if unsig { br = (a as u64) <= (b as u64) } else { br = a <= b } }
+                            else if ins.op == IR_GT  { is_cmp = true; if unsig { br = (a as u64) > (b as u64) } else { br = a > b } }
+                            else if ins.op == IR_GTE { is_cmp = true; if unsig { br = (a as u64) >= (b as u64) } else { br = a >= b } }
+                            else { ok = false }
+
+                            if ok {
+                                im.insts.data[cur as usize].src1 = -1; im.insts.data[cur as usize].src2 = -1
+                                if is_cmp {
+                                    im.insts.data[cur as usize].op = IR_CONST_BOOL; im.insts.data[cur as usize].bval = br
+                                    if ins.dst >= 0 && defs.get(ins.dst as usize) == 1 { ck.set(ins.dst as usize, 3); bv.set(ins.dst as usize, br) }
+                                } else {
+                                    ir = sho_trunc_int(ir, im.ast, ins.ty)
+                                    im.insts.data[cur as usize].op = IR_CONST_INT; im.insts.data[cur as usize].ival = ir
+                                    if ins.dst >= 0 && defs.get(ins.dst as usize) == 1 { ck.set(ins.dst as usize, 1); iv.set(ins.dst as usize, ir) }
+                                }
+                                changed = true
+                            }
+                        } else if k1 == 2 && k2 == 2 {
+                            let a = fv.get(ins.src1 as usize); let b = fv.get(ins.src2 as usize)
+                            let mut ok: bool = true; let mut fr: f64 = 0.0; let mut br: bool = false; let mut is_cmp: bool = false
+                            if ins.op == IR_ADD { fr = a + b }
+                            else if ins.op == IR_SUB { fr = a - b }
+                            else if ins.op == IR_MUL { fr = a * b }
+                            else if ins.op == IR_DIV { if b == 0.0 { ok = false } else { fr = a / b } }
+                            else if ins.op == IR_EQ  { br = (a == b); is_cmp = true }
+                            else if ins.op == IR_NEQ { br = (a != b); is_cmp = true }
+                            else if ins.op == IR_LT  { br = (a < b);  is_cmp = true }
+                            else if ins.op == IR_LTE { br = (a <= b); is_cmp = true }
+                            else if ins.op == IR_GT  { br = (a > b);  is_cmp = true }
+                            else if ins.op == IR_GTE { br = (a >= b); is_cmp = true }
+                            else { ok = false }
+
+                            if ok {
+                                im.insts.data[cur as usize].src1 = -1; im.insts.data[cur as usize].src2 = -1
+                                if is_cmp {
+                                    im.insts.data[cur as usize].op = IR_CONST_BOOL; im.insts.data[cur as usize].bval = br
+                                    if ins.dst >= 0 && defs.get(ins.dst as usize) == 1 { ck.set(ins.dst as usize, 3); bv.set(ins.dst as usize, br) }
+                                } else {
+                                    im.insts.data[cur as usize].op = IR_CONST_FLOAT; im.insts.data[cur as usize].fval = fr
+                                    if ins.dst >= 0 && defs.get(ins.dst as usize) == 1 { ck.set(ins.dst as usize, 2); fv.set(ins.dst as usize, fr) }
+                                }
+                                changed = true
+                            }
+                        }
+                    }
+                }
+                cur = im.insts.data[cur as usize].next_in_blk
+            }
+            bi += 1
+        }
+        defs.free(); ck.free(); iv.free(); fv.free(); bv.free()
+        return changed
+    }
+}
+
+fn sho_run_intra_loop(im: ptr<IrModule>, fi: usize) -> bool {
+    let mut any: bool = false
+    let mut iter: i32 = 0
+    while iter < 8 {
+        let c0 = sho_pass_copy_prop(im, fi)
+        let c1 = sho_pass_mem_forward_dse(im, fi)
+        let c2 = sho_pass_algebraic_cse(im, fi)
+        let c3 = sho_pass_strength_reduce(im, fi)
+        let c4 = sho_pass_jump_thread(im, fi)
+        let c5 = sho_pass_fold(im, fi)
+        let c6 = sho_pass_dce_and_prune(im, fi)
+        if !c0 && !c1 && !c2 && !c3 && !c4 && !c5 && !c6 { break }
+        any = true
+        iter += 1
+    }
+    return any
+}
+
+fn nx_sh_ir_optimize_advanced(im: ptr<IrModule>) {
+    unsafe {
+        let mut outer: i32 = 0
+        while outer < 3 {
+            let mut any: bool = false
+            let fc = im.funcs.count()
+            let mut i: usize = 0
+            while i < fc {
+                if !im.funcs.data[i].dead && !im.funcs.data[i].is_extern && im.funcs.data[i].bb_count > 0 {
+                    if sho_pass_ssa_mem2reg(im, i) { any = true }
+                    if sho_pass_devirt(im, i) { any = true }
+                    if sho_run_intra_loop(im, i) { any = true }
+                }
+                i += 1
+            }
+            i = 0
+            while i < fc {
+                if !im.funcs.data[i].dead && !im.funcs.data[i].is_extern && im.funcs.data[i].bb_count > 0 {
+                    if sho_pass_licm(im, i) { any = true }
+                }
+                i += 1
+            }
+            if sho_pass_inline_module(im) { any = true }
+            if !any { break }
+            outer += 1
+        }
+
+        let fc = im.funcs.count()
+        let mut i: usize = 0
+        while i < fc {
+            if !im.funcs.data[i].dead && !im.funcs.data[i].is_extern && im.funcs.data[i].bb_count > 0 {
+                sho_pass_ssa_mem2reg(im, i)
+                sho_pass_devirt(im, i)
+                sho_run_intra_loop(im, i)
+            }
+            i += 1
+        }
+        nx_ir_prune_dead(im)
+    }
+}
+
+// ---------------- Target-Independent Linear-Scan Register Allocator ----------------
+
+struct ShRegAlloc {
+    phys_reg: Vec<i32>
+    used_count: i32
+}
+
+fn sh_ra_free(ra: ptr<ShRegAlloc>) {
+    unsafe { ra.phys_reg.free() }
+}
+
+struct ShLiveIv {
+    vreg: i32
+    start: i32
+    end: i32
+}
+
+fn nx_sh_ir_regalloc_linear_scan(im: ptr<IrModule>, fi: usize, max_phys_regs: i32) -> ShRegAlloc {
+    unsafe {
+        let fn_d = im.funcs.data[fi]
+        let rc = fn_d.reg_count
+        let mut ra = ShRegAlloc { phys_reg: Vec<i32>::new((rc as usize) + 2), used_count: 0 }
+        let mut r: i32 = 0
+        while r < rc { ra.phys_reg.push(-1); r += 1 }
+        if rc <= 0 || max_phys_regs <= 0 || fn_d.bb_count <= 0 { return ra }
+
+        let nblk = fn_d.bb_count
+        let r_st = fn_d.reg_start
+        let mut start = Vec<i32>::new((rc as usize) + 2)
+        let mut end = Vec<i32>::new((rc as usize) + 2)
+        let mut elig = Vec<bool>::new((rc as usize) + 2)
+        r = 0
+        while r < rc {
+            start.push(0x3FFFFFFF); end.push(-1)
+            let rt = im.reg_types.get((r_st + r) as usize)
+            let mut ok = rt >= 0 && !sho_is_agg(im.ast, rt) && !sty_is_float(im.ast, rt)
+            if ok && im.ast.stypes.get(rt as usize).kind == TY_VOID { ok = false }
+            elig.push(ok)
+            r += 1
+        }
+
+        let mut cfg = sho_cfg_build(im, fi)
+        let mut bb_st_pos = Vec<i32>::new((nblk as usize) + 2)
+        let mut bb_ed_pos = Vec<i32>::new((nblk as usize) + 2)
+        let mut bi: i32 = 0
+        while bi < nblk { bb_st_pos.push(0); bb_ed_pos.push(0); bi += 1 }
+
+        let mut p: i32 = 0
+        while p < fn_d.param_count {
+            let pr = im.param_regs.get((fn_d.p_start + p) as usize)
+            if pr >= 0 && pr < rc {
+                if 0 < start.get(pr as usize) { start.set(pr as usize, 0) }
+                if 0 > end.get(pr as usize)   { end.set(pr as usize, 0) }
+            }
+            p += 1
+        }
+
+        let mut pos: i32 = 1
+        let mut ri: usize = 0
+        while ri < cfg.rpo_list.count() {
+            let b = cfg.rpo_list.get(ri)
+            let gi = (fn_d.bb_start + b) as usize
+            if !im.blocks.data[gi].dead {
+                bb_st_pos.set(b as usize, pos)
+                let mut cur = im.blocks.data[gi].head
+                while cur >= 0 {
+                    let ins = im.insts.data[cur as usize]
+                    if !ins.dead {
+                        if ins.src1 >= 0 && ins.src1 < rc {
+                            if pos < start.get(ins.src1 as usize) { start.set(ins.src1 as usize, pos) }
+                            if pos > end.get(ins.src1 as usize)   { end.set(ins.src1 as usize, pos) }
+                        }
+                        if ins.src2 >= 0 && ins.src2 < rc {
+                            if pos < start.get(ins.src2 as usize) { start.set(ins.src2 as usize, pos) }
+                            if pos > end.get(ins.src2 as usize)   { end.set(ins.src2 as usize, pos) }
+                        }
+                        if ins.op == IR_CALL || ins.op == IR_CALL_INDIRECT {
+                            let mut a: i32 = 0
+                            while a < ins.arg_count {
+                                let ar = im.call_args.get((ins.arg_start + a) as usize)
+                                if ar >= 0 && ar < rc {
+                                    if pos < start.get(ar as usize) { start.set(ar as usize, pos) }
+                                    if pos > end.get(ar as usize)   { end.set(ar as usize, pos) }
+                                }
+                                a += 1
+                            }
+                        }
+                        if ins.dst >= 0 && ins.dst < rc {
+                            if pos < start.get(ins.dst as usize) { start.set(ins.dst as usize, pos) }
+                            if pos > end.get(ins.dst as usize)   { end.set(ins.dst as usize, pos) }
+                        }
+                        pos += 1
+                    }
+                    cur = ins.next_in_blk
+                }
+                bb_ed_pos.set(b as usize, pos - 1)
+            }
+            ri += 1
+        }
+
+        // Extend live ranges across loop backedges in RPO order
+        ri = 0
+        while ri < cfg.rpo_list.count() {
+            let b = cfg.rpo_list.get(ri)
+            let gi = (fn_d.bb_start + b) as usize
+            if !im.blocks.data[gi].dead {
+                let mut s0: i32 = -1; let mut s1: i32 = -1
+                let sc = sho_blk_succs(im, fi, b, &s0, &s1)
+                let mut sk: i32 = 0
+                while sk < sc {
+                    let mut s = s0; if sk == 1 { s = s1 }
+                    if s >= 0 && cfg.rpo_num.get(s as usize) >= 0 &&
+                       cfg.rpo_num.get(s as usize) <= cfg.rpo_num.get(b as usize) &&
+                       bb_ed_pos.get(b as usize) >= bb_st_pos.get(s as usize) {
+                        let ls = bb_st_pos.get(s as usize)
+                        let le = bb_ed_pos.get(b as usize)
+                        r = 0
+                        while r < rc {
+                            if elig.get(r as usize) && start.get(r as usize) < le &&
+                               end.get(r as usize) >= ls && end.get(r as usize) < le {
+                                end.set(r as usize, le)
+                            }
+                            r += 1
+                        }
+                    }
+                    sk += 1
+                }
+            }
+            ri += 1
+        }
+        sho_cfg_free(&cfg)
+        bb_st_pos.free(); bb_ed_pos.free()
+
+        let mut ivs = Vec<ShLiveIv>::new((rc as usize) + 2)
+        r = 0
+        while r < rc {
+            if elig.get(r as usize) && end.get(r as usize) >= start.get(r as usize) {
+                ivs.push(ShLiveIv { vreg: r, start: start.get(r as usize), end: end.get(r as usize) })
+            }
+            r += 1
+        }
+        elig.free(); start.free(); end.free()
+
+        let iv_cnt: i32 = ivs.count() as i32
+        let mut ii: i32 = 1
+        while ii < iv_cnt {
+            let key = ivs.data[ii as usize]
+            let mut jj = ii - 1
+            while jj >= 0 && (ivs.data[jj as usize].start > key.start ||
+                  (ivs.data[jj as usize].start == key.start && ivs.data[jj as usize].end > key.end)) {
+                ivs.data[(jj + 1) as usize] = ivs.data[jj as usize]
+                jj -= 1
+            }
+            ivs.data[(jj + 1) as usize] = key
+            ii += 1
+        }
+
+        let mut cap = max_phys_regs; if cap > 32 { cap = 32 }
+        let mut act_vr = Vec<i32>::new((cap as usize) + 2)
+        let mut act_ed = Vec<i32>::new((cap as usize) + 2)
+        let mut act_ph = Vec<i32>::new((cap as usize) + 2)
+        let mut pfree = Vec<bool>::new((cap as usize) + 2)
+        let mut k: i32 = 0; while k < cap { act_vr.push(0); act_ed.push(0); act_ph.push(0); pfree.push(true); k += 1 }
+        let mut act_cnt: i32 = 0
+
+        ii = 0
+        while ii < iv_cnt {
+            let cur = ivs.data[ii as usize]
+            let mut w: i32 = 0
+            let mut a: i32 = 0
+            while a < act_cnt {
+                if act_ed.get(a as usize) < cur.start {
+                    pfree.set(act_ph.get(a as usize) as usize, true)
+                } else {
+                    act_vr.set(w as usize, act_vr.get(a as usize))
+                    act_ed.set(w as usize, act_ed.get(a as usize))
+                    act_ph.set(w as usize, act_ph.get(a as usize))
+                    w += 1
+                }
+                a += 1
+            }
+            act_cnt = w
+
+            let mut picked: i32 = -1
+            k = 0
+            while k < cap {
+                if pfree.get(k as usize) { picked = k; break }
+                k += 1
+            }
+            if picked >= 0 {
+                pfree.set(picked as usize, false)
+                ra.phys_reg.set(cur.vreg as usize, picked)
+                if picked + 1 > ra.used_count { ra.used_count = picked + 1 }
+                act_vr.set(act_cnt as usize, cur.vreg)
+                act_ed.set(act_cnt as usize, cur.end)
+                act_ph.set(act_cnt as usize, picked)
+                act_cnt += 1
+            } else if act_cnt > 0 {
+                let mut fur: i32 = 0
+                a = 1
+                while a < act_cnt {
+                    if act_ed.get(a as usize) > act_ed.get(fur as usize) { fur = a }
+                    a += 1
+                }
+                if act_ed.get(fur as usize) > cur.end {
+                    let pr = act_ph.get(fur as usize)
+                    ra.phys_reg.set(act_vr.get(fur as usize) as usize, -1)
+                    ra.phys_reg.set(cur.vreg as usize, pr)
+                    act_vr.set(fur as usize, cur.vreg)
+                    act_ed.set(fur as usize, cur.end)
+                }
+            }
+            ii += 1
+        }
+        act_vr.free(); act_ed.free(); act_ph.free(); pfree.free()
+        ivs.free()
+        return ra
+    }
+}

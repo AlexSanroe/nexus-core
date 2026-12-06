@@ -1,0 +1,248 @@
+// NEXUS v7.2.0 -- Subsystem 15: Cryptography (FIPS 180-4 SHA-256 + RFC 2104 HMAC-SHA256 + RFC 8439 ChaCha20)
+import "std/mem"
+import "std/str"
+import "std/vec"
+
+fn rotr32(x: u32, n: u32) -> u32 { return (x >> n) | (x << (32 - n)) }
+fn rotl32(x: u32, n: u32) -> u32 { return (x << n) | (x >> (32 - n)) }
+
+fn hex_nibble(v: u8) -> u8 {
+    if v < 10 { return ('0' as u8) + v }
+    return ('a' as u8) + (v - 10)
+}
+
+fn ct_eq(a: Str, b: Str) -> bool {
+    if a.len() != b.len() { return false }
+    let mut diff: u8 = 0
+    let mut i: usize = 0
+    while i < a.len() {
+        diff = diff | (a.at(i) ^ b.at(i))
+        i += 1
+    }
+    return diff == 0
+}
+
+fn sha256_raw(msg: Str, out32: ptr<u8>) {
+    let k: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+    ]
+
+    let mut h0: u32 = 0x6a09e667
+    let mut h1: u32 = 0xbb67ae85
+    let mut h2: u32 = 0x3c6ef372
+    let mut h3: u32 = 0xa54ff53a
+    let mut h4: u32 = 0x510e527f
+    let mut h5: u32 = 0x9b05688c
+    let mut h6: u32 = 0x1f83d9ab
+    let mut h7: u32 = 0x5be0cd19
+
+    let mlen: usize = msg.len()
+    let mut padded = Vec<u8>::new(mlen + 72)
+    defer padded.free()
+    let mut pi: usize = 0
+    while pi < mlen { padded.push(msg.at(pi)); pi += 1 }
+    padded.push(0x80)
+    while (padded.count() % 64) != 56 { padded.push(0) }
+    let bit_len: u64 = (mlen as u64) * 8
+    padded.push(((bit_len >> 56) & 0xFF) as u8)
+    padded.push(((bit_len >> 48) & 0xFF) as u8)
+    padded.push(((bit_len >> 40) & 0xFF) as u8)
+    padded.push(((bit_len >> 32) & 0xFF) as u8)
+    padded.push(((bit_len >> 24) & 0xFF) as u8)
+    padded.push(((bit_len >> 16) & 0xFF) as u8)
+    padded.push(((bit_len >> 8)  & 0xFF) as u8)
+    padded.push((bit_len & 0xFF) as u8)
+
+    let total: usize = padded.count()
+    let mut off: usize = 0
+    while off < total {
+        let mut w: [u32; 64] = []
+        let mut i: usize = 0
+        while i < 16 {
+            let base: usize = off + i * 4
+            let b0: u32 = padded.get(base) as u32
+            let b1: u32 = padded.get(base + 1) as u32
+            let b2: u32 = padded.get(base + 2) as u32
+            let b3: u32 = padded.get(base + 3) as u32
+            w[i] = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+            i += 1
+        }
+        while i < 64 {
+            let s0: u32 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3)
+            let s1: u32 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10)
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1
+            i += 1
+        }
+
+        let mut a: u32 = h0; let mut b: u32 = h1; let mut c: u32 = h2; let mut d: u32 = h3
+        let mut e: u32 = h4; let mut f: u32 = h5; let mut g: u32 = h6; let mut h: u32 = h7
+        i = 0
+        while i < 64 {
+            let s1: u32 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
+            let ch: u32 = (e & f) ^ ((e ^ 0xFFFFFFFF) & g)
+            let t1: u32 = h + s1 + ch + k[i] + w[i]
+            let s0: u32 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+            let maj: u32 = (a & b) ^ (a & c) ^ (b & c)
+            let t2: u32 = s0 + maj
+            h = g; g = f; f = e; e = d + t1
+            d = c; c = b; b = a; a = t1 + t2
+            i += 1
+        }
+        h0 += a; h1 += b; h2 += c; h3 += d
+        h4 += e; h5 += f; h6 += g; h7 += h
+        off += 64
+    }
+
+    let words: [u32; 8] = [h0, h1, h2, h3, h4, h5, h6, h7]
+    unsafe {
+        let mut wi: usize = 0
+        while wi < 8 {
+            let wv: u32 = words[wi]
+            out32[wi * 4 + 0] = ((wv >> 24) & 0xFF) as u8
+            out32[wi * 4 + 1] = ((wv >> 16) & 0xFF) as u8
+            out32[wi * 4 + 2] = ((wv >> 8)  & 0xFF) as u8
+            out32[wi * 4 + 3] = (wv & 0xFF) as u8
+            wi += 1
+        }
+    }
+}
+
+fn bytes_to_hex(arena: ptr<Arena>, raw: ptr<u8>, len: usize) -> Str {
+    let mut sb = StrBuilder::in_arena(arena, len * 2 + 4)
+    unsafe {
+        let mut i: usize = 0
+        while i < len {
+            let b: u8 = raw[i]
+            let hi: u8 = hex_nibble((b >> 4) & 0xF)
+            let lo: u8 = hex_nibble(b & 0xF)
+            let mut pair: [u8; 2] = [hi, lo]
+            sb.push_str(Str::from_slice(pair[0..2]))
+            i += 1
+        }
+    }
+    return sb.as_str()
+}
+
+fn sha256_hex(arena: ptr<Arena>, msg: Str) -> Str {
+    let mut d: [u8; 32] = []
+    sha256_raw(msg, &d[0])
+    return bytes_to_hex(arena, &d[0], 32)
+}
+
+// RFC 2104 HMAC-SHA256
+fn hmac_sha256_hex(arena: ptr<Arena>, key: Str, msg: Str) -> Str {
+    let mut k0: [u8; 64] = []
+    if key.len() > 64 {
+        sha256_raw(key, &k0[0])
+    } else {
+        let mut i: usize = 0
+        while i < key.len() { k0[i] = key.at(i); i += 1 }
+    }
+
+    let mlen: usize = msg.len()
+    let in_len: usize = 64 + mlen
+    let mut inner_hash: [u8; 32] = []
+    unsafe {
+        let ibuf = malloc(in_len) as ptr<u8>
+        defer free(ibuf as ptr<void>)
+        let mut i: usize = 0
+        while i < 64 { ibuf[i] = k0[i] ^ 0x36; i += 1 }
+        let mut j: usize = 0
+        while j < mlen { ibuf[64 + j] = msg.at(j); j += 1 }
+        sha256_raw(Str::from_slice(ibuf[0..in_len]), &inner_hash[0])
+    }
+
+    let mut obuf: [u8; 96] = []
+    let mut i: usize = 0
+    while i < 64 { obuf[i] = k0[i] ^ 0x5C; i += 1 }
+    let mut j: usize = 0
+    while j < 32 { obuf[64 + j] = inner_hash[j]; j += 1 }
+
+    let mut final_hash: [u8; 32] = []
+    sha256_raw(Str::from_slice(obuf[0..96]), &final_hash[0])
+    return bytes_to_hex(arena, &final_hash[0], 32)
+}
+
+// RFC 8439 ChaCha20 Stream Cipher
+fn chacha_ld_le32(p: ptr<u8>, off: usize) -> u32 {
+    unsafe {
+        let b0: u32 = p[off] as u32
+        let b1: u32 = p[off + 1] as u32
+        let b2: u32 = p[off + 2] as u32
+        let b3: u32 = p[off + 3] as u32
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    }
+}
+
+fn chacha_qr(st: ptr<u32>, ai: usize, bi: usize, ci: usize, di: usize) {
+    unsafe {
+        let mut a: u32 = st[ai]; let mut b: u32 = st[bi]
+        let mut c: u32 = st[ci]; let mut d: u32 = st[di]
+        a += b; d = rotl32(d ^ a, 16)
+        c += d; b = rotl32(b ^ c, 12)
+        a += b; d = rotl32(d ^ a, 8)
+        c += d; b = rotl32(b ^ c, 7)
+        st[ai] = a; st[bi] = b; st[ci] = c; st[di] = d
+    }
+}
+
+fn chacha20_block(key32: ptr<u8>, counter: u32, nonce12: ptr<u8>, out64: ptr<u8>) {
+    let mut init: [u32; 16] = []
+    init[0] = 0x61707865; init[1] = 0x3320646e; init[2] = 0x79622d32; init[3] = 0x6b206574
+    let mut i: usize = 0
+    while i < 8 { init[4 + i] = chacha_ld_le32(key32, i * 4); i += 1 }
+    init[12] = counter
+    init[13] = chacha_ld_le32(nonce12, 0)
+    init[14] = chacha_ld_le32(nonce12, 4)
+    init[15] = chacha_ld_le32(nonce12, 8)
+
+    let mut st: [u32; 16] = []
+    i = 0
+    while i < 16 { st[i] = init[i]; i += 1 }
+
+    let mut r: usize = 0
+    while r < 10 {
+        chacha_qr(&st[0], 0, 4, 8, 12);  chacha_qr(&st[0], 1, 5, 9, 13)
+        chacha_qr(&st[0], 2, 6, 10, 14); chacha_qr(&st[0], 3, 7, 11, 15)
+        chacha_qr(&st[0], 0, 5, 10, 15); chacha_qr(&st[0], 1, 6, 11, 12)
+        chacha_qr(&st[0], 2, 7, 8, 13);  chacha_qr(&st[0], 3, 4, 9, 14)
+        r += 1
+    }
+
+    unsafe {
+        i = 0
+        while i < 16 {
+            let v: u32 = st[i] + init[i]
+            out64[i * 4 + 0] = (v & 0xFF) as u8
+            out64[i * 4 + 1] = ((v >> 8) & 0xFF) as u8
+            out64[i * 4 + 2] = ((v >> 16) & 0xFF) as u8
+            out64[i * 4 + 3] = ((v >> 24) & 0xFF) as u8
+            i += 1
+        }
+    }
+}
+
+fn chacha20_xor(key32: ptr<u8>, counter: u32, nonce12: ptr<u8>, inp: ptr<u8>, out: ptr<u8>, len: usize) {
+    let mut blk: [u8; 64] = []
+    let mut ctr: u32 = counter
+    let mut off: usize = 0
+    unsafe {
+        while off < len {
+            chacha20_block(key32, ctr, nonce12, &blk[0])
+            ctr += 1
+            let mut j: usize = 0
+            while j < 64 && off + j < len {
+                out[off + j] = inp[off + j] ^ blk[j]
+                j += 1
+            }
+            off += 64
+        }
+    }
+}

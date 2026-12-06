@@ -1,0 +1,10 @@
+app "MyApplication":
+    window:
+        title = "NEXUS v5.0 Native Desktop App"
+        size = 480x260
+        button "Click Me":
+            on click:
+                show "Hello from your compiled NEXUS Desktop App!"
+        button "Exit":
+            on click:
+                close

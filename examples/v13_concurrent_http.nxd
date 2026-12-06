@@ -1,0 +1,21 @@
+// NEXUS v13.0.0 -- Multi-Threaded Concurrent HTTP/1.1 Server + Native HTTP Client Proof
+req_count = 0
+
+fn handle_concurrent(req) {
+    req_count += 1
+    if req.path == "/ping" {
+        return { status: 200, content_type: "application/json", body: json_stringify({ ok: true, seq: req_count, body: req.body }) }
+    }
+    return { status: 404, content_type: "application/json", body: "{\"error\":\"not found\"}" }
+}
+
+args = cli_args()
+if len(args) >= 1 and args[0] == "--server" {
+    served = http_serve(8789, 21, "handle_concurrent")
+    print("[NEXUS MT-HTTP] Concurrently served", served, "requests cleanly!")
+} else if len(args) >= 1 and args[0] == "--client" {
+    r = http_request("POST", "127.0.0.1", 8789, "/ping", "hello-from-nexus-client")
+    data = json_parse(r.body)
+    assert(r.status == 200 and data.ok == true and data.body == "hello-from-nexus-client", "Native NEXUS HTTP client round-trip failed")
+    print("[PASS] Native NEXUS http_request() -> status=" + r.status + " seq=" + data.seq)
+}

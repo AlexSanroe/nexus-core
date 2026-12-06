@@ -1,0 +1,102 @@
+// NEXUS Universal Expansion Chunk 4: std/dataframe + std/nn (Adam + Softmax + Cross-Entropy + Mini-Batch)
+import "std/test" as t
+import "std/dataframe" as df
+import "std/nn" as nn
+
+fn test_dataframe_pipeline() {
+    csv_in = "dept,name,salary,bonus\neng,Asha,120,15\neng,Ravi,100,10\nsales,Maya,90,25\nsales,Dev,110,20\n"
+    tbl = df.from_csv(csv_in, true)
+    t.assert_eq(tbl.count(), 4, "row count")
+
+    fn total_pay(r) { return r["salary"] + r["bonus"] }
+    tbl2 = tbl.add_col("total", total_pay)
+    sorted = tbl2.sort_by("total", true)
+    t.assert_eq(sorted.rows[0]["name"], "Asha", "descending sort top row")
+    t.assert_near(sorted.rows[0]["total"], 135.0, 0.0001, "computed column exact")
+
+    fn high_earner(r) { return r["total"] >= 120.0 }
+    hi = tbl2.filter(high_earner)
+    t.assert_eq(hi.count(), 2, "filter count")
+
+    grp = tbl2.group_agg("dept", "salary")
+    t.assert_near(grp["eng"]["mean"], 110.0, 0.0001, "group_agg eng mean")
+    t.assert_near(grp["sales"]["sum"], 200.0, 0.0001, "group_agg sales sum")
+
+    desc = tbl.describe_col("salary")
+    t.assert_near(desc.mean, 105.0, 0.0001, "describe mean")
+    t.assert_near(desc.min, 90.0, 0.0001, "describe min")
+    t.assert_near(desc.max, 120.0, 0.0001, "describe max")
+
+    // CSV disk round-trip
+    p = "build/v32_df_out.csv"
+    t.assert_true(df.write_csv(sorted.select(["name", "total"]), p), "write_csv")
+    reloaded = df.read_csv(p, true)
+    t.assert_eq(reloaded.count(), 4, "reloaded CSV row count")
+    t.assert_near(reloaded.rows[0]["total"], 135.0, 0.0001, "reloaded CSV numeric coercion")
+}
+
+fn test_dataframe_to_adam_softmax_nn() {
+    math_seed(777)
+    // Build a 60-row 3-class dataset inside a DataFrame, then export straight to AVX2 tensors
+    rows = []
+    labels = []
+    i = 0
+    while i < 60 {
+        cls = i % 3
+        list_push(labels, cls)
+        f0 = 0.0; f1 = 0.0; f2 = 0.0; f3 = 0.0
+        if cls == 0 {
+            f0 = 0.1 + math_rand() * 0.2; f1 = 0.8 + math_rand() * 0.2
+            f2 = 0.1 + math_rand() * 0.2; f3 = 0.2 + math_rand() * 0.2
+        } else if cls == 1 {
+            f0 = 0.8 + math_rand() * 0.2; f1 = 0.2 + math_rand() * 0.2
+            f2 = 0.8 + math_rand() * 0.2; f3 = 0.1 + math_rand() * 0.2
+        } else {
+            f0 = 0.2 + math_rand() * 0.2; f1 = 0.1 + math_rand() * 0.2
+            f2 = 0.8 + math_rand() * 0.2; f3 = 0.8 + math_rand() * 0.2
+        }
+        list_push(rows, {
+            f0: f0, f1: f1, f2: f2, f3: f3,
+            y0: cls == 0 ? 1.0 : 0.0,
+            y1: cls == 1 ? 1.0 : 0.0,
+            y2: cls == 2 ? 1.0 : 0.0
+        })
+        i += 1
+    }
+    ds = df.from_rows(["f0", "f1", "f2", "f3", "y0", "y1", "y2"], rows)
+    X = ds.to_tensor(["f0", "f1", "f2", "f3"])
+    Y = ds.to_tensor(["y0", "y1", "y2"])
+
+    // Softmax sanity check
+    sm = nn.softmax_rows(tensor_from([1.0, 2.0, 3.0]), 1, 3)
+    t.assert_near(sm[0] + sm[1] + sm[2], 1.0, 0.00001, "softmax sums to 1")
+    t.assert_true(sm[2] > sm[1] and sm[1] > sm[0], "softmax preserves ordering")
+
+    // Train 4->16(ReLU)->3(Linear logits) with Adam + Cross-Entropy + Mini-Batches of 15
+    model = nn.Sequential([
+        nn.Dense(4, 16, "relu"),
+        nn.Dense(16, 3, "linear")
+    ])
+    t0 = time_ms()
+    fit = model.fit_minibatch(X, Y, 60, 4, 3, 15, 80, 0.03, "adam", "cross_entropy")
+    t1 = time_ms()
+    preds = model.predict_classes(X, 60)
+    acc = nn.accuracy(preds, labels)
+    t.assert_true(acc >= 98.0 and fit.final_loss < 0.08, "Adam+CE convergence (acc=${acc}%, loss=${fit.final_loss})")
+
+    // Save & reload check
+    mp = "build/v32_adam_ce_model.json"
+    t.assert_true(model.save(mp), "save Adam model")
+    reloaded = nn.load_model(mp)
+    racc = nn.accuracy(reloaded.predict_classes(X, 60), labels)
+    t.assert_eq(racc, acc, "reloaded Adam model accuracy exact")
+    print("  [ML] DataFrame->AVX2 Adam+Softmax+CrossEntropy: 80 epochs (bs=15) in ${t1 - t0} ms | Acc=${acc}% | Loss=${fit.final_loss}")
+}
+
+s = t.suite("ml-and-dataframe")
+s.test("dataframe_csv_group_sort_tensor", test_dataframe_pipeline)
+s.test("adam_softmax_crossentropy_minibatch", test_dataframe_to_adam_softmax_nn)
+res = s.run()
+assert(res.failed == 0 and res.passed == 2, "v32 ML & DataFrame suite failed")
+
+print("[PASS] v32 Advanced AI/ML (Adam + Softmax + Cross-Entropy + Mini-Batch) & DataFrame Verified!")

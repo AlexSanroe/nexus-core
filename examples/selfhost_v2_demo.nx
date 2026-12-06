@@ -1,0 +1,24 @@
+const TARGET_N: i64 = 10
+
+fn fib(n: i64) -> i64 {
+    if n <= 1 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn main() -> i32 {
+    println("=== Hello from NEXUS Stage-2 Self-Hosted Binary (ZERO C / ZERO GCC)! ===")
+    let f: i64 = fib(TARGET_N)
+    let mut tri: i64 = 0
+    for i in 1..11 {
+        tri += i
+    }
+    print_int(f)
+    print_int(tri)
+    if f == 55 && tri == 55 && !(f != tri) {
+        println("[OK] fib(10) == 55 and for-loop sum(1..11) == 55 verified!")
+        return 55
+    }
+    return 1
+}

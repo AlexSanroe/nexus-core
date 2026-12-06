@@ -1,0 +1,181 @@
+import "std/test"
+
+let mut RES_DROPS: i64 = 0
+let mut RES_TAG_SUM: i64 = 0
+
+struct Res {
+    tag: i64
+}
+
+impl Res {
+    fn new(t: i64) -> Res {
+        return Res { tag: t }
+    }
+
+    fn peek(self) -> i64 {
+        return self.tag
+    }
+
+    fn drop(mut self) {
+        if self.tag > 0 {
+            RES_DROPS += 1
+            RES_TAG_SUM += self.tag
+            self.tag = 0
+        }
+    }
+}
+
+struct PairRes {
+    left: Res
+    right: Res
+}
+
+trait Score {
+    fn points(self) -> i64
+}
+
+struct Card {
+    pts: i64
+}
+
+impl Score for Card {
+    fn points(self) -> i64 {
+        return self.pts * 2
+    }
+}
+
+struct Bonus {
+    base: i64
+}
+
+impl Score for Bonus {
+    fn points(self) -> i64 {
+        return self.base + 10
+    }
+}
+
+fn pick_hi<T>(a: T, b: T) -> T {
+    if a > b { return a }
+    return b
+}
+
+fn combine_scores<T: Score>(a: T, b: T) -> i64 {
+    return a.points() + b.points()
+}
+
+fn consume_res(r: Res) -> i64 {
+    return r.peek()
+}
+
+fn cond_move_res(do_early: bool, do_move: bool) -> i64 {
+    let r = Res::new(10)
+    if do_early {
+        return 1
+    }
+    if do_move {
+        return consume_res(r) + 100
+    }
+    return r.peek()
+}
+
+fn make_counter(start: i64, step: i64) -> Fn() -> i64 {
+    let mut cur = start
+    return || -> i64 {
+        let out = cur
+        cur += step
+        return out
+    }
+}
+
+fn make_nested_adder(k: i64) -> Fn(i64) -> Fn(i64) -> i64 {
+    return |a: i64| -> Fn(i64) -> i64 {
+        return |b: i64| -> i64 {
+            return k + a + b
+        }
+    }
+}
+
+fn apply_twice(f: Fn(i64) -> i64, x: i64) -> i64 {
+    return f(f(x))
+}
+
+fn add_seven(x: i64) -> i64 {
+    return x + 7
+}
+
+fn main() -> i32 {
+    // 1. Capturing closures + mutable stateful closure + nested capture + fn coercion + type inference
+    let mut cnt = make_counter(10, 5)
+    assert_eq_i64(cnt(), 10, "counter call 1")
+    assert_eq_i64(cnt(), 15, "counter call 2")
+    assert_eq_i64(cnt(), 20, "counter call 3")
+
+    let mk = make_nested_adder(100)
+    let f20 = mk(20)
+    assert_eq_i64(f20(3), 123, "nested closure call")
+    assert_eq_i64(mk(40)(5), 145, "rvalue chained nested closure call")
+
+    let off = 11
+    let inc_off: Fn(i64) -> i64 = |v| => v + off
+    assert_eq_i64(apply_twice(inc_off, 10), 32, "closure passed to Fn param twice")
+    assert_eq_i64(apply_twice(add_seven, 10), 24, "named fn coerced to Fn param")
+    assert_eq_i64(apply_twice(|v| => v * 2, 3), 12, "inferred lambda coerced to Fn param")
+
+    // 2. Generic Function Type Inference + Trait Bounds
+    assert_eq_i64(pick_hi(17, 42), 42, "inferred generic pick_hi<i64>")
+    let fv: f64 = 3.25
+    assert_near_f64(pick_hi(fv, 1.5), 3.25, 0.0001, "inferred generic pick_hi<f64> with hint")
+    assert_eq_i64(combine_scores<Card>(Card { pts: 4 }, Card { pts: 6 }), 20, "explicit bound Card")
+    assert_eq_i64(combine_scores(Bonus { base: 5 }, Bonus { base: 15 }), 40, "inferred bound Bonus")
+
+    // 3. Ownership, Move Semantics, Conditional RAII Drop Guards, Overwrite & Composite Drops
+    RES_DROPS = 0
+    RES_TAG_SUM = 0
+
+    assert_eq_i64(cond_move_res(true, true), 1, "early exit drops owned local")
+    assert_eq_i64(RES_DROPS, 1, "drops after early exit = 1")
+    assert_eq_i64(RES_TAG_SUM, 10, "tag sum after early exit = 10")
+
+    assert_eq_i64(cond_move_res(false, true), 110, "conditional move transfers ownership")
+    assert_eq_i64(RES_DROPS, 2, "drops after conditional move = 2 (no double drop)")
+    assert_eq_i64(RES_TAG_SUM, 20, "tag sum after conditional move = 20")
+
+    assert_eq_i64(cond_move_res(false, false), 10, "unmoved path drops on return")
+    assert_eq_i64(RES_DROPS, 3, "drops after unmoved path = 3")
+    assert_eq_i64(RES_TAG_SUM, 30, "tag sum after unmoved path = 30")
+
+    RES_DROPS = 0
+    RES_TAG_SUM = 0
+    {
+        let mut w = Res::new(20)
+        w = Res::new(30) // overwrite drops old (20)
+        assert_eq_i64(consume_res(w), 30, "move after overwrite")
+        w = Res::new(40) // reinit after move
+    }
+    assert_eq_i64(RES_DROPS, 3, "overwrite + move + reinit drops = 3")
+    assert_eq_i64(RES_TAG_SUM, 90, "overwrite + move + reinit tag sum = 20+30+40")
+
+    RES_DROPS = 0
+    RES_TAG_SUM = 0
+    {
+        let pr = PairRes { left: Res::new(3), right: Res::new(7) }
+        assert_eq_i64(pr.left.peek() + pr.right.peek(), 10, "composite owned fields readable")
+    }
+    assert_eq_i64(RES_DROPS, 2, "composite auto-synthesized drop count = 2")
+    assert_eq_i64(RES_TAG_SUM, 10, "composite auto-synthesized drop tag sum = 10")
+
+    // 4. Owned move into capturing closure + early exit guard
+    RES_DROPS = 0
+    RES_TAG_SUM = 0
+    {
+        let cr = Res::new(55)
+        let run_cr = || -> i64 {
+            return consume_res(cr)
+        }
+        assert_eq_i64(run_cr(), 55, "closure consumes captured owned Res once")
+    }
+    assert_eq_i64(RES_DROPS, 1, "closure capture move drops exactly once")
+    assert_eq_i64(RES_TAG_SUM, 55, "closure capture drop tag sum = 55")
+
+    return 0
+}

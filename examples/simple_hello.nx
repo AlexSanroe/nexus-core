@@ -1,0 +1,7 @@
+import "std/simple"
+
+fn main() -> i32 {
+    show("NEXUS v4.0.0 Zero-GCC Deployed App Running!")
+    show_int(2026)
+    return 0
+}

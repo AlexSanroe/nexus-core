@@ -1,0 +1,646 @@
+// NEXUS Self-Hosted Compiler -- Hygienic Token-Tree Macro Expander
+import "lexer.nx"
+
+const NX_MACRO_MAX_DEPTH: i32 = 64
+
+const MFRAG_TT: i32    = 0
+const MFRAG_EXPR: i32  = 1
+const MFRAG_IDENT: i32 = 2
+const MFRAG_TY: i32    = 3
+const MFRAG_STMT: i32  = 4
+const MFRAG_BLOCK: i32 = 5
+
+struct MacroParam {
+    name: Str
+    kind: i32
+    has_dollar: bool
+}
+
+struct MacroDef {
+    name: Str
+    p_start: i32
+    p_count: i32
+    b_start: i32
+    b_count: i32
+    span: Span
+}
+
+struct MacroTable {
+    pool: ptr<MemPool>
+    defs: Vec<MacroDef>
+    params: Vec<MacroParam>
+    body_toks: Vec<Token>
+    hyg_seq: i64
+}
+
+fn nx_macro_table_new(p: ptr<MemPool>) -> MacroTable {
+    return MacroTable {
+        pool: p,
+        defs: Vec<MacroDef>::new(16),
+        params: Vec<MacroParam>::new(32),
+        body_toks: Vec<Token>::new(256),
+        hyg_seq: 0
+    }
+}
+
+fn nx_macro_table_free(mt: ptr<MacroTable>) {
+    unsafe {
+        mt.defs.free()
+        mt.params.free()
+        mt.body_toks.free()
+    }
+}
+
+fn nxm_find(mt: ptr<MacroTable>, name: Str) -> i32 {
+    unsafe {
+        let mut i: usize = 0
+        while i < mt.defs.count() {
+            if mt.defs.get(i).name.eq(name) { return i as i32 }
+            i += 1
+        }
+    }
+    return -1
+}
+
+fn nxm_skip_nl(toks: ptr<Vec<Token> >, start: usize, end_idx: usize) -> usize {
+    let mut i = start
+    unsafe {
+        while i < end_idx && toks.get(i).kind == TK_NL { i += 1 }
+    }
+    return i
+}
+
+fn nxm_skip_nl_arr(toks: ptr<Vec<Token> >, start: usize) -> usize {
+    unsafe { return nxm_skip_nl(toks, start, toks.count()) }
+}
+
+fn nxm_parse_frag_kind(reg: ptr<SrcRegistry>, p: ptr<MemPool>, sp: Span, kw: Str) -> i32 {
+    if kw.eq(Str::from_cstr("expr"))  { return MFRAG_EXPR }
+    if kw.eq(Str::from_cstr("ident")) { return MFRAG_IDENT }
+    if kw.eq(Str::from_cstr("ty"))    { return MFRAG_TY }
+    if kw.eq(Str::from_cstr("stmt"))  { return MFRAG_STMT }
+    if kw.eq(Str::from_cstr("block")) { return MFRAG_BLOCK }
+    if kw.eq(Str::from_cstr("tt"))    { return MFRAG_TT }
+    diag_err(reg, p, sp, pool_cat3(p, Str::from_cstr("unknown macro fragment specifier '"), kw, Str::from_cstr("' (expected expr, ident, ty, stmt, block, or tt)")))
+    return MFRAG_TT
+}
+
+fn nxm_find_param(mt: ptr<MacroTable>, def_idx: i32, name: Str) -> i32 {
+    unsafe {
+        let d = mt.defs.get(def_idx as usize)
+        let mut i: i32 = 0
+        while i < d.p_count {
+            if mt.params.get((d.p_start + i) as usize).name.eq(name) { return i }
+            i += 1
+        }
+    }
+    return -1
+}
+
+fn nxm_tok_span(t: Token, sp: Span) -> Token {
+    return Token { kind: t.kind, text: t.text, ival: t.ival, fval: t.fval, span: sp }
+}
+
+fn nx_macro_collect_and_strip(mt: ptr<MacroTable>, reg: ptr<SrcRegistry>, in_toks: ptr<Vec<Token> >) -> Vec<Token> {
+    unsafe {
+        let p = mt.pool
+        let cnt: usize = in_toks.count()
+        let mut out = Vec<Token>::new(cnt + 8)
+        let mut depth: i32 = 0
+        let mut i: usize = 0
+
+        while i < cnt {
+            let t = in_toks.get(i)
+            if t.kind == TK_EOF {
+                out.push(t)
+                break
+            }
+            if depth == 0 && t.kind == TK_IMPORT {
+                if i + 1 < cnt && in_toks.get(i + 1).kind == TK_STR {
+                    i += 2
+                    continue
+                }
+            }
+            if depth == 0 && t.kind == TK_MACRO {
+                let def_sp = t.span
+                i = nxm_skip_nl_arr(in_toks, i + 1)
+                if i >= cnt || in_toks.get(i).kind != TK_IDENT {
+                    let mut esp = def_sp
+                    if i < cnt { esp = in_toks.get(i).span }
+                    diag_err(reg, p, esp, Str::from_cstr("expected macro name after 'macro'"))
+                    break
+                }
+                let mname = in_toks.get(i).text
+                let m_sp = in_toks.get(i).span
+                if nxm_find(mt, mname) >= 0 {
+                    diag_err(reg, p, m_sp, pool_cat3(p, Str::from_cstr("duplicate macro definition '"), mname, Str::from_cstr("'")))
+                }
+                i = nxm_skip_nl_arr(in_toks, i + 1)
+                if i >= cnt || in_toks.get(i).kind != TK_LP {
+                    let mut esp = def_sp
+                    if i < cnt { esp = in_toks.get(i).span }
+                    diag_err(reg, p, esp, pool_cat3(p, Str::from_cstr("expected '(' after macro name '"), mname, Str::from_cstr("'")))
+                    break
+                }
+                i = nxm_skip_nl_arr(in_toks, i + 1)
+
+                let mut tmp_params = Vec<MacroParam>::new(4)
+                while i < cnt && in_toks.get(i).kind != TK_RP && in_toks.get(i).kind != TK_EOF {
+                    let mut hd: bool = false
+                    if in_toks.get(i).kind == TK_DOLLAR {
+                        hd = true
+                        i += 1
+                    }
+                    if i >= cnt || in_toks.get(i).kind != TK_IDENT {
+                        let mut esp = def_sp
+                        if i < cnt { esp = in_toks.get(i).span }
+                        diag_err(reg, p, esp, pool_cat3(p, Str::from_cstr("expected parameter name in macro '"), mname, Str::from_cstr("'")))
+                        break
+                    }
+                    let pnm = in_toks.get(i).text
+                    let p_sp = in_toks.get(i).span
+                    let mut k: usize = 0
+                    while k < tmp_params.count() {
+                        if tmp_params.get(k).name.eq(pnm) {
+                            diag_err(reg, p, p_sp, pool_cat3(p, Str::from_cstr("duplicate parameter '"), pnm, Str::from_cstr("' in macro")))
+                        }
+                        k += 1
+                    }
+                    let mut fk: i32 = MFRAG_TT
+                    i = nxm_skip_nl_arr(in_toks, i + 1)
+                    if i < cnt && in_toks.get(i).kind == TK_COLON {
+                        i = nxm_skip_nl_arr(in_toks, i + 1)
+                        if i >= cnt || in_toks.get(i).kind != TK_IDENT {
+                            let mut esp = def_sp
+                            if i < cnt { esp = in_toks.get(i).span }
+                            diag_err(reg, p, esp, pool_cat3(p, Str::from_cstr("expected fragment specifier after ':' in macro '"), mname, Str::from_cstr("'")))
+                            break
+                        }
+                        fk = nxm_parse_frag_kind(reg, p, in_toks.get(i).span, in_toks.get(i).text)
+                        i = nxm_skip_nl_arr(in_toks, i + 1)
+                    }
+                    tmp_params.push(MacroParam { name: pnm, kind: fk, has_dollar: hd })
+                    if i < cnt && in_toks.get(i).kind == TK_COMMA {
+                        i = nxm_skip_nl_arr(in_toks, i + 1)
+                    } else if i < cnt && in_toks.get(i).kind != TK_RP {
+                        diag_err(reg, p, in_toks.get(i).span, pool_cat3(p, Str::from_cstr("expected ',' or ')' in macro '"), mname, Str::from_cstr("' parameter list")))
+                        break
+                    }
+                }
+                if i >= cnt || in_toks.get(i).kind != TK_RP {
+                    tmp_params.free()
+                    diag_err(reg, p, def_sp, pool_cat3(p, Str::from_cstr("unterminated parameter list for macro '"), mname, Str::from_cstr("'")))
+                    break
+                }
+                i = nxm_skip_nl_arr(in_toks, i + 1)
+                if i >= cnt || in_toks.get(i).kind != TK_LB {
+                    tmp_params.free()
+                    let mut esp = def_sp
+                    if i < cnt { esp = in_toks.get(i).span }
+                    diag_err(reg, p, esp, pool_cat3(p, Str::from_cstr("expected '{' before macro '"), mname, Str::from_cstr("' body")))
+                    break
+                }
+                i += 1
+                let mut bd: i32 = 1
+                let mut b_start: usize = i
+                while i < cnt && in_toks.get(i).kind != TK_EOF && bd > 0 {
+                    let bk = in_toks.get(i).kind
+                    if bk == TK_LB { bd += 1 }
+                    else if bk == TK_RB {
+                        bd -= 1
+                        if bd == 0 { break }
+                    }
+                    i += 1
+                }
+                if bd != 0 {
+                    tmp_params.free()
+                    diag_err(reg, p, def_sp, pool_cat3(p, Str::from_cstr("unterminated body for macro '"), mname, Str::from_cstr("'")))
+                    break
+                }
+                let mut b_end: usize = i
+                i += 1
+
+                while b_start < b_end && in_toks.get(b_start).kind == TK_NL { b_start += 1 }
+                while b_end > b_start && in_toks.get(b_end - 1).kind == TK_NL { b_end -= 1 }
+
+                let p_st: i32 = mt.params.count() as i32
+                let p_cnt: i32 = tmp_params.count() as i32
+                let mut pk: usize = 0
+                while pk < tmp_params.count() { mt.params.push(tmp_params.get(pk)); pk += 1 }
+                tmp_params.free()
+
+                let b_st: i32 = mt.body_toks.count() as i32
+                let b_cnt: i32 = (b_end - b_start) as i32
+                let mut bi: usize = b_start
+                while bi < b_end { mt.body_toks.push(in_toks.get(bi)); bi += 1 }
+
+                mt.defs.push(MacroDef {
+                    name: mname, p_start: p_st, p_count: p_cnt,
+                    b_start: b_st, b_count: b_cnt, span: def_sp
+                })
+                continue
+            }
+
+            if t.kind == TK_LB { depth += 1 }
+            else if t.kind == TK_RB && depth > 0 { depth -= 1 }
+            out.push(t)
+            i += 1
+        }
+        return out
+    }
+}
+
+struct HygRange {
+    name: Str
+    start: usize
+    end: usize
+}
+
+fn nxm_match_brace_from(toks: ptr<Vec<Token> >, b_start: usize, n: usize, open_rel: usize) -> usize {
+    unsafe {
+        let mut d: i32 = 0
+        let mut i: usize = open_rel
+        while i < n {
+            let k = toks.get(b_start + i).kind
+            if k == TK_LB { d += 1 }
+            else if k == TK_RB {
+                d -= 1
+                if d == 0 { return i }
+            }
+            i += 1
+        }
+    }
+    if n > 0 { return n - 1 }
+    return 0
+}
+
+fn nxm_is_lambda_pipe_start(prev: i32, idx: usize) -> bool {
+    if idx == 0 { return true }
+    return prev == TK_ASSIGN || prev == TK_LP || prev == TK_LBR || prev == TK_LB ||
+           prev == TK_COMMA || prev == TK_COLON || prev == TK_RETURN || prev == TK_FATARROW ||
+           prev == TK_ARROW || prev == TK_NL || prev == TK_SEMI || prev == TK_BANG ||
+           prev == TK_PLUS || prev == TK_MINUS || prev == TK_STAR || prev == TK_SLASH ||
+           prev == TK_MOD || prev == TK_EQ || prev == TK_NEQ || prev == TK_LT ||
+           prev == TK_LTE || prev == TK_GT || prev == TK_GTE || prev == TK_AND || prev == TK_OR ||
+           prev == TK_AMP || prev == TK_PIPE || prev == TK_CARET || prev == TK_SHL || prev == TK_SHR
+}
+
+fn nxm_skip_nl_body(toks: ptr<Vec<Token> >, b_start: usize, n: usize, rel: usize) -> usize {
+    unsafe {
+        let mut r = rel
+        while r < n && toks.get(b_start + r).kind == TK_NL { r += 1 }
+        return r
+    }
+}
+
+fn nxm_collect_hyg_ranges(mt: ptr<MacroTable>, def_idx: i32,
+                          ranges: ptr<Vec<HygRange> >, lam_hdr: ptr<Vec<bool> >) {
+    unsafe {
+        let d = mt.defs.get(def_idx as usize)
+        let bs: usize = d.b_start as usize
+        let n: usize = d.b_count as usize
+        let mut li: usize = 0
+        while li < n { lam_hdr.push(false); li += 1 }
+
+        let mut bstack = Vec<usize>::new(16)
+        let mut prev: i32 = TK_EOF
+        let mut prev2: i32 = TK_EOF
+
+        let mut j: usize = 0
+        while j < n {
+            let tok = mt.body_toks.get(bs + j)
+            let k = tok.kind
+            if k == TK_LB { bstack.push(j) }
+            else if k == TK_RB && bstack.count() > 0 { bstack.pop() }
+
+            if k == TK_IDENT {
+                let mut is_b: bool = false
+                let mut is_for: bool = false
+                let mut sc_end: usize = 0
+                if n > 0 { sc_end = n - 1 }
+
+                if prev == TK_LET && prev2 != TK_DOLLAR { is_b = true }
+                else if prev == TK_MUT && prev2 == TK_LET { is_b = true }
+                else if prev == TK_FOR {
+                    let nxt = nxm_skip_nl_body(&mt.body_toks, bs, n, j + 1)
+                    if nxt < n && mt.body_toks.get(bs + nxt).kind == TK_IN {
+                        is_b = true
+                        is_for = true
+                    }
+                }
+
+                if is_b && nxm_find_param(mt, def_idx, tok.text) < 0 {
+                    if is_for {
+                        let mut scan: usize = j + 1
+                        let mut pd: i32 = 0
+                        let mut ad: i32 = 0
+                        while scan < n {
+                            let sk = mt.body_toks.get(bs + scan).kind
+                            if sk == TK_LP { pd += 1 }
+                            else if sk == TK_RP && pd > 0 { pd -= 1 }
+                            else if sk == TK_LBR { ad += 1 }
+                            else if sk == TK_RBR && ad > 0 { ad -= 1 }
+                            else if sk == TK_LB && pd == 0 && ad == 0 {
+                                sc_end = nxm_match_brace_from(&mt.body_toks, bs, n, scan)
+                                break
+                            }
+                            scan += 1
+                        }
+                    } else if bstack.count() > 0 {
+                        sc_end = nxm_match_brace_from(&mt.body_toks, bs, n, bstack.get(bstack.count() - 1))
+                    }
+                    ranges.push(HygRange { name: tok.text, start: j, end: sc_end })
+                }
+            } else if k == TK_PIPE && nxm_is_lambda_pipe_start(prev, j) {
+                let mut close_p: usize = j + 1
+                let mut ok_hdr: bool = false
+                while close_p < n && (close_p - j) < 48 {
+                    let pk = mt.body_toks.get(bs + close_p).kind
+                    if pk == TK_PIPE { ok_hdr = true; break }
+                    if pk == TK_LB || pk == TK_RB || pk == TK_SEMI || pk == TK_NL { break }
+                    close_p += 1
+                }
+                if ok_hdr {
+                    let after = nxm_skip_nl_body(&mt.body_toks, bs, n, close_p + 1)
+                    let mut sc_end: usize = 0
+                    if n > 0 { sc_end = n - 1 }
+                    if after < n && mt.body_toks.get(bs + after).kind == TK_LB {
+                        sc_end = nxm_match_brace_from(&mt.body_toks, bs, n, after)
+                    } else {
+                        let mut pd: i32 = 0; let mut ad: i32 = 0; let mut bd2: i32 = 0
+                        let mut scan: usize = after
+                        while scan < n {
+                            let sk = mt.body_toks.get(bs + scan).kind
+                            if sk == TK_LP { pd += 1 }
+                            else if sk == TK_RP {
+                                if pd > 0 { pd -= 1 } else { sc_end = scan; break }
+                            } else if sk == TK_LBR { ad += 1 }
+                            else if sk == TK_RBR {
+                                if ad > 0 { ad -= 1 } else { sc_end = scan; break }
+                            } else if sk == TK_LB { bd2 += 1 }
+                            else if sk == TK_RB {
+                                if bd2 > 0 { bd2 -= 1 } else { sc_end = scan; break }
+                            } else if (sk == TK_COMMA || sk == TK_SEMI || sk == TK_NL) && pd == 0 && ad == 0 && bd2 == 0 {
+                                sc_end = scan
+                                break
+                            }
+                            scan += 1
+                        }
+                    }
+                    let mut hp: i32 = TK_PIPE
+                    let mut h: usize = j + 1
+                    while h < close_p {
+                        lam_hdr.set(h, true)
+                        let htok = mt.body_toks.get(bs + h)
+                        if htok.kind == TK_IDENT && (hp == TK_PIPE || hp == TK_COMMA || hp == TK_MUT) {
+                            if nxm_find_param(mt, def_idx, htok.text) < 0 {
+                                ranges.push(HygRange { name: htok.text, start: h, end: sc_end })
+                            }
+                        }
+                        if htok.kind != TK_NL { hp = htok.kind }
+                        h += 1
+                    }
+                }
+            }
+
+            if k != TK_NL { prev2 = prev; prev = k }
+            j += 1
+        }
+        bstack.free()
+    }
+}
+
+fn nxm_has_active_hyg(ranges: ptr<Vec<HygRange> >, name: Str, idx: usize) -> bool {
+    unsafe {
+        let mut i: usize = 0
+        while i < ranges.count() {
+            let r = ranges.get(i)
+            if idx >= r.start && idx <= r.end && r.name.eq(name) { return true }
+            i += 1
+        }
+    }
+    return false
+}
+
+fn nxm_expand_seq(mt: ptr<MacroTable>, reg: ptr<SrcRegistry>,
+                  in_toks: ptr<Vec<Token> >, depth: i32, out: ptr<Vec<Token> >) {
+    unsafe {
+        let p = mt.pool
+        let cnt: usize = in_toks.count()
+        let mut i: usize = 0
+
+        while i < cnt {
+            let t = in_toks.get(i)
+            if t.kind == TK_IDENT && i + 2 < cnt && in_toks.get(i + 1).kind == TK_BANG {
+                let dk = in_toks.get(i + 2).kind
+                if dk == TK_LP || dk == TK_LBR || dk == TK_LB {
+                    let call_sp = t.span
+                    let mut close_k: i32 = TK_RB
+                    if dk == TK_LP { close_k = TK_RP }
+                    else if dk == TK_LBR { close_k = TK_RBR }
+
+                    let mut d: i32 = 1
+                    let mut j: usize = i + 3
+                    while j < cnt && in_toks.get(j).kind != TK_EOF && d > 0 {
+                        let k2 = in_toks.get(j).kind
+                        if k2 == TK_LP || k2 == TK_LBR || k2 == TK_LB { d += 1 }
+                        else if k2 == TK_RP || k2 == TK_RBR || k2 == TK_RB {
+                            d -= 1
+                            if d == 0 && k2 == close_k { break }
+                        }
+                        j += 1
+                    }
+                    if d != 0 || j >= cnt {
+                        diag_err(reg, p, call_sp, pool_cat3(p, Str::from_cstr("unterminated macro invocation '"), t.text, Str::from_cstr("!'")))
+                        i = cnt
+                        break
+                    }
+                    if depth >= NX_MACRO_MAX_DEPTH {
+                        diag_err(reg, p, call_sp,
+                            pool_cat3(p, Str::from_cstr("macro expansion recursion limit (64) exceeded for '"), t.text, Str::from_cstr("!'")))
+                        i = j + 1
+                        continue
+                    }
+                    let def_idx = nxm_find(mt, t.text)
+                    if def_idx < 0 {
+                        diag_err(reg, p, call_sp, pool_cat3(p, Str::from_cstr("undefined macro '"), t.text, Str::from_cstr("!'")))
+                        i = j + 1
+                        continue
+                    }
+
+                    let mut a_start: usize = i + 3
+                    let mut a_end: usize = j
+                    while a_start < a_end && in_toks.get(a_start).kind == TK_NL { a_start += 1 }
+                    while a_end > a_start && in_toks.get(a_end - 1).kind == TK_NL { a_end -= 1 }
+
+                    let mut arg_starts = Vec<usize>::new(4)
+                    let mut arg_ends = Vec<usize>::new(4)
+                    if a_start < a_end {
+                        let mut seg_s: usize = a_start
+                        let mut pd: i32 = 0; let mut ad: i32 = 0; let mut bd: i32 = 0
+                        let mut k: usize = a_start
+                        while k <= a_end {
+                            let is_sep = (k == a_end) || (in_toks.get(k).kind == TK_COMMA && pd == 0 && ad == 0 && bd == 0)
+                            if is_sep {
+                                let mut s0: usize = seg_s
+                                let mut s1: usize = k
+                                while s0 < s1 && in_toks.get(s0).kind == TK_NL { s0 += 1 }
+                                while s1 > s0 && in_toks.get(s1 - 1).kind == TK_NL { s1 -= 1 }
+                                if s0 == s1 {
+                                    if k < a_end {
+                                        diag_err(reg, p, in_toks.get(k).span,
+                                            pool_cat3(p, Str::from_cstr("empty argument in macro '"), t.text, Str::from_cstr("!' invocation")))
+                                    }
+                                } else {
+                                    arg_starts.push(s0)
+                                    arg_ends.push(s1)
+                                }
+                                seg_s = k + 1
+                            } else {
+                                let sk = in_toks.get(k).kind
+                                if sk == TK_LP { pd += 1 }
+                                else if sk == TK_RP && pd > 0 { pd -= 1 }
+                                else if sk == TK_LBR { ad += 1 }
+                                else if sk == TK_RBR && ad > 0 { ad -= 1 }
+                                else if sk == TK_LB { bd += 1 }
+                                else if sk == TK_RB && bd > 0 { bd -= 1 }
+                            }
+                            k += 1
+                        }
+                    }
+
+                    let def = mt.defs.get(def_idx as usize)
+                    let mut bad_call: bool = false
+                    if arg_starts.count() != (def.p_count as usize) {
+                        diag_err(reg, p, call_sp,
+                            pool_cat3(p, Str::from_cstr("macro '"), def.name,
+                                pool_cat3(p, Str::from_cstr("!' expects "), pool_i64_str(p, def.p_count as i64),
+                                    pool_cat2(p, Str::from_cstr(" argument(s), got "), pool_i64_str(p, arg_starts.count() as i64)))))
+                        bad_call = true
+                    } else {
+                        let mut pi: i32 = 0
+                        while pi < def.p_count {
+                            let mp = mt.params.get((def.p_start + pi) as usize)
+                            if mp.kind == MFRAG_IDENT {
+                                let as0 = arg_starts.get(pi as usize)
+                                let ae0 = arg_ends.get(pi as usize)
+                                if (ae0 - as0) != 1 || in_toks.get(as0).kind != TK_IDENT {
+                                    diag_err(reg, p, in_toks.get(as0).span,
+                                        pool_cat3(p, Str::from_cstr("macro '"), def.name,
+                                            pool_cat3(p, Str::from_cstr("!' parameter '"), mp.name, Str::from_cstr("' (: ident) requires a single identifier"))))
+                                    bad_call = true
+                                }
+                            }
+                            pi += 1
+                        }
+                    }
+
+                    if bad_call {
+                        arg_starts.free(); arg_ends.free()
+                        i = j + 1
+                        continue
+                    }
+
+                    mt.hyg_seq += 1
+                    let hyg_id = mt.hyg_seq
+                    let mut ranges = Vec<HygRange>::new(8)
+                    let mut lam_hdr = Vec<bool>::new(def.b_count as usize + 1)
+                    nxm_collect_hyg_ranges(mt, def_idx, &ranges, &lam_hdr)
+
+                    let bs: usize = def.b_start as usize
+                    let bcnt: usize = def.b_count as usize
+                    let mut inst = Vec<Token>::new(bcnt + 8)
+                    let mut prev_k: i32 = TK_EOF
+                    let mut bi: usize = 0
+
+                    while bi < bcnt {
+                        let bt = mt.body_toks.get(bs + bi)
+                        if bt.kind == TK_DOLLAR && bi + 1 < bcnt && mt.body_toks.get(bs + bi + 1).kind == TK_IDENT {
+                            let pname = mt.body_toks.get(bs + bi + 1).text
+                            let p_idx = nxm_find_param(mt, def_idx, pname)
+                            if p_idx < 0 {
+                                diag_err(reg, p, call_sp,
+                                    pool_cat3(p, Str::from_cstr("undefined parameter '$"), pname,
+                                        pool_cat3(p, Str::from_cstr("' in macro '"), def.name, Str::from_cstr("!'"))))
+                            } else {
+                                let mut ak = arg_starts.get(p_idx as usize)
+                                let ak_end = arg_ends.get(p_idx as usize)
+                                while ak < ak_end {
+                                    inst.push(in_toks.get(ak))
+                                    ak += 1
+                                }
+                                if ak_end > arg_starts.get(p_idx as usize) {
+                                    prev_k = in_toks.get(ak_end - 1).kind
+                                } else {
+                                    prev_k = TK_IDENT
+                                }
+                            }
+                            bi += 2
+                            continue
+                        }
+                        if bt.kind == TK_IDENT {
+                            let mut p_idx: i32 = -1
+                            if prev_k != TK_DOT && prev_k != TK_CC {
+                                p_idx = nxm_find_param(mt, def_idx, bt.text)
+                            }
+                            if p_idx >= 0 {
+                                let mut ak = arg_starts.get(p_idx as usize)
+                                let ak_end = arg_ends.get(p_idx as usize)
+                                while ak < ak_end {
+                                    inst.push(in_toks.get(ak))
+                                    ak += 1
+                                }
+                                if ak_end > arg_starts.get(p_idx as usize) {
+                                    prev_k = in_toks.get(ak_end - 1).kind
+                                } else {
+                                    prev_k = TK_IDENT
+                                }
+                                bi += 1
+                                continue
+                            }
+                            if nxm_has_active_hyg(&ranges, bt.text, bi) && prev_k != TK_DOT && prev_k != TK_CC {
+                                let nbi = nxm_skip_nl_body(&mt.body_toks, bs, bcnt, bi + 1)
+                                let mut next_k: i32 = TK_EOF
+                                if nbi < bcnt { next_k = mt.body_toks.get(bs + nbi).kind }
+                                let is_fld_lit = (next_k == TK_COLON && prev_k != TK_LET && prev_k != TK_MUT && !lam_hdr.get(bi))
+                                if !is_fld_lit {
+                                    let rname = pool_cat3(p, bt.text, Str::from_cstr("__nxm_"), pool_i64_str(p, hyg_id))
+                                    inst.push(Token { kind: bt.kind, text: rname, ival: bt.ival, fval: bt.fval, span: call_sp })
+                                    prev_k = TK_IDENT
+                                    bi += 1
+                                    continue
+                                }
+                            }
+                        }
+                        inst.push(nxm_tok_span(bt, call_sp))
+                        if bt.kind != TK_NL { prev_k = bt.kind }
+                        bi += 1
+                    }
+
+                    arg_starts.free(); arg_ends.free()
+                    ranges.free(); lam_hdr.free()
+
+                    nxm_expand_seq(mt, reg, &inst, depth + 1, out)
+                    inst.free()
+                    i = j + 1
+                    continue
+                }
+            }
+            out.push(t)
+            i += 1
+        }
+    }
+}
+
+fn nx_macro_expand(mt: ptr<MacroTable>, reg: ptr<SrcRegistry>, in_toks: ptr<Vec<Token> >) -> Vec<Token> {
+    unsafe {
+        let mut out = Vec<Token>::new(in_toks.count() + 16)
+        nxm_expand_seq(mt, reg, in_toks, 0, &out)
+        if out.count() == 0 || out.get(out.count() - 1).kind != TK_EOF {
+            let mut eof_sp = span_zero()
+            if in_toks.count() > 0 { eof_sp = in_toks.get(in_toks.count() - 1).span }
+            out.push(Token { kind: TK_EOF, text: Str::from_cstr("EOF"), ival: 0, fval: 0.0, span: eof_sp })
+        }
+        return out
+    }
+}

@@ -1,0 +1,172 @@
+// NEXUS Standard Library: Native Hardware-Accelerated OpenGL 3D GPU Engine
+import "std/math"
+import "std/win32"
+
+const GL_COLOR_BUFFER_BIT: u32    = 0x00004000
+const GL_DEPTH_BUFFER_BIT: u32    = 0x00000100
+const GL_DEPTH_TEST: u32          = 0x0B71
+const GL_LIGHTING: u32            = 0x0B50
+const GL_LIGHT0: u32              = 0x4000
+const GL_COLOR_MATERIAL: u32      = 0x0B57
+const GL_NORMALIZE: u32           = 0x0BA1
+const GL_BLEND: u32               = 0x0BE2
+const GL_SRC_ALPHA: u32           = 0x0302
+const GL_ONE_MINUS_SRC_ALPHA: u32 = 0x0303
+const GL_SMOOTH: u32              = 0x1D01
+const GL_MODELVIEW: u32           = 0x1700
+const GL_PROJECTION: u32          = 0x1701
+const GL_LINES: u32               = 0x0001
+const GL_TRIANGLES: u32           = 0x0004
+const GL_QUADS: u32               = 0x0007
+const GL_AMBIENT: u32             = 0x1200
+const GL_DIFFUSE: u32             = 0x1201
+const GL_SPECULAR: u32            = 0x1202
+const GL_POSITION: u32            = 0x1203
+const GL_FRONT_AND_BACK: u32      = 0x0408
+const GL_SHININESS: u32           = 0x1601
+const GL_AMBIENT_AND_DIFFUSE: u32 = 0x1602
+
+extern "opengl32" {
+    fn wglCreateContext(hdc: ptr<void>) -> ptr<void>
+    fn wglMakeCurrent(hdc: ptr<void>, hglrc: ptr<void>) -> i32
+    fn wglDeleteContext(hglrc: ptr<void>) -> i32
+
+    fn glViewport(x: i32, y: i32, w: i32, h: i32) -> void
+    fn glMatrixMode(mode: u32) -> void
+    fn glLoadIdentity() -> void
+    fn glFrustum(left: f64, right: f64, bottom: f64, top: f64, znear: f64, zfar: f64) -> void
+    fn glEnable(cap: u32) -> void
+    fn glDisable(cap: u32) -> void
+    fn glBlendFunc(sfactor: u32, dfactor: u32) -> void
+    fn glShadeModel(mode: u32) -> void
+    fn glClearColor(r: f32, g: f32, b: f32, a: f32) -> void
+    fn glClear(mask: u32) -> void
+    fn glPushMatrix() -> void
+    fn glPopMatrix() -> void
+    fn glTranslatef(x: f32, y: f32, z: f32) -> void
+    fn glRotatef(angle: f32, x: f32, y: f32, z: f32) -> void
+    fn glScalef(x: f32, y: f32, z: f32) -> void
+    fn glLineWidth(w: f32) -> void
+    fn glBegin(mode: u32) -> void
+    fn glEnd() -> void
+    fn glColor3f(r: f32, g: f32, b: f32) -> void
+    fn glColor4f(r: f32, g: f32, b: f32, a: f32) -> void
+    fn glNormal3f(nx: f32, ny: f32, nz: f32) -> void
+    fn glVertex3f(x: f32, y: f32, z: f32) -> void
+    fn glLightfv(light: u32, pname: u32, params: ptr<f32>) -> void
+    fn glMaterialf(face: u32, pname: u32, param: f32) -> void
+    fn glMaterialfv(face: u32, pname: u32, params: ptr<f32>) -> void
+    fn glColorMaterial(face: u32, mode: u32) -> void
+}
+
+struct GlWindow {
+    hwnd: ptr<void>
+    hdc: ptr<void>
+    hglrc: ptr<void>
+    ok: bool
+}
+
+fn gl_window_create(title: ptr<u8>, w: i32, h: i32) -> GlWindow {
+    let mut win = GlWindow {}
+    unsafe {
+        let hwnd = CreateWindowExA(0, "STATIC", title, WS_GL_WINDOW, 100, 60, w, h, null, null, null, null)
+        if hwnd == null { return win }
+        let hdc = GetDC(hwnd)
+        if hdc == null { DestroyWindow(hwnd); return win }
+
+        let mut pfd = PixelFormatDescriptor {}
+        pfd.nSize = sizeof(PixelFormatDescriptor) as u16
+        pfd.nVersion = 1
+        pfd.dwFlags = PFD_GL_FLAGS
+        pfd.iPixelType = 0
+        pfd.cColorBits = 32
+        pfd.cDepthBits = 24
+        pfd.cStencilBits = 8
+
+        let fmt = ChoosePixelFormat(hdc, &pfd)
+        if fmt == 0 || SetPixelFormat(hdc, fmt, &pfd) == 0 {
+            ReleaseDC(hwnd, hdc)
+            DestroyWindow(hwnd)
+            return win
+        }
+
+        let hglrc = wglCreateContext(hdc)
+        if hglrc == null {
+            ReleaseDC(hwnd, hdc)
+            DestroyWindow(hwnd)
+            return win
+        }
+        wglMakeCurrent(hdc, hglrc)
+        win.hwnd = hwnd
+        win.hdc = hdc
+        win.hglrc = hglrc
+        win.ok = true
+    }
+    return win
+}
+
+fn gl_window_destroy(win: ptr<GlWindow>) {
+    unsafe {
+        if win.ok {
+            wglMakeCurrent(null, null)
+            wglDeleteContext(win.hglrc)
+            ReleaseDC(win.hwnd, win.hdc)
+            if IsWindow(win.hwnd) != 0 { DestroyWindow(win.hwnd) }
+            win.ok = false
+        }
+    }
+}
+
+fn gl_set_perspective(fov_deg: f64, aspect: f64, znear: f64, zfar: f64) {
+    let top: f64 = znear * math_tan(fov_deg * 0.5 * DEG2RAD)
+    let right: f64 = top * aspect
+    unsafe {
+        glMatrixMode(GL_PROJECTION)
+        glLoadIdentity()
+        glFrustum(-right, right, -top, top, znear, zfar)
+        glMatrixMode(GL_MODELVIEW)
+    }
+}
+
+fn gl_draw_cube(s: f32) {
+    unsafe {
+        glBegin(GL_QUADS)
+        // Front (+Z)
+        glNormal3f(0.0, 0.0, 1.0)
+        glVertex3f(-s, -s, s); glVertex3f(s, -s, s); glVertex3f(s, s, s); glVertex3f(-s, s, s)
+        // Back (-Z)
+        glNormal3f(0.0, 0.0, -1.0)
+        glVertex3f(s, -s, -s); glVertex3f(-s, -s, -s); glVertex3f(-s, s, -s); glVertex3f(s, s, -s)
+        // Top (+Y)
+        glNormal3f(0.0, 1.0, 0.0)
+        glVertex3f(-s, s, s); glVertex3f(s, s, s); glVertex3f(s, s, -s); glVertex3f(-s, s, -s)
+        // Bottom (-Y)
+        glNormal3f(0.0, -1.0, 0.0)
+        glVertex3f(-s, -s, -s); glVertex3f(s, -s, -s); glVertex3f(s, -s, s); glVertex3f(-s, -s, s)
+        // Right (+X)
+        glNormal3f(1.0, 0.0, 0.0)
+        glVertex3f(s, -s, s); glVertex3f(s, -s, -s); glVertex3f(s, s, -s); glVertex3f(s, s, s)
+        // Left (-X)
+        glNormal3f(-1.0, 0.0, 0.0)
+        glVertex3f(-s, -s, -s); glVertex3f(-s, -s, s); glVertex3f(-s, s, s); glVertex3f(-s, s, -s)
+        glEnd()
+    }
+}
+
+fn gl_draw_octahedron(r: f32) {
+    let k: f32 = 0.57735027
+    unsafe {
+        glBegin(GL_TRIANGLES)
+        // Upper 4 faces
+        glNormal3f(k, k, k);   glVertex3f(0.0, r, 0.0); glVertex3f(0.0, 0.0, r);  glVertex3f(r, 0.0, 0.0)
+        glNormal3f(-k, k, k);  glVertex3f(0.0, r, 0.0); glVertex3f(-r, 0.0, 0.0); glVertex3f(0.0, 0.0, r)
+        glNormal3f(-k, k, -k); glVertex3f(0.0, r, 0.0); glVertex3f(0.0, 0.0, -r); glVertex3f(-r, 0.0, 0.0)
+        glNormal3f(k, k, -k);  glVertex3f(0.0, r, 0.0); glVertex3f(r, 0.0, 0.0);  glVertex3f(0.0, 0.0, -r)
+        // Lower 4 faces
+        glNormal3f(k, -k, k);   glVertex3f(0.0, -r, 0.0); glVertex3f(r, 0.0, 0.0);  glVertex3f(0.0, 0.0, r)
+        glNormal3f(-k, -k, k);  glVertex3f(0.0, -r, 0.0); glVertex3f(0.0, 0.0, r);  glVertex3f(-r, 0.0, 0.0)
+        glNormal3f(-k, -k, -k); glVertex3f(0.0, -r, 0.0); glVertex3f(-r, 0.0, 0.0); glVertex3f(0.0, 0.0, -r)
+        glNormal3f(k, -k, -k);  glVertex3f(0.0, -r, 0.0); glVertex3f(0.0, 0.0, -r); glVertex3f(r, 0.0, 0.0)
+        glEnd()
+    }
+}

@@ -1,0 +1,25 @@
+// Batch 2 Self-Hosted Extended Language Parity Test (&T, &mut T, ~, raw/multiline str, lambdas)
+import "std/test"
+
+fn read_safe_ref(r: &i64) -> i64 {
+    return *r + 5
+}
+
+fn add_safe_ref(r: &mut i64, d: i64) {
+    *r = *r + d
+}
+
+fn main() -> i32 {
+    let mut x: i64 = 10
+    assert_eq_i64(read_safe_ref(&x), 15, "&T safe reference deref without unsafe")
+    add_safe_ref(&mut x, 32)
+    assert_eq_i64(x, 42, "&mut T safe reference write without unsafe")
+
+    let b: u8 = 0x0F
+    let inv: u8 = ~b
+    assert_eq_u64(inv as u64, 0xF0, "unary bitwise not ~u8 == 0xF0")
+
+    let raw = r#"line\raw"#
+    unsafe { assert_eq_u64(raw[4] as u64, '\\' as u64, "raw string r#\"...\"# preserves backslash") }
+    return 0
+}

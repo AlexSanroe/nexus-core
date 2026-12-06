@@ -1,0 +1,323 @@
+// NEXUS Standard Library: Zero-GC Cooperative Async Executor & Multi-Core Work-Stealing Reactor
+import "std/mem"
+import "std/vec"
+import "std/thread"
+import "std/sync"
+
+struct AsyncTask {
+    poll: fn(ptr<void>, i64) -> bool
+    ctx: ptr<void>
+    step: i64
+    done: bool
+}
+
+struct Executor {
+    tasks: Vec<AsyncTask>
+}
+
+impl Executor {
+    fn new() -> Executor {
+        return Executor { tasks: Vec<AsyncTask>::new(8) }
+    }
+
+    fn spawn(mut self, poll_fn: fn(ptr<void>, i64) -> bool, ctx: ptr<void>) {
+        self.tasks.push(AsyncTask { poll: poll_fn, ctx: ctx, step: 0, done: false })
+    }
+
+    fn run(mut self) -> i64 {
+        let mut ticks: i64 = 0
+        let mut active: bool = true
+        while active {
+            active = false
+            let n: usize = self.tasks.count()
+            let mut i: usize = 0
+            while i < n {
+                let mut t = self.tasks.get(i)
+                if !t.done {
+                    let f = t.poll
+                    let finished: bool = f(t.ctx, t.step)
+                    t.step += 1
+                    t.done = finished
+                    self.tasks.set(i, t)
+                    ticks += 1
+                    if !finished { active = true }
+                }
+                i += 1
+            }
+        }
+        return ticks
+    }
+
+    fn free(mut self) {
+        self.tasks.free()
+    }
+}
+
+// Multi-Threaded Work-Stealing Reactor Backing Native async/await Tasks
+struct ReactorTask {
+    state_ptr: ptr<u8>
+    poll_fn: fn(ptr<u8>, ptr<u8>) -> bool
+    free_fn: fn(ptr<u8>) -> void
+}
+
+struct WorkDeque {
+    buf: ptr<ReactorTask>
+    cap: usize
+    head: usize
+    tail: usize
+    count: usize
+    mu: Mutex
+}
+
+impl WorkDeque {
+    fn init(d: ptr<WorkDeque>, initial_cap: usize) {
+        let mut c: usize = initial_cap
+        if c < 16 { c = 16 }
+        unsafe {
+            d.buf = malloc(c * sizeof(ReactorTask)) as ptr<ReactorTask>
+            d.cap = c
+            d.head = 0
+            d.tail = 0
+            d.count = 0
+            d.mu = Mutex::new()
+        }
+    }
+
+    fn push_bottom(d: ptr<WorkDeque>, task: ReactorTask) {
+        unsafe {
+            d.mu.lock()
+            if d.count >= d.cap {
+                let nc: usize = d.cap * 2
+                let nbuf = malloc(nc * sizeof(ReactorTask)) as ptr<ReactorTask>
+                let mut i: usize = 0
+                while i < d.count {
+                    let src_idx: usize = (d.head + i) % d.cap
+                    nbuf[i] = d.buf[src_idx]
+                    i += 1
+                }
+                free(d.buf as ptr<void>)
+                d.buf = nbuf
+                d.cap = nc
+                d.head = 0
+                d.tail = d.count
+            }
+            d.buf[d.tail] = task
+            d.tail = (d.tail + 1) % d.cap
+            d.count += 1
+            d.mu.unlock()
+        }
+    }
+
+    fn pop_bottom(d: ptr<WorkDeque>, out: ptr<ReactorTask>) -> bool {
+        unsafe {
+            d.mu.lock()
+            if d.count == 0 {
+                d.mu.unlock()
+                return false
+            }
+            d.tail = (d.tail + d.cap - 1) % d.cap
+            d.count -= 1
+            *out = d.buf[d.tail]
+            d.mu.unlock()
+            return true
+        }
+    }
+
+    fn steal_top(d: ptr<WorkDeque>, out: ptr<ReactorTask>) -> bool {
+        unsafe {
+            d.mu.lock()
+            if d.count == 0 {
+                d.mu.unlock()
+                return false
+            }
+            *out = d.buf[d.head]
+            d.head = (d.head + 1) % d.cap
+            d.count -= 1
+            d.mu.unlock()
+            return true
+        }
+    }
+
+    fn destroy(d: ptr<WorkDeque>) {
+        unsafe {
+            if d.buf != null {
+                free(d.buf as ptr<void>)
+                d.buf = null
+            }
+            d.mu.free()
+        }
+    }
+}
+
+struct ReactorShared {
+    queues: ptr<WorkDeque>
+    num_workers: usize
+    pending: i64
+    total_polls: i64
+    steals: i64
+    next_rr: usize
+    shutdown: bool
+    mu: Mutex
+    wake: Semaphore
+}
+
+struct ReactorWorkerArg {
+    shared: ptr<ReactorShared>
+    wid: usize
+}
+
+fn __nx_reactor_worker_entry(raw: ptr<void>) -> u32 {
+    unsafe {
+        let arg = raw as ptr<ReactorWorkerArg>
+        let sh = arg.shared
+        let wid = arg.wid
+        let nw = sh.num_workers
+        let mut task = ReactorTask {}
+
+        while true {
+            let mut got: bool = WorkDeque::pop_bottom(&sh.queues[wid], &task)
+            if !got {
+                let mut k: usize = 1
+                while k < nw {
+                    let victim: usize = (wid + k) % nw
+                    if WorkDeque::steal_top(&sh.queues[victim], &task) {
+                        sh.mu.lock()
+                        sh.steals += 1
+                        sh.mu.unlock()
+                        got = true
+                        break
+                    }
+                    k += 1
+                }
+            }
+
+            if got {
+                let pf = task.poll_fn
+                let finished: bool = pf(task.state_ptr, null)
+                if finished {
+                    let ff = task.free_fn
+                    if ff != null && task.state_ptr != null {
+                        ff(task.state_ptr)
+                    }
+                    sh.mu.lock()
+                    sh.pending -= 1
+                    sh.total_polls += 1
+                    let done_all: bool = (sh.pending <= 0)
+                    if done_all { sh.shutdown = true }
+                    sh.mu.unlock()
+                    if done_all { sh.wake.release(nw as i32) }
+                } else {
+                    sh.mu.lock()
+                    sh.total_polls += 1
+                    sh.mu.unlock()
+                    WorkDeque::push_bottom(&sh.queues[wid], task)
+                    sh.wake.release(1)
+                }
+            } else {
+                sh.mu.lock()
+                let done_all: bool = (sh.pending <= 0 || sh.shutdown)
+                sh.mu.unlock()
+                if done_all { break }
+                sh.wake.acquire_timeout(1)
+            }
+        }
+    }
+    return 0
+}
+
+struct Reactor {
+    shared: ptr<ReactorShared>
+}
+
+impl Reactor {
+    fn new(workers: usize) -> Reactor {
+        let mut nw: usize = workers
+        if nw == 0 { nw = thread_cpu_count() }
+        if nw < 1 { nw = 1 }
+        if nw > 16 { nw = 16 }
+        unsafe {
+            let sh = malloc(sizeof(ReactorShared)) as ptr<ReactorShared>
+            sh.queues = malloc(nw * sizeof(WorkDeque)) as ptr<WorkDeque>
+            let mut i: usize = 0
+            while i < nw {
+                WorkDeque::init(&sh.queues[i], 32)
+                i += 1
+            }
+            sh.num_workers = nw
+            sh.pending = 0
+            sh.total_polls = 0
+            sh.steals = 0
+            sh.next_rr = 0
+            sh.shutdown = false
+            sh.mu = Mutex::new()
+            sh.wake = Semaphore::new(0, 1024)
+            return Reactor { shared: sh }
+        }
+    }
+
+    fn spawn_raw(mut self, state_ptr: ptr<u8>, poll_fn: fn(ptr<u8>, ptr<u8>) -> bool, free_fn: fn(ptr<u8>) -> void) {
+        unsafe {
+            let sh = self.shared
+            sh.mu.lock()
+            let idx: usize = sh.next_rr % sh.num_workers
+            sh.next_rr += 1
+            sh.pending += 1
+            sh.shutdown = false
+            sh.mu.unlock()
+            WorkDeque::push_bottom(&sh.queues[idx], ReactorTask {
+                state_ptr: state_ptr, poll_fn: poll_fn, free_fn: free_fn
+            })
+            sh.wake.release(1)
+        }
+    }
+
+    fn spawn(mut self, fut: Future<void>) {
+        self.spawn_raw(fut.state_ptr, fut.poll_fn, fut.free_fn)
+    }
+
+    fn run(mut self) -> i64 {
+        unsafe {
+            let sh = self.shared
+            if sh.pending <= 0 { return 0 }
+            let nw: usize = sh.num_workers
+            let args = malloc(nw * sizeof(ReactorWorkerArg)) as ptr<ReactorWorkerArg>
+            let handles = malloc(nw * sizeof(ptr<void>)) as ptr<ptr<void>>
+            let mut i: usize = 0
+            while i < nw {
+                args[i] = ReactorWorkerArg { shared: sh, wid: i }
+                handles[i] = thread_spawn(__nx_reactor_worker_entry, (&args[i]) as ptr<void>)
+                i += 1
+            }
+            i = 0
+            while i < nw {
+                thread_join(handles[i])
+                i += 1
+            }
+            free(args as ptr<void>)
+            free(handles as ptr<void>)
+            return sh.total_polls
+        }
+    }
+
+    fn steal_count(self) -> i64 {
+        unsafe { return self.shared.steals }
+    }
+
+    fn free(mut self) {
+        unsafe {
+            let sh = self.shared
+            if sh != null {
+                let mut i: usize = 0
+                while i < sh.num_workers {
+                    WorkDeque::destroy(&sh.queues[i])
+                    i += 1
+                }
+                free(sh.queues as ptr<void>)
+                sh.mu.free()
+                sh.wake.free()
+                free(sh as ptr<void>)
+                self.shared = null
+            }
+        }
+    }
+}

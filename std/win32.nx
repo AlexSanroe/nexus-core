@@ -1,0 +1,114 @@
+// NEXUS Standard Library: Direct Win32 Windowing & Input ABI (Zero Wrappers)
+
+const WS_OVERLAPPEDWINDOW: u32 = 0x00CF0000
+const WS_VISIBLE: u32          = 0x10000000
+const WS_CLIPSIBLINGS: u32     = 0x04000000
+const WS_CLIPCHILDREN: u32     = 0x02000000
+const WS_GL_WINDOW: u32        = WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN
+
+const PM_REMOVE: u32           = 0x0001
+const PFD_DOUBLEBUFFER: u32    = 0x00000001
+const PFD_DRAW_TO_WINDOW: u32  = 0x00000004
+const PFD_SUPPORT_OPENGL: u32  = 0x00000020
+const PFD_GL_FLAGS: u32        = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER
+
+const VK_ESCAPE: i32 = 0x1B
+const VK_SPACE: i32  = 0x20
+const VK_LEFT: i32   = 0x25
+const VK_UP: i32     = 0x26
+const VK_RIGHT: i32  = 0x27
+const VK_DOWN: i32   = 0x28
+const VK_A: i32      = 0x41
+const VK_D: i32      = 0x44
+const VK_E: i32      = 0x45
+const VK_Q: i32      = 0x51
+const VK_S: i32      = 0x53
+const VK_W: i32      = 0x57
+
+struct WinMsg {
+    hwnd: ptr<void>
+    message: u32
+    wParam: u64
+    lParam: i64
+    time: u32
+    pt_x: i32
+    pt_y: i32
+}
+
+struct WinRect {
+    left: i32
+    top: i32
+    right: i32
+    bottom: i32
+}
+
+struct PixelFormatDescriptor {
+    nSize: u16
+    nVersion: u16
+    dwFlags: u32
+    iPixelType: u8
+    cColorBits: u8
+    cRedBits: u8
+    cRedShift: u8
+    cGreenBits: u8
+    cGreenShift: u8
+    cBlueBits: u8
+    cBlueShift: u8
+    cAlphaBits: u8
+    cAlphaShift: u8
+    cAccumBits: u8
+    cAccumRedBits: u8
+    cAccumGreenBits: u8
+    cAccumBlueBits: u8
+    cAccumAlphaBits: u8
+    cDepthBits: u8
+    cStencilBits: u8
+    cAuxBuffers: u8
+    iLayerType: u8
+    bReserved: u8
+    dwLayerMask: u32
+    dwVisibleMask: u32
+    dwDamageMask: u32
+}
+
+extern "user32" {
+    fn CreateWindowExA(ex_style: u32, cls: ptr<u8>, title: ptr<u8>, style: u32,
+                       x: i32, y: i32, w: i32, h: i32,
+                       parent: ptr<void>, menu: ptr<void>, inst: ptr<void>, param: ptr<void>) -> ptr<void>
+    fn DestroyWindow(hwnd: ptr<void>) -> i32
+    fn IsWindow(hwnd: ptr<void>) -> i32
+    fn GetDC(hwnd: ptr<void>) -> ptr<void>
+    fn ReleaseDC(hwnd: ptr<void>, hdc: ptr<void>) -> i32
+    fn GetClientRect(hwnd: ptr<void>, rect: ptr<WinRect>) -> i32
+    fn PeekMessageA(msg: ptr<WinMsg>, hwnd: ptr<void>, fmin: u32, fmax: u32, rem: u32) -> i32
+    fn TranslateMessage(msg: ptr<WinMsg>) -> i32
+    fn DispatchMessageA(msg: ptr<WinMsg>) -> i64
+    fn GetAsyncKeyState(vkey: i32) -> i16
+    fn SetWindowTextA(hwnd: ptr<void>, text: ptr<u8>) -> i32
+}
+
+extern "gdi32" {
+    fn ChoosePixelFormat(hdc: ptr<void>, pfd: ptr<PixelFormatDescriptor>) -> i32
+    fn SetPixelFormat(hdc: ptr<void>, fmt: i32, pfd: ptr<PixelFormatDescriptor>) -> i32
+    fn SwapBuffers(hdc: ptr<void>) -> i32
+}
+
+extern "kernel32" {
+    fn Sleep(ms: u32) -> void
+}
+
+fn key_down(vk: i32) -> bool {
+    let mut s: i16 = 0
+    unsafe { s = GetAsyncKeyState(vk) }
+    return s < 0
+}
+
+fn win32_pump_events() {
+    let mut msg = WinMsg {}
+    unsafe {
+        while PeekMessageA(&msg, null, 0, 0, PM_REMOVE) != 0 {
+            TranslateMessage(&msg)
+            DispatchMessageA(&msg)
+        }
+    }
+}

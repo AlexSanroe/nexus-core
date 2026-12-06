@@ -1,0 +1,79 @@
+import "std/mem"
+import "std/str"
+import "std/test"
+
+const BASE_MAGIC: i64 = 100
+
+enum Mode {
+    Idle = 0
+    Active = 7
+    Error = 99
+}
+
+struct JobState {
+    mode: Mode
+    id: i64
+}
+
+struct Rect {
+    w: i64
+    h: i64
+}
+
+impl Rect {
+    fn new(w: i64, h: i64) -> Rect {
+        return Rect { w: w, h: h }
+    }
+    fn area(self) -> i64 {
+        return self.w * self.h
+    }
+    fn grow(mut self, dw: i64, dh: i64) {
+        self.w += dw
+        self.h += dh
+    }
+}
+
+fn eval_mode(m: Mode) -> i64 {
+    match m {
+        Mode::Idle => return 0
+        Mode::Active => return BASE_MAGIC + 7
+        Mode::Error => return -1
+        _ => return -999
+    }
+}
+
+fn main() -> i32 {
+    // impl + mut self
+    let mut r = Rect::new(4, 5)
+    assert_eq_i64(r.area(), 20, "Rect initial area")
+    r.grow(3, 2)
+    assert_eq_i64(r.area(), 49, "Rect grown area")
+
+    // enum-in-struct + match + const
+    let js = JobState { mode: Mode::Active, id: 9 }
+    assert_eq_i64(eval_mode(js.mode), 107, "enum field inside struct")
+    assert_eq_i64(eval_mode(Mode::Active), 107, "enum match Active")
+    assert_eq_i64(eval_mode(Mode::Error), -1, "enum match Error")
+
+    // safe slices + for range
+    let arr: [i64; 5] = [10, 20, 30, 40, 50]
+    let sl = arr[1..4]
+    let mut sum: i64 = 0
+    for i in 0..sl.len { sum += sl[i] }
+    assert_eq_i64(sum, 90, "slice sum [20,30,40]")
+
+    // std/str + Arena StrBuilder
+    let mut arena = arena_new(4096)
+    defer arena_free(&arena)
+    let raw = Str::from_cstr("  NEXUS-1.0  ")
+    let clean = raw.trim()
+    assert_true(clean.starts_with(Str::from_cstr("NEXUS")), "Str::starts_with")
+    assert_true(clean.contains(Str::from_cstr("1.0")), "Str::contains")
+
+    let mut sb = StrBuilder::in_arena(&arena, 128)
+    sb.push_str(clean)
+    sb.push_cstr("#")
+    sb.push_i64(42)
+    assert_true(sb.as_str().eq(Str::from_cstr("NEXUS-1.0#42")), "StrBuilder exact match")
+    return 0
+}

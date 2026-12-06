@@ -1,0 +1,20 @@
+// NEXUS v6.0.0 -- Live Interactive 60 FPS Native 3D Engine (Zero-GCC x64 .exe, Press ESC or Close Window to Exit)
+import "std/engine"
+
+extern "kernel32" {
+    fn Sleep(ms: u32) -> void
+}
+
+fn main() -> i32 {
+    let mut eng = Engine3D::new_window("NEXUS v6.0.0 Real-Time 3D Engine (Press ESC to Exit)", 640, 480)
+    defer eng.free()
+    let mut a: f64 = 0.0
+    while eng.poll_events() {
+        eng.clear(eng_rgb(11, 17, 32))
+        eng.draw_cube(a, a * 0.65, 4.2)
+        eng.present()
+        a += 0.04
+        unsafe { Sleep(16) }
+    }
+    return 0
+}

@@ -1,0 +1,79 @@
+// NEXUS v18.0.0 -- Embedded Relational SQL + Native x64 Bitwise JIT + `in` Operator + Multi-Core Parallel Tensor-JIT
+fn xorshift_hash(iters, seed) {
+    x = seed
+    i = 0
+    while i < iters {
+        x = (x ^ (x << 13)) & 2147483647
+        x = (x ^ (x >> 7)) & 2147483647
+        x = (x ^ (x << 5)) & 2147483647
+        i += 1
+    }
+    return x
+}
+tb0 = time_ms()
+h = xorshift_hash(2000000, 1234567)
+tb1 = time_ms()
+assert(h > 0 and (15 & 6) == 6 and (8 | 3) == 11 and (12 ^ 5) == 9 and (1 << 10) == 1024 and (64 >> 2) == 16, "Bitwise & shift JIT verified")
+
+assert(20 in [10, 20, 30] and !(99 in [10, 20, 30]), "`in` list verified")
+assert("host" in { host: "127.0.0.1", port: 80 }, "`in` map verified")
+assert("NEXUS" in "Welcome to NEXUS v18", "`in` string verified")
+
+db = sql_open("build/v18_users.nxsql")
+sql_exec(db, "CREATE TABLE users (id, name, score)")
+sql_exec(db, "DELETE FROM users")
+sql_exec(db, "INSERT INTO users (id, name, score) VALUES (1, 'Ada', 98)")
+sql_exec(db, "INSERT INTO users (id, name, score) VALUES (2, 'Alan', 95)")
+sql_exec(db, "INSERT INTO users (id, name, score) VALUES (3, 'Grace', 99)")
+sql_exec(db, "INSERT INTO users (id, name, score) VALUES (4, 'Linus', 91)")
+
+top2 = sql_exec(db, "SELECT name, score FROM users WHERE score >= 95 ORDER BY score DESC LIMIT 2")
+assert(len(top2) == 2 and top2[0].name == "Grace" and top2[1].name == "Ada", "SQL SELECT WHERE + ORDER BY DESC + LIMIT verified")
+
+upd = sql_exec(db, "UPDATE users SET score = 100 WHERE name = 'Alan'")
+assert(upd == 1, "SQL UPDATE updated 1 row")
+del_n = sql_exec(db, "DELETE FROM users WHERE score < 95")
+assert(del_n == 1, "SQL DELETE removed 1 row")
+assert(sql_save(db, "build/v18_users.nxsql"), "SQL persisted to disk")
+
+db2 = sql_open("build/v18_users.nxsql")
+best = sql_exec(db2, "SELECT * FROM users ORDER BY score DESC LIMIT 1")
+assert(len(best) == 1 and best[0].name == "Alan" and best[0].score == 100, "SQL disk reload verified")
+
+fn saxpy_kernel(dst, a, b, alpha) {
+    n = len(a)
+    i = 0
+    acc = 0.0
+    while i < n {
+        v = a[i] * alpha + b[i]
+        dst[i] = v
+        acc += v
+        i += 1
+    }
+    return acc
+}
+
+N = 2000000
+a1 = tensor_new(N, 2.0); b1 = tensor_new(N, 1.5); d1 = tensor_new(N, 0.0)
+a2 = tensor_new(N, 2.0); b2 = tensor_new(N, 1.5); d2 = tensor_new(N, 0.0)
+a3 = tensor_new(N, 2.0); b3 = tensor_new(N, 1.5); d3 = tensor_new(N, 0.0)
+a4 = tensor_new(N, 2.0); b4 = tensor_new(N, 1.5); d4 = tensor_new(N, 0.0)
+
+assert(saxpy_kernel(tensor_new(4, 0.0), tensor_new(4, 2.0), tensor_new(4, 1.5), 3.0) == 30.0, "warmup")
+
+ts0 = time_ms()
+s_sum = saxpy_kernel(d1, a1, b1, 3.0) + saxpy_kernel(d2, a2, b2, 3.0) + saxpy_kernel(d3, a3, b3, 3.0) + saxpy_kernel(d4, a4, b4, 3.0)
+ts1 = time_ms()
+
+p1 = spawn(saxpy_kernel, d1, a1, b1, 3.0)
+p2 = spawn(saxpy_kernel, d2, a2, b2, 3.0)
+p3 = spawn(saxpy_kernel, d3, a3, b3, 3.0)
+p4 = spawn(saxpy_kernel, d4, a4, b4, 3.0)
+p_sum = await(p1) + await(p2) + await(p3) + await(p4)
+ts2 = time_ms()
+
+assert(s_sum == 60000000.0 and p_sum == 60000000.0 and d4[-1] == 7.5, "4x2M parallel Tensor-JIT exact (60M)")
+print("[PASS] v18 Complete Suite: Embedded SQL + Native Bitwise JIT + `in` + Lock-Free Multi-Core Tensor-JIT:")
+print("  Bitwise XorShift JIT (2M iters) in ${tb1 - tb0} ms")
+print("  4x 2M-Elem User Tensor Kernel: Seq=${ts1 - ts0} ms | 4-Core Parallel=${ts2 - ts1} ms (speedup=${(ts1 - ts0) / (ts2 - ts1)}x)")
+jit_stats()

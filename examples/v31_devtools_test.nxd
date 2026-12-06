@@ -1,0 +1,54 @@
+// NEXUS Universal Expansion Chunk 3: Native DevTools Suite (nexus fmt + nexus lint + nexus doc)
+import "std/test" as t
+import "tools/nexus-fmt" as nfmt
+import "tools/nexus-lint" as nlint
+import "tools/nexus-doc" as ndoc
+
+fn test_formatter() {
+    messy = "fn add(a, b) {   \n\n\nreturn a + b  \n}\n\n"
+    expected = "fn add(a, b) {\n    return a + b\n}\n"
+    got = nfmt.format_source(messy)
+    t.assert_eq(got, expected, "formatter indents & cleans blanks")
+    // Braces inside string literals must not corrupt indentation
+    with_str = "fn hi() {\nmsg = \"{not a block}\"\nreturn msg\n}\n"
+    got2 = nfmt.format_source(with_str)
+    t.assert_eq(got2, "fn hi() {\n    msg = \"{not a block}\"\n    return msg\n}\n", "formatter ignores braces in strings")
+}
+
+fn test_linter_clean_and_defects() {
+    clean = "fn ok(x) {\n    return x * 2\n}\n"
+    r0 = nlint.lint_source(clean)
+    t.assert_eq(r0.errors, 0, "clean code has 0 errors")
+    t.assert_eq(r0.warnings, 0, "clean code has 0 warnings")
+
+    bad_sqli = "fn bad(db, id) {\n    sql_exec(db, \"SELECT * FROM t WHERE id = " + "$" + "{id}\")\n}\n"
+    r1 = nlint.lint_source(bad_sqli)
+    t.assert_eq(r1.errors, 0, "sqli is warning not syntax error")
+    t.assert_true(r1.warnings >= 1 and r1.diagnostics[0].code == "NX005", "NX005 SQLi warning triggered")
+
+    bad_syntax = "fn broken( {\n    s = \"unterminated\n"
+    r2 = nlint.lint_source(bad_syntax)
+    t.assert_true(r2.errors >= 2, "unclosed delimiters & unterminated string caught")
+
+    dup_fn = "fn dup() {\n    return 1\n}\nfn dup() {\n    return 2\n}\n"
+    r3 = nlint.lint_source(dup_fn)
+    t.assert_true(r3.warnings >= 1 and r3.diagnostics[0].code == "NX007", "NX007 duplicate fn caught")
+}
+
+fn test_docgen() {
+    sample = "// Sample Math Helpers\n// Adds two numbers\nfn add(a, b) {\n    return a + b\n}\n// Internal helper\nfn _hidden() {}\nclass Vec {\n    // Returns length\n    fn norm() { return 1 }\n}\n"
+    md = ndoc.generate_doc(sample, "sample.nxd")
+    t.assert_true(str_contains(md, "# Module `sample.nxd`"), "doc module title")
+    t.assert_true(str_contains(md, "`add(a, b)`"), "doc public function")
+    t.assert_false(str_contains(md, "_hidden"), "doc skips private _ functions")
+    t.assert_true(str_contains(md, "### `class Vec`") and str_contains(md, "`norm()`"), "doc class + method")
+}
+
+s = t.suite("nexus-devtools")
+s.test("fmt_indent_and_strings", test_formatter)
+s.test("lint_security_and_syntax", test_linter_clean_and_defects)
+s.test("docgen_markdown_extraction", test_docgen)
+res = s.run()
+assert(res.failed == 0 and res.passed == 3, "v31 devtools suite failed")
+
+print("[PASS] v31 Native DevTools Suite (nexus fmt + nexus lint + nexus doc) Verified!")

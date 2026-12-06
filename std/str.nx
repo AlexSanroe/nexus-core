@@ -1,0 +1,220 @@
+// NEXUS Standard Library: Zero-Copy Str View + Arena-Backed StrBuilder (Zero GC)
+import "std/mem"
+
+extern "C" {
+    fn printf(fmt: ptr<u8>, ...) -> i32
+}
+
+struct Str {
+    bytes: slice<u8>
+}
+
+impl Str {
+    fn from_cstr(c: ptr<u8>) -> Str {
+        let mut n: usize = 0
+        unsafe {
+            if c == null {
+                let empty: [u8; 1] = [0]
+                return Str { bytes: empty[0..0] }
+            }
+            while c[n] != 0 { n += 1 }
+            return Str { bytes: c[0..n] }
+        }
+    }
+
+    fn from_slice(s: slice<u8>) -> Str {
+        return Str { bytes: s }
+    }
+
+    fn len(self) -> usize {
+        return self.bytes.len
+    }
+
+    fn is_empty(self) -> bool {
+        return self.bytes.len == 0
+    }
+
+    fn at(self, i: usize) -> u8 {
+        if i >= self.bytes.len { return 0 }
+        return self.bytes[i]
+    }
+
+    fn sub(self, lo: usize, hi: usize) -> Str {
+        let mut a: usize = lo
+        let mut b: usize = hi
+        if a > self.bytes.len { a = self.bytes.len }
+        if b > self.bytes.len { b = self.bytes.len }
+        if b < a { b = a }
+        return Str { bytes: self.bytes[a..b] }
+    }
+
+    fn eq(self, other: Str) -> bool {
+        if self.bytes.len != other.bytes.len { return false }
+        for i in 0..self.bytes.len {
+            if self.bytes[i] != other.bytes[i] { return false }
+        }
+        return true
+    }
+
+    fn starts_with(self, prefix: Str) -> bool {
+        if prefix.bytes.len > self.bytes.len { return false }
+        for i in 0..prefix.bytes.len {
+            if self.bytes[i] != prefix.bytes[i] { return false }
+        }
+        return true
+    }
+
+    fn contains(self, needle: Str) -> bool {
+        let nlen: usize = needle.bytes.len
+        let hlen: usize = self.bytes.len
+        if nlen == 0 { return true }
+        if nlen > hlen { return false }
+        let limit: usize = hlen - nlen + 1
+        for i in 0..limit {
+            let mut matched: bool = true
+            for j in 0..nlen {
+                if self.bytes[i + j] != needle.bytes[j] {
+                    matched = false
+                    break
+                }
+            }
+            if matched { return true }
+        }
+        return false
+    }
+
+    fn trim(self) -> Str {
+        let mut a: usize = 0
+        let mut b: usize = self.bytes.len
+        while a < b {
+            let c: u8 = self.bytes[a]
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r' { a += 1 }
+            else { break }
+        }
+        while b > a {
+            let c: u8 = self.bytes[b - 1]
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r' { b -= 1 }
+            else { break }
+        }
+        return Str { bytes: self.bytes[a..b] }
+    }
+
+    fn println(self) {
+        unsafe {
+            printf("%.*s\n", self.bytes.len as i32, self.bytes.ptr)
+        }
+    }
+
+    fn from_str(s: str) -> Str {
+        unsafe {
+            if s.len == 0 || s.ptr == null {
+                let empty: ptr<u8> = null
+                return Str { bytes: empty[0..0] }
+            }
+            return Str { bytes: s.ptr[0..s.len] }
+        }
+    }
+
+    fn to_str(self) -> str {
+        return str::from_bytes(self.bytes)
+    }
+
+    fn ends_with(self, suffix: Str) -> bool {
+        if suffix.bytes.len > self.bytes.len { return false }
+        let off: usize = self.bytes.len - suffix.bytes.len
+        for i in 0..suffix.bytes.len {
+            if self.bytes[off + i] != suffix.bytes[i] { return false }
+        }
+        return true
+    }
+
+    fn char_len(self) -> usize {
+        return self.to_str().char_len()
+    }
+
+    fn is_valid_utf8(self) -> bool {
+        return self.to_str().utf8_valid()
+    }
+}
+
+struct StrBuilder {
+    buf: ptr<u8>
+    len: usize
+    cap: usize
+}
+
+impl StrBuilder {
+    fn in_arena(arena: ptr<Arena>, cap: usize) -> StrBuilder {
+        let raw = arena_alloc(arena, cap, 8)
+        let mut p: ptr<u8> = null
+        unsafe { p = raw as ptr<u8> }
+        return StrBuilder { buf: p, len: 0, cap: cap }
+    }
+
+    fn push_byte(mut self, b: u8) {
+        if self.buf == null || self.len + 1 >= self.cap { return }
+        unsafe {
+            self.buf[self.len] = b
+        }
+        self.len += 1
+    }
+
+    fn push_str(mut self, s: Str) {
+        for i in 0..s.bytes.len {
+            self.push_byte(s.bytes[i])
+        }
+    }
+
+    fn push_cstr(mut self, c: ptr<u8>) {
+        self.push_str(Str::from_cstr(c))
+    }
+
+    fn push_i64(mut self, value: i64) {
+        let mut v: i64 = value
+        if v == 0 {
+            self.push_byte('0')
+            return
+        }
+        if v < 0 {
+            self.push_byte('-')
+            v = -v
+        }
+        let mut digits: [u8; 24] = []
+        let mut cnt: usize = 0
+        while v > 0 && cnt < 24 {
+            let d: u8 = ('0' as i64 + (v % 10)) as u8
+            digits[cnt] = d
+            cnt += 1
+            v = v / 10
+        }
+        while cnt > 0 {
+            cnt -= 1
+            self.push_byte(digits[cnt])
+        }
+    }
+
+    fn as_str(self) -> Str {
+        unsafe {
+            return Str { bytes: self.buf[0..self.len] }
+        }
+    }
+
+    fn as_cstr(mut self) -> ptr<u8> {
+        unsafe {
+            if self.buf != null && self.len < self.cap {
+                self.buf[self.len] = 0
+            }
+            return self.buf
+        }
+    }
+
+    fn push_managed(mut self, s: str) {
+        for i in 0..s.byte_len() {
+            self.push_byte(s.byte_at(i))
+        }
+    }
+
+    fn build_str(mut self) -> str {
+        return str::from_bytes(self.as_str().bytes)
+    }
+}
