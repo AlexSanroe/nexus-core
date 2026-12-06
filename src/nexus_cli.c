@@ -1,3 +1,6 @@
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 /*
  * NEXUS v26.0.0 -- Unified Toolchain CLI, Package Manager & Recursive Self-Contained Bundler (`nexus.exe`)
  */

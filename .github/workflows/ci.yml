@@ -3,6 +3,7 @@ on: [push, pull_request]
 jobs:
   build-and-verify:
     strategy:
+      fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest, macos-14]
     runs-on: ${{ matrix.os }}
