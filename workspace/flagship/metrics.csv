@@ -1,0 +1,5 @@
+service,latency_ms,status
+auth,4.2,ok
+search,11.8,ok
+billing,6.5,ok
+ml_rank,2.1,ok

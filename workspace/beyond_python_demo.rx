@@ -1,0 +1,37 @@
+# RUNEX v2.1 — Beyond Python Showcase
+# Zero pip, zero venv, zero GIL, native LLVM speed!
+
+say "=== RUNEX v2.1 BEYOND-PYTHON ENGINE ==="
+
+# 1. Native Vector Math (NumPy-style, zero external libraries, zero `&`)
+weights = [0.4, 0.35, 0.25]
+inputs = [92.0, 88.0, 96.0]
+scaled = vec.scale(inputs, 1.05)
+say "Dot score: {vec.dot(weights, inputs)} | Mean: {inputs |> vmean} | Norm: {vec.norm([3.0, 4.0])}"
+say "Scaled (+5%): {scaled}"
+
+# 2. Zero-dependency CSV Read / Write (handles quoted commas)
+raw_csv = "tool,lang,speed\nRUNEX,Rust++,native\n\"Legacy, Slow\",Python,interpreted"
+rows = csv.p(raw_csv)
+csv.w("workspace/v21_report.csv", rows)
+loaded = csv.r("workspace/v21_report.csv")
+say "CSV rows: {loaded.len()} | Row 1: {loaded[1][0]} ({loaded[1][2]}) | Quoted cell: {loaded[2][0]}"
+
+# 3. Fast Pattern Matching & Number Extraction (replaces common regex scripts)
+log = "Server v2026 handled 42000 reqs in 12.5 ms on 8 cores"
+say "Match 'runex-v21' -> {pat.match("runex-v21", "runex-v##")}"
+say "Extracted numbers from log: {pat.nums(log)}"
+say "Replace: {pat.sub("Python rules", "Python", "RUNEX")}"
+
+# 4. Multi-core Parallelism + 10M Native Compute
+par core in [1, 2, 3, 4] {
+    say "Core worker #{core} active (no GIL)"
+}
+
+bench "10M native sum" {
+    total = 0
+    for i 1..=10M {
+        total += i
+    }
+    say "Sum 1..10M = {total}"
+}

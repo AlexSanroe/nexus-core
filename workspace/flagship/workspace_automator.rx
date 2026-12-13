@@ -1,0 +1,16 @@
+# RUNEX v3.3 Flagship #6: Zero-Venv DevOps & File Automator
+say "=== RUNEX v3.3 WORKSPACE AUTOMATOR ==="
+
+ok_mk = fs.mkdir("workspace/flagship/tmp_job")
+io.w("workspace/flagship/tmp_job/summary.txt", "RUNEX v3.3 build report")
+items = fs.ls("workspace/flagship/tmp_job")
+env.set("RUNEX_TARGET", "world")
+
+say "Created={ok_mk} | Files={items} | Exists={fs.exists("workspace/flagship/tmp_job/summary.txt")} | Target={sys.env("RUNEX_TARGET")}"
+ok_rm = fs.rm("workspace/flagship/tmp_job")
+
+test "v3.3 fs & env automation" {
+    assert ok_mk
+    assert ok_rm
+    assert !fs.exists("workspace/flagship/tmp_job")
+}

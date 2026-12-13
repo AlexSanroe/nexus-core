@@ -1,0 +1,33 @@
+# RUNEX (Rust++) Full Feature Showcase — Zero Raw Rust Required
+# Press F5 to run (try switching between Fast Dev and Tiny Storage in the toolbar!)
+
+profile = map { "lang": "RUNEX (Rust++)", "os": os.name(), "arch": os.arch() }
+say "Profile: {profile}"
+say "CPU threads: {os.cpus()} | Random 1..100: {math.rand(1, 100)}"
+
+scores = [82, 95, 74, 99, 88]
+top = scores where s => s >= 90
+say "Top scores: {top} | Avg: {avg(&scores)} | Max: {max_of(&scores)}"
+say "Hypotenuse(3, 4) = {math.sqrt(math.pow(3, 2) + math.pow(4, 2))}"
+
+try {
+    say "Testing safe error recovery..."
+    fail "simulated network timeout"
+} catch err {
+    say "Recovered cleanly: {err}"
+}
+
+parallel for id in [1, 2, 3, 4] {
+    say "Parallel OS thread #{id} finished!"
+}
+
+payload = json.object([json.pair("status", "ready"), json.pair("engine", "RUNEX Rust++")])
+say "JSON: {payload}"
+
+bench "10M native Rust++ loop" {
+    total = 0 as i64
+    for i in 1..10000001 {
+        total += i
+    }
+    say "Sum 1..10M = {total}"
+}

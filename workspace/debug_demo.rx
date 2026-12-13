@@ -1,0 +1,15 @@
+# RUNEX Live Breakpoint & Variable Debugger Demo
+# Click line number 8 (or press F9 on line 8) to set a red breakpoint, then press Shift+F5 (or click Debug)!
+# While paused: press F10 (Step) to walk line-by-line, or F5 (Continue) to finish.
+
+balance = 100
+bonus = 25
+balance += bonus
+watch balance
+tier = "starter"
+when balance >= 120 {
+    tier = "pro"
+}
+scores = [80, 92, 98]
+best = biggest(scores)
+say "Debug complete -> tier={tier}, balance={balance}, best={best}"

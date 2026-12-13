@@ -1,0 +1,65 @@
+# RUNEX Milestone 2 Showcase
+# Multi-line AST expressions, choice + match, persistent DB, unit tests & native speed!
+import "lib_models.rx"
+
+say format_banner("RUNEX Milestone 2 - Rust++ Engine")
+
+settings = map {
+    "engine": "RUNEX v2",
+    "mode": "native-llvm",
+    "role": "admin",
+}
+scores = [
+    88,
+    94,
+    79,
+    99,
+]
+say "Scores sorted: {sort(scores)} | Avg: {average(scores)}"
+
+choice TaskStatus {
+    Idle,
+    Running(int),
+    Completed(text),
+}
+
+status = TaskStatus::Completed("All Milestone 2 checks green")
+match status {
+    case TaskStatus::Completed(msg) => say "Choice match -> {msg}"
+    case TaskStatus::Running(pct) => say "Progress: {pct}%"
+    default => say "Task is idle"
+}
+
+role = "admin"
+match role {
+    case "admin" => say "Access level: Administrator"
+    case "editor" => say "Access level: Editor"
+    default => say "Access level: Guest"
+}
+
+store = db.open("workspace/milestone2.rxdb")
+store.set("projects", "runex", json.from(settings))
+store.set("projects", "studio", json.from(map { "ui": "native-gpu", "theme": "obsidian" }))
+
+reloaded = db.open("workspace/milestone2.rxdb")
+runex_row = json.parse(reloaded.get("projects", "runex"))
+say "DB tables: {reloaded.tables()} | Projects stored: {reloaded.count("projects")}"
+say "Reloaded from disk -> engine={runex_row.get("engine").as_text()}, mode={runex_row.get("mode").as_text()}"
+say "DB search 'obsidian' -> {reloaded.find("projects", "obsidian")}"
+
+test "persistent DB & choice logic" {
+    assert reloaded.has("projects", "runex")
+    assert reloaded.count("projects") >= 2
+    assert biggest(scores) == 99
+}
+
+# Uncomment to open a real native Windows desktop window in 1 line:
+# ui.window("RUNEX Native Window", 420, 200, "Hello from pure RUNEX (Rust++) - zero browser!")
+
+bench "10M native loop" {
+    total = 0
+    count i from 1 to 10000000 {
+        total += i
+    }
+    say "Sum 1..10M = {total}"
+}

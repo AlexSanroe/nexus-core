@@ -1,0 +1,36 @@
+[package]
+name = "runex-studio"
+version = "5.0.0"
+edition = "2021"
+description = "RUNEX Studio - native Rust++ (Rust + NEXUS) system IDE"
+license = "MIT"
+build = "build.rs"
+
+[lib]
+name = "runex_studio"
+path = "src/lib.rs"
+
+[[bin]]
+name = "runex-studio"
+path = "src/main.rs"
+
+[[bin]]
+name = "runex"
+path = "src/bin/runex.rs"
+
+[[bin]]
+name = "runex-lsp"
+path = "src/bin/runex_lsp.rs"
+
+[dependencies]
+eframe = { version = "=0.29.1", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+egui = "=0.29.1"
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 4
+panic = "abort"
+strip = true
+debug = false

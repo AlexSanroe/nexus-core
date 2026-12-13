@@ -1,0 +1,47 @@
+# RUNEX (Rust++) — Zero-Coding Tour
+# Zero `&`, zero type casts, zero raw Rust — yet compiled to native Rust speed!
+# Press F5 to run, or open "Blocks & Templates" on the left to click-insert more blocks.
+
+say "=== Welcome to RUNEX (Rust++) ==="
+say "Running on {os.name()} ({os.cpus()} CPU cores)"
+
+# 1. Lists & instant math — zero `&` borrow symbols needed
+scores = [72, 95, 88, 64, 99]
+say "Sorted scores: {sort(scores)}"
+say "Average: {average(scores)} | Highest: {biggest(scores)} | Lowest: {smallest(scores)} | Items: {length(scores)}"
+
+# 2. Plain-English decisions & loops
+when biggest(scores) >= 90 and not (length(scores) == 0) {
+    say "Status: Top performance!"
+} otherwise {
+    say "Status: Keep practicing!"
+}
+
+# 3. Dictionary -> real JSON in 1 line
+app = map { "name": "RUNEX Studio", "engine": "Official Rust", "mode": "Zero-Code Easy" }
+say "JSON output: {json.from(app)}"
+
+# 4. Plain-English file save & read
+save "workspace/zero_code_note.txt" with "Created with zero coding knowledge!"
+say "Read back file: {file.read("workspace/zero_code_note.txt")}"
+
+# 5. Safe error recovery (never crashes)
+try {
+    fail "pretend internet dropped"
+} catch problem {
+    say "Recovered safely: {problem}"
+}
+
+# 6. Automatic multi-core parallelism across real OS threads
+parallel for task in [1, 2, 3, 4] {
+    say "Parallel CPU task #{task} done!"
+}
+
+# 7. Native Rust speed: 10 million additions without typing `as i64`
+bench "10 million count (pure Rust speed)" {
+    total = 0
+    count i from 1 to 10000000 {
+        total += i
+    }
+    say "Sum 1 to 10,000,000 = {total}"
+}

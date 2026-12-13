@@ -1,0 +1,35 @@
+# NEXUS-over-Rust: beginner syntax -> real compiled Rust
+
+fn greet(name: text) {
+    say "Welcome to NEXUS-over-Rust, {name.upper()}!"
+}
+
+user = "Alex"
+greet(user)
+say "Zero borrow error — still using user: {user}"
+
+nums = [3, 12, 7, 25, 4, 18, 30]
+big_doubled = nums where x => x > 10 select x * 2
+say "Filtered & doubled: {big_doubled}"
+
+file.save("workspace/demo_out.txt", "Saved from NEXUS-over-Rust!")
+say "Read back: {file.read(\"workspace/demo_out.txt\")}"
+
+bench "10M tight native loop" {
+    total = 0 as i64
+    for i in 1..10000001 {
+        total += i
+    }
+    say "Sum 1..10M = {total}"
+}
+
+rust {
+    println!("Direct real Rust block works inside the same .nx file!");
+}
+
+
+
+
+
+
+

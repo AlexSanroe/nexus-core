@@ -1,0 +1,21 @@
+# Shared RUNEX module imported by rust_replacement_demo.rx
+
+model Product {
+    name: text,
+    price: int,
+}
+
+on Product {
+    fn summary(self) -> text {
+        return "{self.name} (${self.price})"
+    }
+    fn discount(mut self, amount: int) {
+        when self.price > amount {
+            self.price -= amount
+        }
+    }
+}
+
+fn format_banner(title: text) -> text {
+    return "=== {title.upper()} ==="
+}

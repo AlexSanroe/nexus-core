@@ -1,0 +1,34 @@
+{
+  "name": "runex-language",
+  "displayName": "RUNEX (Compact Rust++)",
+  "description": "Syntax highlighting, live diagnostics, completions, hover docs, go-to-definition, and formatting for RUNEX (.rx) via runex-lsp.",
+  "version": "5.0.0",
+  "publisher": "runex-lang",
+  "engines": { "vscode": "^1.85.0" },
+  "categories": ["Programming Languages"],
+  "activationEvents": ["onLanguage:runex"],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [{
+      "id": "runex",
+      "aliases": ["RUNEX", "runex"],
+      "extensions": [".rx", ".nx"],
+      "configuration": "./language-configuration.json"
+    }],
+    "grammars": [{
+      "language": "runex",
+      "scopeName": "source.runex",
+      "path": "./syntaxes/runex.tmLanguage.json"
+    }],
+    "configuration": {
+      "title": "RUNEX",
+      "properties": {
+        "runex.lspPath": {
+          "type": "string",
+          "default": "runex-lsp",
+          "description": "Path to runex-lsp executable (defaults to runex-lsp on PATH)."
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,37 @@
+# RUNEX Milestone 1 Showcase — Multi-File Imports, Models/Methods, JSON Parser & Native Speed
+import "lib_models.rx"
+
+say format_banner("RUNEX Rust++ Standalone Engine")
+
+# 1. Multi-file imported model + zero-boilerplate constructor & methods
+laptop = Product::new("RUNEX Workstation", 900)
+laptop.discount(150)
+say "Product: {laptop.summary()} | Raw: {laptop}"
+
+# 2. Zero-dependency built-in JSON parser (nested objects + arrays, never panics)
+api_text = "{\"project\":{\"name\":\"RUNEX\",\"version\":2},\"features\":[\"easy\",\"fast\",\"low-energy\",\"multi-file\"]}"
+parsed = json.parse(api_text)
+say "Parsed JSON -> {parsed.get("project").get("name").as_text()} v{parsed.get("project").get("version").as_int()}"
+say "Features ({length(parsed.get("features"))}): {parsed.get("features").at(0).as_text()}, {parsed.get("features").at(1).as_text()}, {parsed.get("features").at(2).as_text()}"
+
+# 3. Binary / systems fingerprinting + safe error handling
+say "Fast 64-bit hash of 'RUNEX': {bytes.hash("RUNEX")}"
+
+try {
+    fail "simulated service error"
+} catch err {
+    say "Safe recovery: {err}"
+}
+
+# 4. Native multi-core threads + 10M loop benchmark
+parallel for worker in [1, 2, 3, 4] {
+    say "Worker thread #{worker} complete"
+}
+
+bench "10M native loop" {
+    total = 0
+    count i from 1 to 10000000 {
+        total += i
+    }
+    say "Sum 1..10M = {total}"
+}

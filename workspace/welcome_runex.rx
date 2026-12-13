@@ -1,0 +1,30 @@
+# RUNEX (Rust++) — Easy as Python, Full Power of Official Rust
+
+fn greet(name: text) {
+    say "Welcome to RUNEX (Rust++), {name.upper()}!"
+}
+
+user = "Alex"
+greet(user)
+say "UTF-8 em-dash check — zero corruption — still using user: {user}"
+say "System: {os.name()} / {os.arch()} ({os.cpus()} CPU threads)"
+
+nums = [3, 12, 7, 25, 4, 18, 30]
+big_doubled = nums where x => x > 10 select x * 2
+say "Filtered & doubled: {big_doubled}"
+
+file.save("workspace/runex_demo.txt", "Compiled by RUNEX (Rust++)!\n")
+file.append("workspace/runex_demo.txt", "Zero overhead, tiny binary.\n")
+say "File lines: {file.lines(\"workspace/runex_demo.txt\")}"
+
+bench "10M native Rust++ loop" {
+    total = 0 as i64
+    for i in 1..10000001 {
+        total += i
+    }
+    say "Sum 1..10M = {total}"
+}
+
+rust {
+    println!("100% real Rust runs directly inside any .rx file!");
+}

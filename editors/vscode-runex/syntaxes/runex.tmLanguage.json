@@ -1,0 +1,14 @@
+{
+  "scopeName": "source.runex",
+  "name": "RUNEX",
+  "patterns": [
+    { "name": "comment.line.number-sign.runex", "match": "#.*$" },
+    { "name": "comment.line.double-slash.runex", "match": "//.*$" },
+    { "name": "string.quoted.double.runex", "begin": "\"", "end": "\"", "patterns": [{ "name": "constant.character.escape.runex", "match": "\\\\." }] },
+    { "name": "keyword.operator.pipe.runex", "match": "\\|>|=>" },
+    { "name": "constant.numeric.runex", "match": "\\b[0-9][0-9_]*(\\.[0-9]+)?[KMB]?\\b" },
+    { "name": "keyword.control.runex", "match": "\\b(fn|say|for|rep|par|go|if|else|when|match|case|default|try|catch|fail|return|import|model|on|choice|bench|test|assert|watch|where|map|let|pub|rust)\\b" },
+    { "name": "support.class.runex", "match": "\\b(io|json|csv|vec|pat|db|ui|http|bytes|mat|ai|tbl|sec|time|sys|viz|fs|env|net|kv|zip|stat|task|os|math|file|web)\\b" },
+    { "name": "storage.type.runex", "match": "\\b(int|float|text|bool|str|string|void|i64|f64|usize)\\b" }
+  ]
+}

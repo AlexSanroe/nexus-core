@@ -1,0 +1,38 @@
+# COMPACT RUNEX (Rust++) — Shorter than Python, Powered by Official Rust + LLVM
+# Press F5 to run (try switching Fast Dev -> Tiny Storage in the toolbar!)
+
+fn sq(x) = x * x
+fn greet(who: text) = "Welcome to {who}!"
+
+say greet("Compact RUNEX")
+say "12^2 = {sq(12)} | CPU cores: {os.cpus()}"
+
+# 1. Pipe chains (|>) — zero `&`, zero boilerplate
+scores = [72, 95, 88, 64, 99, 81]
+top2x = scores |> where x >= 85 |> map x * 2 |> sort
+say "Top doubled: {top2x}"
+say "Avg: {scores |> avg} | Min: {scores |> min} | Max: {scores |> max} | Len: {scores |> len}"
+
+# 2. Compact I/O & JSON
+cfg = map { "lang": "RUNEX", "speed": "native", "syntax": "compact" }
+io.w("workspace/compact_cfg.json", cfg |> json)
+loaded = json.p(io.r("workspace/compact_cfg.json"))
+say "Loaded JSON -> {loaded.get("lang").as_text()} ({loaded.get("speed").as_text()})"
+
+# 3. Compact loops & multi-core OS threads
+rep 3 {
+    say "rep tick!"
+}
+
+par id in [1, 2, 3, 4] {
+    say "par thread #{id} done"
+}
+
+# 4. 10M native loop in 4 lines (10M = 10_000_000i64)
+bench "10M compact loop" {
+    total = 0
+    for i 1..=10M {
+        total += i
+    }
+    say "Sum 1..10M = {total}"
+}

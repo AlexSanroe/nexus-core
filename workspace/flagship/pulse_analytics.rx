@@ -1,0 +1,26 @@
+# RUNEX v3.0 Flagship #2: Pulse CSV + Log + Persistent Database Analytics Tool
+say "=== PULSE ANALYTICS ENGINE (RUNEX v3.0) ==="
+
+raw = "service,latency_ms,status\nauth,4.2,ok\nsearch,11.8,ok\nbilling,6.5,ok\nml_rank,2.1,ok"
+rows = csv.p(raw)
+csv.w("workspace/flagship/metrics.csv", rows)
+loaded = csv.r("workspace/flagship/metrics.csv")
+
+latencies = [4.2, 11.8, 6.5, 2.1]
+mean_ms = latencies |> vmean
+max_ms = latencies |> max
+
+store = db.open("workspace/flagship/pulse.rxdb")
+store.set("snapshots", "latest", json.from(map {
+    "services": "4",
+    "status": "healthy",
+}))
+
+log_line = "node-04 processed 125000 events in 18.4 ms (0 errors)"
+say "Rows: {loaded.len()} | Avg latency: {mean_ms} ms | Peak: {max_ms} ms"
+say "Log numbers: {pat.nums(log_line)} | DB rows: {store.count("snapshots")}"
+
+test "pulse analytics assertions" {
+    assert loaded.len() == 5
+    assert store.has("snapshots", "latest")
+}

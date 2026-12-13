@@ -1,0 +1,24 @@
+# RUNEX v2.3 — Recursive-Descent AST, Native Type Checker & Borrow Analysis
+# Try in terminal:
+#   runex types workspace/v23_compiler_demo.rx
+#   runex ast   workspace/v23_compiler_demo.rx
+
+fn sq(x: int) = x * x
+fn greet(who: text) = "Hello, {who}!"
+
+scores = [72, 95, 88, 64, 99]
+top2x = scores |> where x >= 85 |> map x * 2 |> sort
+mean_score = scores |> avg
+
+hits = 0
+for i 1..=5 {
+    hits += 1
+}
+
+say greet("RUNEX v2.3 Compiler")
+say "Top doubled: {top2x} | Avg: {mean_score} | Hits^2: {sq(hits)}"
+
+test "v2.3 typed pipeline" {
+    assert hits == 5
+    assert sq(hits) == 25
+}

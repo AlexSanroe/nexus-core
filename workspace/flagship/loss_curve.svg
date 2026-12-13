@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="320" viewBox="0 0 640 320">
+<rect width="100%" height="100%" rx="12" fill="#0f172a"/>
+<text x="24" y="30" fill="#f8fafc" font-family="Segoe UI,sans-serif" font-size="18" font-weight="700">Training Loss Curve</text>
+<polyline fill="none" stroke="#38bdf8" stroke-width="3" points="48.0,64.0 156.8,164.2 265.6,222.7 374.4,254.0 483.2,268.7 592.0,272.0"/>
+</svg>

@@ -1,0 +1,30 @@
+# RUNEX v3.2 Flagship #5: Native Security, DevOps Automation & Zero-Dep SVG Charts
+# Run with F5, then open workspace/flagship/speed_chart.svg in any browser!
+
+say "=== RUNEX v3.2 SECURITY, DEVOPS & SVG CHARTS ==="
+
+# 1. FIPS 180-4 SHA-256, Base64 & UUID v4 (zero external packages)
+digest = sec.sha256("RUNEX-v3.2")
+token  = sec.b64e("user:runex-admin")
+plain  = sec.b64d(token)
+req_id = sec.uuid()
+say "SHA-256 : {digest}"
+say "Base64  : {token} -> {plain}"
+say "UUID v4 : {req_id}"
+
+# 2. Native System & Timing
+t0 = time.now()
+cwd = sys.cwd()
+echo_out = sys.exec("echo native-shell-ok")
+say "Epoch ms: {t0} | Shell: {echo_out} | CWD: {cwd}"
+
+# 3. Zero-Dependency Dark-Mode SVG Charts (beats matplotlib setup!)
+ok_bar  = viz.bar("workspace/flagship/speed_chart.svg", "RUNEX v3.2 Compute Speedup (x vs Python)", ["10M Loop", "200K Dot", "192x192 PMul"], [386.0, 290.0, 317.6])
+ok_line = viz.line("workspace/flagship/loss_curve.svg", "Training Loss Curve", [1.0, 0.52, 0.24, 0.09, 0.02, 0.004])
+say "Charts written -> speed_chart.svg={ok_bar}, loss_curve.svg={ok_line}"
+
+test "v3.2 security, sys & viz checks" {
+    assert sec.sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert plain == "user:runex-admin"
+    assert ok_bar && ok_line
+}

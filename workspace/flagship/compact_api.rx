@@ -1,0 +1,14 @@
+# RUNEX v3.0 Flagship #3: Native Concurrent JSON API Microservice
+# Run with F5, then visit http://127.0.0.1:8088/health or /status
+
+store = db.open("workspace/flagship/api.rxdb")
+store.set("meta", "engine", "RUNEX v3.0.0")
+
+routes = map {
+    "/": "RUNEX v3.0.0 Native API - try /health or /status",
+    "/health": "{\"ok\":true,\"engine\":\"runex-3.0.0\"}",
+    "/status": json.from(map { "engine": store.get("meta", "engine"), "mode": "native-llvm" }),
+}
+
+say "Starting RUNEX v3.0 API on http://127.0.0.1:8088 (press Stop to quit)..."
+http.serve(8088, routes)

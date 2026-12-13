@@ -1,0 +1,2 @@
+Compiled by RUNEX (Rust++)!
+Zero overhead, tiny binary.

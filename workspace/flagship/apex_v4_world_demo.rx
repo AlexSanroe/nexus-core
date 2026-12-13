@@ -1,0 +1,42 @@
+# RUNEX v4.0 APEX Flagship #7: Deep Neural Net (XOR), K-Means, Relational Joins, HMAC-SHA256 & HTML5 Dashboard
+say "=== RUNEX v4.0 APEX: ALL-IN-ONE NATIVE PLATFORM ==="
+
+# 1. Train a real 2-layer Deep Neural Network (backprop + momentum) on non-linear XOR
+bench "2-layer MLP XOR backprop (2000 epochs)" {
+    xs = [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]]
+    ys = [0.0, 1.0, 1.0, 0.0]
+    net = ai.mlp_train(xs, ys, 6, 0.12, 2000)
+    say "XOR [0,0]={ai.mlp_predict([0.0, 0.0], net)} [0,1]={ai.mlp_predict([0.0, 1.0], net)} [1,0]={ai.mlp_predict([1.0, 0.0], net)} [1,1]={ai.mlp_predict([1.0, 1.0], net)}"
+}
+
+# 2. Native K-Means Clustering
+clusters = ai.kmeans([[0.0, 0.1], [0.2, 0.0], [9.8, 10.1], [10.2, 9.9]], 2, 20)
+say "K-Means clusters: {clusters}"
+
+# 3. Relational Table Inner Join + Numeric Sort + CSV Export
+teams = csv.p("id,team\n1,AI-Core\n2,Cloud-Edge\n3,Studio-GPU")
+metrics = csv.p("id,speedup\n1,386.2\n2,317.6\n3,420.5")
+joined = tbl.sort(tbl.join(teams, metrics, "id"), "speedup", true)
+say "Top ranked team: {joined[1][1]} ({joined[1][2]}x)"
+
+# 4. RFC 4231 HMAC-SHA256 & 256-bit API Token
+sig = sec.hmac("Jefe", "what do ya want for nothing?")
+tok = sec.rand_hex(16)
+say "HMAC-SHA256: {sig}"
+say "API Token  : {tok}"
+
+# 5. Zero-Dependency Interactive HTML5 Executive Dashboard
+ok_dash = viz.report("workspace/flagship/apex_dashboard.html", "RUNEX v4.0 APEX Benchmark Dashboard", ["Studio-GPU", "AI-Core", "Cloud-Edge"], [420.5, 386.2, 317.6])
+say "Interactive HTML5 Dashboard written: {ok_dash}"
+
+# 6. Auto-borrowed fs.* path reuse (zero move errors)
+work_dir = "workspace/flagship/apex_tmp"
+ok_mk = fs.mkdir(work_dir)
+ok_ex = fs.exists(work_dir)
+ok_rm = fs.rm(work_dir)
+
+test "v4.0 APEX deep neural net, relational join, HMAC & dashboard" {
+    assert sig == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    assert tok.len() == 32
+    assert ok_dash && ok_mk && ok_ex && ok_rm
+}

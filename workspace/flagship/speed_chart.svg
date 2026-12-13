@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360">
+<rect width="100%" height="100%" rx="12" fill="#0f172a"/>
+<text x="24" y="32" fill="#f8fafc" font-family="Segoe UI,sans-serif" font-size="18" font-weight="700">RUNEX v3.2 Compute Speedup (x vs Python)</text>
+<rect x="91.5" y="52.0" width="115.7" height="254.0" rx="6" fill="#f97316"/>
+<text x="149.3" y="46.0" text-anchor="middle" fill="#e2e8f0" font-family="Segoe UI,sans-serif" font-size="12">386.0</text>
+<text x="149.3" y="328.0" text-anchor="middle" fill="#94a3b8" font-family="Segoe UI,sans-serif" font-size="12">10M Loop</text>
+<rect x="278.1" y="115.2" width="115.7" height="190.8" rx="6" fill="#f97316"/>
+<text x="336.0" y="109.2" text-anchor="middle" fill="#e2e8f0" font-family="Segoe UI,sans-serif" font-size="12">290.0</text>
+<text x="336.0" y="328.0" text-anchor="middle" fill="#94a3b8" font-family="Segoe UI,sans-serif" font-size="12">200K Dot</text>
+<rect x="464.8" y="97.0" width="115.7" height="209.0" rx="6" fill="#f97316"/>
+<text x="522.7" y="91.0" text-anchor="middle" fill="#e2e8f0" font-family="Segoe UI,sans-serif" font-size="12">317.6</text>
+<text x="522.7" y="328.0" text-anchor="middle" fill="#94a3b8" font-family="Segoe UI,sans-serif" font-size="12">192x192 PMul</text>
+</svg>

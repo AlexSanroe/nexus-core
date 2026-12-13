@@ -1,0 +1,88 @@
+name: Release RUNEX Studio (Windows, Linux, macOS)
+
+on:
+  push:
+    tags:
+      - "studio-v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin: runex-studio.exe
+            archive: RUNEX-Studio-windows-x86_64.zip
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            bin: runex-studio
+            archive: RUNEX-Studio-linux-x86_64.tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            bin: runex-studio
+            archive: RUNEX-Studio-macos-arm64.tar.gz
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            bin: runex-studio
+            archive: RUNEX-Studio-macos-x86_64.tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install Linux X11/Wayland/GL headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libgl1-mesa-dev
+      - name: Run RUNEX Studio tests
+        if: matrix.target != 'x86_64-apple-darwin'
+        working-directory: studio-native
+        run: cargo test --lib
+      - name: Build native release binary
+        working-directory: studio-native
+        run: cargo build --release --bin runex-studio --bin runex --bin runex-lsp --target ${{ matrix.target }}
+      - name: Package Windows bundle
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-pkg | Out-Null
+          Copy-Item "studio-native/target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist-pkg/RUNEX-Studio.exe"; Copy-Item "studio-native/target/${{ matrix.target }}/release/runex.exe" "dist-pkg/runex.exe"; Copy-Item "studio-native/target/${{ matrix.target }}/release/runex-lsp.exe" "dist-pkg/runex-lsp.exe"
+          if (Test-Path "studio-native/assets/runex.ico") { Copy-Item "studio-native/assets/runex.ico" "dist-pkg/runex.ico" }
+          Compress-Archive -Path "dist-pkg/*" -DestinationPath "${{ matrix.archive }}" -Force
+      - name: Package Unix bundle
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p dist-pkg
+          cp "studio-native/target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist-pkg/RUNEX-Studio" && cp "studio-native/target/${{ matrix.target }}/release/runex" "dist-pkg/runex" && cp "studio-native/target/${{ matrix.target }}/release/runex-lsp" "dist-pkg/runex-lsp" && chmod +x dist-pkg/runex dist-pkg/runex-lsp
+          chmod +x dist-pkg/RUNEX-Studio
+          tar -czf "${{ matrix.archive }}" -C dist-pkg RUNEX-Studio runex runex-lsp
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.archive }}
+          path: ${{ matrix.archive }}
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/studio-v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: artifacts/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
