@@ -33,3 +33,9 @@ Thumbs.db
 .nx_cache/
 .nx_tmp/
 .github.zip
+out/
+studio_build_log.txt
+studio_snapshot.txt
+studio_snapshot_part2.txt
+tools/nexus-rs/
+tools/studio-2/
