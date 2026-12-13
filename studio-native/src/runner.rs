@@ -1375,6 +1375,37 @@ mod tests {
     }
 
     #[test]
+    fn rx_v51_pipes_smart_ai_and_tbl_top_compile_and_run() {
+        if !rustc_available() { return; }
+        let dir = temp_workdir("v51-pipes");
+        let entry = dir.join("v51.rx");
+        let src = "\
+xs = [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]]\n\
+ys = [0.0, 1.0, 1.0, 0.0]\n\
+net = ai.fit(xs, ys)\n\
+p = [1.0, 0.0] |> ai.pred(net)\n\
+km = [[0.0, 0.0], [0.1, 0.2], [9.9, 10.0], [10.1, 9.8]] |> ai.cluster(2)\n\
+km_ok = km[0] == km[1] && km[2] == km[3] && km[0] != km[2]\n\
+rows = csv.p(\"region,team,rev\\napac,a,1200\\nemea,b,800\\napac,c,2700\\napac,d,1500\")\n\
+top2 = rows |> tbl.filter(\"region\", \"apac\") |> tbl.top(\"rev\", 2)\n\
+top_sum = top2 |> tbl.sum(\"rev\")\n\
+raw = \"RUNEX-PIPE-RUNEX-PIPE-RUNEX-PIPE-RUNEX-PIPE-RUNEX-PIPE\"\n\
+roundtrip = raw |> zip.pack |> zip.unpack\n\
+h = raw |> sec.sha256\n\
+med = [10.0, 40.0, 20.0, 30.0] |> stat.median\n\
+say \"PRED={p > 0.85} KM={km_ok} TOP={top2[1][1]} SUM={top_sum} ZIP={roundtrip == raw} SHA={h.len()} MED={med}\"\n";
+        fs::write(&entry, src).unwrap();
+        let job = spawn(JobSpec::run_rx(entry, dir.clone()).with_source(src).with_profile(BuildProfile::Fast));
+        let (events, finished) = wait_for_job(job, Duration::from_secs(180));
+        assert!(finished);
+        let (stdout, stderr) = collect_text(&events);
+        assert!(
+            stdout.contains("PRED=true KM=true TOP=c SUM=4200 ZIP=true SHA=64 MED=25"),
+            "stdout={stdout} stderr={stderr}"
+        );
+    }
+
+    #[test]
     fn rx_v50_final_net_kv_zip_stat_and_task_compile_and_run() {
         if !rustc_available() { return; }
         use std::io::{Read, Write};

@@ -1,6 +1,6 @@
 [package]
 name = "runex-studio"
-version = "5.0.0"
+version = "5.1.0"
 edition = "2021"
 description = "RUNEX Studio - native Rust++ (Rust + NEXUS) system IDE"
 license = "MIT"

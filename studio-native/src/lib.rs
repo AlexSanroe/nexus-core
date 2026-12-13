@@ -4,6 +4,7 @@
 //! tests can exercise the transpiler, diagnostics, inspector, binary analysis,
 //! editor helpers, and layout math without launching a window.
 
+pub mod updater;
 pub mod doctor;
 pub mod dialogs;
 pub mod app;

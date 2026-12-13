@@ -2,7 +2,7 @@
   "name": "runex-language",
   "displayName": "RUNEX (Compact Rust++)",
   "description": "Syntax highlighting, live diagnostics, completions, hover docs, go-to-definition, and formatting for RUNEX (.rx) via runex-lsp.",
-  "version": "5.0.0",
+  "version": "5.1.0",
   "publisher": "runex-lang",
   "engines": { "vscode": "^1.85.0" },
   "categories": ["Programming Languages"],

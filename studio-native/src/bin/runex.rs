@@ -9,6 +9,7 @@ use runex_studio::runner::{self, BuildProfile, JobEvent, JobSpec, Stream};
 use runex_studio::templates::{self, ProjectSpec, TemplateKind};
 use runex_studio::toolchain;
 use runex_studio::transpiler;
+use runex_studio::updater;
 use runex_studio::widgets;
 use std::env;
 use std::fs;
@@ -30,7 +31,8 @@ fn print_help() {
          \x20 runex types <file.rx>                  Instant native type-check (no rustc)\n\
          \x20 runex ast <file.rx>                    Print parsed AST, inferred types & borrows\n\
          \x20 runex doc <file.rx>                    Generate Markdown API docs from AST\n\
-         \x20 runex fmt <file.rx|dir> [--check]        Format .rx source (or check formatting)`n          runex release-check                    Verify release zip, SHA256SUMS & git tag readiness\n\
+         \x20 runex fmt <file.rx|dir> [--check]        Format .rx source (or check formatting)
+          runex release-check                    Verify release zip, SHA256SUMS & git tag readiness\n\
          \x20 runex repl                             Interactive native RUNEX shell\n\
          \x20 runex install-vscode                   Install zero-npm RUNEX VS Code extension\n\
          \x20 runex check <file.rx>                  Compile-check without running\n\
@@ -40,9 +42,10 @@ fn print_help() {
          \x20 runex rea <binary_path>                Inspect PE/ELF/Mach-O binary\n\
          \x20 runex watch [file.rx] [--once]         Live auto-rebuild & run on file save\n\
          \x20 runex bundle [file.rx]                 Export --max & --tiny binaries + API docs + SHA-256\n\
+         \x20 runex upgrade [--check|--local <zip>]  Fast built-in self-upgrade (keeps toolchain)\n\
          \x20 runex doctor                           Verify compiler, LSP, Studio & cache health\n\
          \x20 runex info                             Show project & toolchain status\n\
-         \x20 runex cache [status|clean]\n\
+         \x20 runex cache [status|prune|clean]\n\
          \x20 runex --version",
         env!("CARGO_PKG_VERSION")
     );
@@ -366,6 +369,11 @@ fn run_doctor_cmd(cwd: &PathBuf) -> i32 {
     let mut ok = true;
     println!("=== RUNEX v{} DOCTOR ===", env!("CARGO_PKG_VERSION"));
     println!("Platform : {}", tc.os_arch);
+    if let Some(bt) = updater::bundled_toolchain_dir() {
+        println!("[OK] bundled engine : {} (all-in-one offline ready)", bt.display());
+    } else {
+        println!("[INFO] bundled engine : system Rust toolchain");
+    }
     match &tc.rustc {
         Some(v) => println!("[OK] rustc : {v}"),
         None => { println!("[FAIL] rustc : not found"); ok = false; }
@@ -390,6 +398,8 @@ fn run_doctor_cmd(cwd: &PathBuf) -> i32 {
 }
 
 fn main() {
+    updater::cleanup_old_binaries();
+    let _ = updater::activate_bundled_toolchain();
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "help" | "-h" | "--help") { print_help(); return; }
     if matches!(args[0].as_str(), "--version" | "-V" | "version") {
@@ -464,6 +474,58 @@ fn main() {
             Ok((path, _, _)) => run_bundle_cmd(&path, &cwd),
             Err(e) => { eprintln!("[runex bundle] {e}"); 2 }
         },
+        "upgrade" => {
+            let check_only = args.iter().any(|a| a == "--check");
+            let mut repo = updater::DEFAULT_REPO.to_string();
+            let mut local_zip: Option<PathBuf> = None;
+            let mut target_dir: Option<PathBuf> = None;
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--repo" if i + 1 < args.len() => { repo = args[i + 1].clone(); i += 2; }
+                    "--local" if i + 1 < args.len() => { local_zip = Some(PathBuf::from(&args[i + 1])); i += 2; }
+                    "--dir" if i + 1 < args.len() => { target_dir = Some(PathBuf::from(&args[i + 1])); i += 2; }
+                    _ => i += 1,
+                }
+            }
+            let install_dir = target_dir.unwrap_or_else(|| {
+                env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_else(|| cwd.clone())
+            });
+            if let Some(zp) = local_zip {
+                match updater::upgrade_from_zip(&zp, &install_dir) {
+                    Ok(rep) => {
+                        println!("[runex upgrade] Updated {} file(s) in {} (bundled toolchain preserved: {})", rep.files_updated, rep.install_dir.display(), rep.preserved_toolchain);
+                        0
+                    }
+                    Err(e) => { eprintln!("[runex upgrade] {e}"); 1 }
+                }
+            } else if check_only {
+                let cur = env!("CARGO_PKG_VERSION");
+                match updater::check_latest(&repo) {
+                    Ok(rel) => {
+                        if updater::is_newer(&rel.version, cur) {
+                            println!("[runex upgrade] Update available: v{cur} -> {} ({})", rel.tag, rel.asset_name);
+                        } else {
+                            println!("[runex upgrade] Up to date (v{cur}; latest on GitHub: {})", rel.tag);
+                        }
+                        0
+                    }
+                    Err(e) => { eprintln!("[runex upgrade] {e}"); 1 }
+                }
+            } else {
+                match updater::upgrade_online(&repo, &install_dir) {
+                    Ok((rel, Some(rep))) => {
+                        println!("[runex upgrade] Upgraded to {} ({} files updated in {}, toolchain preserved: {})", rel.tag, rep.files_updated, rep.install_dir.display(), rep.preserved_toolchain);
+                        0
+                    }
+                    Ok((rel, None)) => {
+                        println!("[runex upgrade] Already on latest version v{} (GitHub: {})", env!("CARGO_PKG_VERSION"), rel.tag);
+                        0
+                    }
+                    Err(e) => { eprintln!("[runex upgrade] {e}"); 1 }
+                }
+            }
+        }
         "doctor" => run_doctor_cmd(&cwd),
         "release-check" => {
             let zip_p = cwd.join("dist").join(format!("RUNEX-Studio-v{}-windows-x64.zip", env!("CARGO_PKG_VERSION")));
@@ -607,6 +669,12 @@ fn main() {
         }
         "cache" => match args.get(1).map(String::as_str).unwrap_or("status") {
             "clean" => { println!("[runex] freed {}", widgets::pretty_bytes(runner::clean_user_cache())); 0 }
+            "prune" => {
+                let keep = args.get(2).and_then(|s| s.parse::<usize>().ok()).unwrap_or(24);
+                let (n, freed) = updater::prune_rx_cache(keep);
+                println!("[runex] pruned {n} old file(s), freed {} (kept newest {keep})", widgets::pretty_bytes(freed));
+                0
+            }
             _ => { println!("[runex] cache: {} at {}", widgets::pretty_bytes(runner::cache_size_bytes()), runner::cache_root().display()); 0 }
         },
         other => { eprintln!("Unknown command `{other}`. Run `runex help` for usage."); 2 }

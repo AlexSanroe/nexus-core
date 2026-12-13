@@ -6,7 +6,7 @@ param(
 $ErrorActionPreference = "Stop"
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
-$localZip = Join-Path (Split-Path -Parent $PSScriptRoot) "dist\RUNEX-Studio-v5.0.0-windows-x64.zip"
+$localZip = Join-Path (Split-Path -Parent $PSScriptRoot) "dist\RUNEX-Studio-v5.1.0-windows-x64.zip"
 if ([string]::IsNullOrWhiteSpace($Repo) -and (Test-Path $localZip)) {
     Write-Host "[RUNEX] Installing locally from $localZip -> $InstallDir"
     Expand-Archive -Path $localZip -DestinationPath $InstallDir -Force

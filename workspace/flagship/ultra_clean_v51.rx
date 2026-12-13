@@ -1,0 +1,29 @@
+# RUNEX v5.1.0: Cleaner than Python, Native Rust + LLVM Speed
+say "=== RUNEX v5.1.0 ULTRA-CLEAN PIPELINES ==="
+
+# 1. One-line neural network training & piped inference (zero boilerplate)
+xs = [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]]
+ys = [0.0, 1.0, 1.0, 0.0]
+net = ai.fit(xs, ys)
+score = [1.0, 0.0] |> ai.pred(net)
+clusters = [[0.0, 0.1], [0.2, 0.0], [9.8, 10.1], [10.2, 9.9]] |> ai.cluster(2)
+say "AI -> XOR [1,0]={score} | clusters={clusters}"
+
+# 2. Left-to-right DataFrame pipeline (no nested parentheses, zero Pandas)
+sales = csv.p("region,team,rev\napac,studio,1200\nemea,cli,800\napac,lsp,2700\napac,core,1500")
+top2 = sales |> tbl.filter("region", "apac") |> tbl.top("rev", 2)
+top_rev = top2 |> tbl.sum("rev")
+say "Table -> #1={top2[1][1]} ({top2[1][2]}) | Top-2 APAC rev={top_rev}"
+
+# 3. Piped compression, hashing & stats
+msg = "RUNEX-5.1-SPEED-RUNEX-5.1-SPEED-RUNEX-5.1-SPEED-RUNEX-5.1-SPEED"
+ok_zip = (msg |> zip.pack |> zip.unpack) == msg
+digest = msg |> sec.sha256
+med = [14.0, 50.0, 22.0, 38.0] |> stat.median
+say "Pipe -> zip_ok={ok_zip} | median={med} | sha256={digest}"
+
+test "v5.1.0 universal piping & smart defaults" {
+    assert score > 0.85
+    assert top_rev == 4200.0
+    assert ok_zip && med == 30.0
+}

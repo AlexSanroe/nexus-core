@@ -12,12 +12,12 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
 } finally { Pop-Location }
 
-Write-Host "`n[2/5] Building v5.0.0 release binaries (Studio + CLI + LSP) & Windows zip..."
+Write-Host "`n[2/5] Building v5.1.0 release binaries (Studio + CLI + LSP) & Windows zip..."
 & "$PWD\scripts\package_runex_studio.ps1"
 
 Write-Host "`n[3/5] Generating dist\SHA256SUMS.txt..."
 $targets = @(
-    "$PWD\dist\RUNEX-Studio-v5.0.0-windows-x64.zip",
+    "$PWD\dist\RUNEX-Studio-v5.1.0-windows-x64.zip",
     "$PWD\build\RUNEX-Studio.exe",
     "$PWD\build\runex.exe",
     "$PWD\build\runex-lsp.exe"
@@ -48,6 +48,8 @@ if ($LASTEXITCODE -ne 0) { throw "workspace_automator.rx failed" }
 if ($LASTEXITCODE -ne 0) { throw "apex_v4_world_demo.rx failed" }
 & "$PWD\build\runex.exe" test "$PWD\workspace\flagship\omega_v5_complete.rx"
 if ($LASTEXITCODE -ne 0) { throw "omega_v5_complete.rx failed" }
+& "$PWD\build\runex.exe" test "$PWD\workspace\flagship\ultra_clean_v51.rx"
+if ($LASTEXITCODE -ne 0) { throw "ultra_clean_v51.rx failed" }
 
 Write-Host "`n[5/5] Verifying standalone runex-lsp.exe JSON-RPC server..."
 & "$PWD\build\runex-lsp.exe" --version
@@ -65,7 +67,7 @@ if (-not $lspOut.Contains('"hoverProvider":true')) { throw "runex-lsp missing ho
 if (-not $lspOut.Contains('publishDiagnostics')) { throw "runex-lsp missing publishDiagnostics: $lspOut" }
 Write-Host "[OK] runex-lsp.exe verified live"
 
-Write-Host "`n[RELEASE GATE PASSED] Ready for Public GitHub Release v5.0.0:"
+Write-Host "`n[RELEASE GATE PASSED] Ready for Public GitHub Release v5.1.0:"
 Write-Host "  git add studio-native editors scripts workspace README.md README_RUNEX.md .github/workflows/studio-release.yml"
-Write-Host "  git commit -m `"Release RUNEX v5.0.0 - Multi-Core AI, Native ML Training, DataFrame Engine & Installers`""
-Write-Host "  git tag -a studio-v5.0.0 -m `"RUNEX v5.0.0`" && git push origin main --tags"
+Write-Host "  git commit -m `"Release RUNEX v5.1.0 - Multi-Core AI, Native ML Training, DataFrame Engine & Installers`""
+Write-Host "  git tag -a studio-v5.1.0 -m `"RUNEX v5.1.0`" && git push origin main --tags"

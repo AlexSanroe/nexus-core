@@ -12,6 +12,8 @@ use runex_studio::app::StudioApp;
 use runex_studio::logo;
 
 fn main() -> eframe::Result<()> {
+    runex_studio::updater::cleanup_old_binaries();
+    let _ = runex_studio::updater::activate_bundled_toolchain();
     let viewport = eframe::egui::ViewportBuilder::default()
         .with_title("RUNEX Studio")
         .with_inner_size([1440.0, 900.0])

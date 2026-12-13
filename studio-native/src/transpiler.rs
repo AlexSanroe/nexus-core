@@ -2358,6 +2358,28 @@ fn nx_task_pdot<A: NxAsF64, B: NxAsF64>(a: &[A], b: &[B]) -> f64 {
     partials.into_iter().sum()
 }
 
+fn nx_ai_fit<R: NxRowF64, Y: NxAsF64>(xs: &[R], ys: &[Y]) -> Vec<f64> {
+    let h = 6.0f64;
+    let lr = 0.12f64;
+    let epochs = 2000.0f64;
+    nx_ai_mlp_train(xs, ys, &h, &lr, &epochs)
+}
+
+fn nx_ai_pred<X: NxAsF64, M: NxAsF64>(x: &[X], model: &[M]) -> f64 {
+    nx_ai_mlp_predict(x, model)
+}
+
+fn nx_ai_cluster<R: NxRowF64, K: NxAsF64>(points: &[R], k: &K) -> Vec<i64> {
+    let iters = 25.0f64;
+    nx_ai_kmeans(points, k, &iters)
+}
+
+fn nx_tbl_top<S: AsRef<str>, N: NxAsF64>(rows: &[Vec<String>], col: S, n: &N) -> Vec<Vec<String>> {
+    let sorted = nx_tbl_sort(rows, col, &true);
+    let limit = (n.nx_f64().round().max(0.0) as usize) + 1;
+    sorted.into_iter().take(limit).collect()
+}
+
 struct NxArena { buf: Vec<u8> }
 impl NxArena {
     fn new(cap: usize) -> Self { Self { buf: Vec::with_capacity(cap) } }
@@ -3286,6 +3308,7 @@ fn expand_pipes(e: &str, funcs: &[(String, Vec<usize>)]) -> Option<String> {
                 "softmax" => format!("nx_ai_softmax(&({acc}))"),
                 "argmax" => format!("nx_ai_argmax(&({acc}))"),
                 "zscore" => format!("nx_ai_zscore(&({acc}))"),
+                __rx_s if rx_pipe_module_call(&acc, __rx_s).is_some() => rx_pipe_module_call(&acc, __rx_s).unwrap(),
                 _ => {
                     if let Some(op) = st.find('(') {
                         let fname = st[..op].trim();
@@ -3597,6 +3620,10 @@ pub fn transform_expr(raw: &str, funcs: &[(String, Vec<usize>)]) -> String {
         ("task.cores", "nx_task_cores"),
         ("task.psum", "nx_task_psum"),
         ("task.pdot", "nx_task_pdot"),
+        ("ai.fit", "nx_ai_fit"),
+        ("ai.pred", "nx_ai_pred"),
+        ("ai.cluster", "nx_ai_cluster"),
+        ("tbl.top", "nx_tbl_top"),
         ("json.p", "nx_json_parse"),
         ("json.parse", "nx_json_parse"),
         ("json.escape", "nx_json_escape"),
@@ -3654,7 +3681,7 @@ pub fn transform_expr(raw: &str, funcs: &[(String, Vec<usize>)]) -> String {
         "nx_tbl_col", "nx_tbl_nums", "nx_tbl_filter", "nx_tbl_sum", "nx_tbl_avg", "nx_tbl_count_by",
         "nx_sec_sha256", "nx_sec_b64e", "nx_sec_b64d",
         "nx_time_sleep", "nx_sys_env", "nx_sys_exec",
-        "nx_viz_bar", "nx_viz_line", "nx_net_get", "nx_net_post", "nx_net_ping", "nx_kv_set", "nx_kv_get", "nx_kv_del", "nx_kv_keys", "nx_zip_pack", "nx_zip_unpack", "nx_stat_median", "nx_stat_std", "nx_stat_corr", "nx_stat_pct", "nx_stat_fft_mag", "nx_task_psum", "nx_task_pdot", "nx_fs_exists", "nx_fs_mkdir", "nx_fs_rm", "nx_fs_ls", "nx_env_set", "nx_ai_mlp_train", "nx_ai_mlp_predict", "nx_ai_kmeans", "nx_tbl_sort", "nx_tbl_join", "nx_tbl_csv", "nx_sec_hmac", "nx_sec_rand_hex", "nx_viz_report",
+        "nx_viz_bar", "nx_viz_line", "nx_ai_fit", "nx_ai_pred", "nx_ai_cluster", "nx_tbl_top", "nx_net_get", "nx_net_post", "nx_net_ping", "nx_kv_set", "nx_kv_get", "nx_kv_del", "nx_kv_keys", "nx_zip_pack", "nx_zip_unpack", "nx_stat_median", "nx_stat_std", "nx_stat_corr", "nx_stat_pct", "nx_stat_fft_mag", "nx_task_psum", "nx_task_pdot", "nx_fs_exists", "nx_fs_mkdir", "nx_fs_rm", "nx_fs_ls", "nx_env_set", "nx_ai_mlp_train", "nx_ai_mlp_predict", "nx_ai_kmeans", "nx_tbl_sort", "nx_tbl_join", "nx_tbl_csv", "nx_sec_hmac", "nx_sec_rand_hex", "nx_viz_report",
     ]);
     s = rewrite_text_calls(&s, funcs);
     s
@@ -5083,6 +5110,118 @@ pub fn convert_to_cargo_project(
         ),
     );
     Ok(proj_dir)
+}
+
+fn rx_split_pipe_args(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    for ch in s.chars() {
+        if in_str {
+            cur.push(ch);
+            if esc { esc = false; }
+            else if ch == '\\' { esc = true; }
+            else if ch == '"' { in_str = false; }
+            continue;
+        }
+        match ch {
+            '"' => { in_str = true; cur.push(ch); }
+            '(' | '[' | '{' => { depth += 1; cur.push(ch); }
+            ')' | ']' | '}' => { depth -= 1; cur.push(ch); }
+            ',' if depth == 0 => {
+                let t = cur.trim();
+                if !t.is_empty() { out.push(t.to_string()); }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let t = cur.trim();
+    if !t.is_empty() { out.push(t.to_string()); }
+    out
+}
+
+fn rx_pipe_target(callee: &str) -> Option<&'static str> {
+    match callee {
+        "tbl.col" => Some("nx_tbl_col"),
+        "tbl.nums" => Some("nx_tbl_nums"),
+        "tbl.filter" => Some("nx_tbl_filter"),
+        "tbl.sum" => Some("nx_tbl_sum"),
+        "tbl.avg" => Some("nx_tbl_avg"),
+        "tbl.count_by" => Some("nx_tbl_count_by"),
+        "tbl.sort" => Some("nx_tbl_sort"),
+        "tbl.join" => Some("nx_tbl_join"),
+        "tbl.csv" => Some("nx_tbl_csv"),
+        "tbl.top" => Some("nx_tbl_top"),
+        "ai.relu" => Some("nx_ai_relu"),
+        "ai.sigmoid" => Some("nx_ai_sigmoid"),
+        "ai.softmax" => Some("nx_ai_softmax"),
+        "ai.zscore" => Some("nx_ai_zscore"),
+        "ai.argmax" => Some("nx_ai_argmax"),
+        "ai.cosine" => Some("nx_ai_cosine"),
+        "ai.mse" => Some("nx_ai_mse"),
+        "ai.linear" => Some("nx_ai_linear"),
+        "ai.fit_linear" => Some("nx_ai_fit_linear"),
+        "ai.predict_linear" => Some("nx_ai_predict_linear"),
+        "ai.knn" => Some("nx_ai_knn"),
+        "ai.mlp_train" => Some("nx_ai_mlp_train"),
+        "ai.mlp_predict" => Some("nx_ai_mlp_predict"),
+        "ai.kmeans" => Some("nx_ai_kmeans"),
+        "ai.fit" => Some("nx_ai_fit"),
+        "ai.pred" => Some("nx_ai_pred"),
+        "ai.cluster" => Some("nx_ai_cluster"),
+        "mat.t" => Some("nx_mat_t"),
+        "mat.mul" => Some("nx_mat_mul"),
+        "mat.pmul" => Some("nx_mat_pmul"),
+        "mat.scale" => Some("nx_mat_scale"),
+        "mat.add" => Some("nx_mat_add"),
+        "mat.shape" => Some("nx_mat_shape"),
+        "sec.sha256" => Some("nx_sec_sha256"),
+        "sec.b64e" => Some("nx_sec_b64e"),
+        "sec.b64d" => Some("nx_sec_b64d"),
+        "sec.hmac" => Some("nx_sec_hmac"),
+        "zip.pack" => Some("nx_zip_pack"),
+        "zip.unpack" => Some("nx_zip_unpack"),
+        "stat.median" => Some("nx_stat_median"),
+        "stat.std" => Some("nx_stat_std"),
+        "stat.corr" => Some("nx_stat_corr"),
+        "stat.pct" => Some("nx_stat_pct"),
+        "stat.fft_mag" => Some("nx_stat_fft_mag"),
+        "task.psum" => Some("nx_task_psum"),
+        "task.pdot" => Some("nx_task_pdot"),
+        "net.get" => Some("nx_net_get"),
+        "net.post" => Some("nx_net_post"),
+        "fs.exists" => Some("nx_fs_exists"),
+        "fs.ls" => Some("nx_fs_ls"),
+        _ => None,
+    }
+}
+
+fn rx_pipe_module_call(acc: &str, stage: &str) -> Option<String> {
+    let st = stage.trim();
+    let (raw_callee, raw_args) = if let Some(open) = st.find('(') {
+        if !st.ends_with(')') { return None; }
+        (st[..open].trim(), Some(&st[open + 1..st.len() - 1]))
+    } else {
+        (st, None)
+    };
+    let rust_fn = if let Some(mapped) = rx_pipe_target(raw_callee) {
+        mapped.to_string()
+    } else if raw_callee.starts_with("nx_") && raw_callee.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        raw_callee.to_string()
+    } else {
+        return None;
+    };
+    let mut call_args = vec![format!("&({acc})")];
+    if let Some(arg_str) = raw_args {
+        for a in rx_split_pipe_args(arg_str) {
+            if a.starts_with('&') { call_args.push(a); }
+            else { call_args.push(format!("&({a})")); }
+        }
+    }
+    Some(format!("{rust_fn}({})", call_args.join(", ")))
 }
 
 #[cfg(test)]
