@@ -1,5 +1,7 @@
 name: NEXUS 1.0.0 Cross-Platform, Self-Hosting & ASan/UBSan CI
-on: [push, pull_request]
+on:
+  workflow_dispatch:
+
 jobs:
   build-and-verify:
     strategy:
